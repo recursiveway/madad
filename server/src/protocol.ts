@@ -57,6 +57,8 @@ export type ClientMessage =
    * - stuck: nothing happened for a while after the last step.
    */
   | (Question & { type: "screen"; why: "changed" | "interrupted" | "stuck"; screen: Screen })
+  /** The photo they took of a paper, as a base64 JPEG. It answers the server's "photo". */
+  | (Question & { type: "photo"; photo: string })
   | { type: "stop" };
 
 export type ServerMessage = { id?: number } & (
@@ -83,6 +85,11 @@ export type ServerMessage = { id?: number } & (
       listen: boolean;
       callHome: boolean;
     }
+  /**
+   * They asked about a paper. The phone says this and opens the camera, or goes back to it if the last photo was
+   * not clear. Then it sends the photo that they take.
+   */
+  | { type: "photo"; say: string; audio: string }
   /** Nothing new to say. Keep watching the screen. `target` is where the ring belongs now, or 0 to leave it. */
   | { type: "wait"; target: number }
   /** `forgotten` means that the server does not know this task, for example because it was restarted. */

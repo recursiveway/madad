@@ -3,21 +3,31 @@ import { chat, isHindi, translateToHindi } from "./sarvam.ts";
 import { checkMessage, type Trick, type Verdict } from "./scam.ts";
 
 // These are added here in code, so they are there no matter what the model writes.
-const OTP_WARNING = "ओटीपी किसी को मत बताइए।";
-const ASK_FAMILY = "कुछ भी करने से पहले घर में किसी से पूछ लीजिए।";
+export const OTP_WARNING = "ओटीपी किसी को मत बताइए।";
+export const ASK_FAMILY = "कुछ भी करने से पहले घर में किसी से पूछ लीजिए।";
+
+/** What they asked about. Both words are masculine, so the sentences fit both. */
+type Thing = "मैसेज" | "कागज़";
 
 /** Why it looks like a fraud. None of them repeats what the message claims. */
-const TRICKS: Record<Trick, string> = {
-  blocked: "ऐसे मैसेज कुछ बंद होने का डर दिखाकर ठगते हैं।",
-  prize: "ऐसे मैसेज पैसे या इनाम का लालच देकर ठगते हैं।",
-  secret: "ऐसे मैसेज पिन या कार्ड का नंबर चुराने के लिए आते हैं।",
-  threat: "ऐसे मैसेज पुलिस या जुर्माने का डर दिखाकर ठगते हैं।",
-  relative: "ठग घर वाला बनकर भी पैसे माँगते हैं।",
-  other: "",
+const TRICKS: Record<Trick, (thing: Thing) => string> = {
+  blocked: (thing) => `ऐसे ${thing} कुछ बंद होने का डर दिखाकर ठगते हैं।`,
+  prize: (thing) => `ऐसे ${thing} पैसे या इनाम का लालच देकर ठगते हैं।`,
+  secret: (thing) => `ऐसे ${thing} पिन या कार्ड का नंबर चुराने के लिए आते हैं।`,
+  threat: (thing) => `ऐसे ${thing} पुलिस या जुर्माने का डर दिखाकर ठगते हैं।`,
+  relative: () => "ठग घर वाला बनकर भी पैसे माँगते हैं।",
+  other: () => "",
 };
 
-const warningAbout = (trick: Trick) =>
-  ["सावधान! यह मैसेज धोखा लगता है।", TRICKS[trick], "कोई लिंक मत खोलिए, पैसे मत भेजिए, और इसमें दिए नंबर पर फ़ोन मत कीजिए।", "पहले घर में किसी से पूछिए।"]
+/** What to say about a likely fraud. It is fixed, so nothing that the message claims is ever repeated. */
+export const warningAbout = (trick: Trick, thing: Thing) =>
+  [
+    `सावधान! यह ${thing} धोखा लगता है।`,
+    TRICKS[trick](thing),
+    `${thing === "मैसेज" ? "कोई लिंक मत खोलिए, पैसे" : "पैसे"} मत भेजिए, और इसमें दिए नंबर पर फ़ोन मत कीजिए।`,
+    "पहले घर में किसी से पूछिए।",
+    OTP_WARNING,
+  ]
     .filter(Boolean)
     .join(" ");
 
@@ -60,7 +70,7 @@ export async function explainMessage(
   explanation.catch(() => {}); // It is awaited below, unless it is a fraud.
 
   const { verdict, trick } = await checkMessage(message, sender, signal);
-  if (verdict === "fraud") return { say: `${warningAbout(trick)} ${OTP_WARNING}`, verdict };
+  if (verdict === "fraud") return { say: warningAbout(trick, "मैसेज"), verdict };
   const say = [await explanation, verdict === "unsure" ? ASK_FAMILY : "", OTP_WARNING].filter(Boolean).join(" ");
   return { say, verdict };
 }

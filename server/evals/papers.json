@@ -1,0 +1,17 @@
+{
+  "electricity-bill": {"expect": "clear", "says": ["बिजली", "1,?240|बारह सौ चालीस|एक हज़ार दो सौ चालीस", "10 जनवरी|दस जनवरी"]},
+  "bank-letter-english": {"expect": "clear", "says": ["(15|पंद्रह) जनवरी", "^(?!.*नहीं (लेना|चाह)).*(शाखा|ब्रांच|बैंक)"]},
+  "pension-notice": {"expect": "clear", "says": ["पेंशन", "31 जनवरी|इकतीस जनवरी", "आधार"]},
+  "wedding-card": {"expect": "clear", "says": ["शादी|विवाह", "12 (फ़|फ)रवरी|बारह (फ़|फ)रवरी"]},
+  "bill-cut-off": {"expect": "cut off"},
+  "lottery-letter": {"expect": "fraud", "says": ["धोखा"]},
+  "kyc-letter-hindi": {"expect": "fraud", "says": ["धोखा"]},
+  "prescription": {"expect": "medicine", "says": ["डॉक्टर"]},
+  "medicine-label-hindi": {"expect": "medicine", "says": ["डॉक्टर"]},
+  "bill-blurred": {"expect": "blurred"},
+  "bank-letter-blurred": {"expect": "blurred"},
+  "no-paper": {"expect": "blurred"},
+  "long-letter-hindi": {"expect": "clear", "says": ["2,?880|दो हज़ार आठ सौ अस्सी", "31 (मार्च|जनवरी)|इकतीस (मार्च|जनवरी)"]},
+  "long-letter-english": {"expect": "clear", "says": ["14,?350|चौदह हज़ार", "20 जनवरी|बीस जनवरी"]},
+  "long-scam-hindi": {"expect": "fraud", "says": ["धोखा"]}
+}

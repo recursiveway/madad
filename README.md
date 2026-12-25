@@ -59,6 +59,10 @@ curl localhost:3000/api/step -H 'Content-Type: application/json' -d '{
 # "verdict" is fraud, clear or unsure. "sender" can be left out.
 curl localhost:3000/api/explain-sms -H 'Content-Type: application/json' \
   -d '{"sender":"VM-BANKIN","text":"Dear Customer, Rs 2,500.00 debited from A/c XX1234 on 24-Dec for electricity bill. Not you? Call your bank."}'
+
+# A photo of a paper (Document AI, the fraud check, Sarvam 105B, and Gemma 4 to check the explanation).
+# "verdict" can also be blurred, cut off, medicine, or not understood. This costs ₹1.00.
+curl localhost:3000/api/read-paper --data-binary @evals/papers/electricity-bill.jpg
 ```
 
 In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. Plain code checks the button's name and the chat's title for this too, whatever the model says. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list.
@@ -78,6 +82,8 @@ cd android && ./gradlew testDebugUnitTest
 
 `bun run eval:messages` does the same for the fraud check, with the made-up messages in `server/evals/messages.json`. Run it after every change to `scam.ts`. It takes about a minute, because of Sarvam's rate limit.
 
+`bun run eval:papers` does it for photos of papers. The photos in `server/evals/papers` are made up, and `papers.json` says what Madad should answer. Each photo costs about ₹1. When a photo is read, the server prints how much the two readings agree. Real photos will show whether the limits in `paper.ts` are right, but do not put a photo of somebody's real paper into git.
+
 The screens in `server/evals/screens` show made-up people. To add your own from a real phone:
 
 1. Put `RECORD=1` in `server/.env` and use the app. Each screen, its picture and the answer land in `server/recordings`. They can show private messages, so that folder is not in git.
@@ -96,7 +102,7 @@ It starts the server and a new Cloudflare tunnel, builds the app with the tunnel
 
 Leave it running while you test, and stop it with Ctrl+C when you finish. The link and its password change each time, so run the script again with the phone connected. An address typed into the app under **Server** wins over the one from the script.
 
-Open Madad on the phone and do the steps on its screen. Finished ones fold away. Under **Family**, add the people they call, with the name they say out loud, and other words they use for them, such as "पोता, छोटू". With a number, Madad opens that person's chat by itself, and offers to phone them when it cannot help. **Test: open chat** shows whether the number is right. The saved numbers are used only on the phone. The server gets the names, and what is on the screen during a task.
+Open Madad on the phone and do the steps on its screen. Finished ones fold away. Madad needs the microphone, and the camera for papers. Under **Family**, add the people they call, with the name they say out loud, and other words they use for them, such as "पोता, छोटू". With a number, Madad opens that person's chat by itself, and offers to phone them when it cannot help. **Test: open chat** shows whether the number is right. The saved numbers are used only on the phone. The server gets the names, and what is on the screen during a task.
 
 **Hide the button:** press **छिपाएँ** under it, or use the switch in the app. A small मदद tab stays at the edge of the screen, and brings it back.
 

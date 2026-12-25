@@ -1,0 +1,213 @@
+import { beforeEach, expect, test } from "bun:test";
+import { fake, request, resetFake, step } from "./fake-sarvam.ts";
+import { agree, explainPaper, readPaper } from "./paper.ts";
+import type { ClientMessage, Screen, ServerMessage } from "./protocol.ts";
+import { Session } from "./session.ts";
+
+beforeEach(resetFake);
+
+const never = new AbortController().signal;
+const OTP = "ओटीपी किसी को मत बताइए।";
+const BILL = "यह बिजली का बिल है। 1,240 रुपये भरने हैं।";
+const RIGHT = { problem: "none", is_right: true };
+const WRONG = { problem: "The condition is turned around", is_right: false };
+
+// --- Reading ---
+
+test("the same number may be written in different ways", () => {
+  expect(agree("<table><tr><td>कुल</td><td>₹१,२४०.००</td></tr></table>", "| कुल | ₹1240 |")).toContain("1,240.00");
+});
+
+test("hides a number that was read in two ways, and keeps the others", () => {
+  const paper = (account: string) => `Deposit ${account} of Rs 50,000 pays Rs 53,625 on 15 January 2027 at branch 6 in room 4 from 10 to 3`;
+  expect(agree(paper("4471"), paper("6471"))).toBe(paper("[?]"));
+});
+
+test.each([
+  ["different numbers", "Pay 988 by 10 January 2027", "Pay 198 by 10 January 2023"],
+  ["different words", "Page one of a worksheet for you", "उत्तर विद्युत वितरण निगम"],
+  ["nothing to read", "", ""],
+])("is not clear: %s", (_, first, second) => expect(agree(first, second)).toBeNull());
+
+const photo = new Uint8Array([1]);
+
+test("reads a photo in both modes, and leaves out what the model says about pictures", async () => {
+  const picture = { text: "A brown table", layout_tag: "image", bbox_norm: [0, 0, 1, 1] };
+  fake.page = { printed: [{ text: "Bill 1,240.00", bbox_norm: [0.1, 0.1, 0.9, 0.2] }, picture], mixed: [{ text: "Bill 1240" }] };
+  expect(await readPaper(photo, never)).toEqual({ text: "Bill 1,240.00" });
+});
+
+test("sees that a paper is not whole", async () => {
+  fake.page.printed = [{ text: "Bill 1,240.00", bbox_norm: [0.4, 0.1, 1, 0.2] }];
+  expect(await readPaper(photo, never)).toEqual({ problem: "cut off" });
+});
+
+// --- Explaining ---
+
+test("explains an ordinary paper", async () => {
+  fake.replies = [BILL, RIGHT];
+  expect(await explainPaper("Bill 1,240.00", never)).toEqual({ verdict: "clear", say: BILL });
+});
+
+test("adds the advice to ask the family when the fraud check is not sure", async () => {
+  fake.replies = [BILL, RIGHT];
+  fake.prism = { scam: 0.4, trick: "other" };
+  const { verdict, say } = await explainPaper("Bill 1,240.00", never);
+  expect(verdict).toBe("unsure");
+  expect(say).toBe(`${BILL} कुछ भी करने से पहले घर में किसी से पूछ लीजिए। ${OTP}`);
+});
+
+test("explains again when the explanation was wrong", async () => {
+  fake.replies = ["गलत।", WRONG, BILL, RIGHT];
+  expect((await explainPaper("Bill 1,240.00", never)).say).toBe(BILL);
+});
+
+test("says nothing about a paper that it explained wrongly twice", async () => {
+  fake.replies = ["गलत।", WRONG, "फिर गलत।", WRONG];
+  const { verdict, say } = await explainPaper("Bill 1,240.00", never);
+  expect(verdict).toBe("not understood");
+  expect(say).not.toContain("गलत।");
+});
+
+test("warns about a fraud on paper, and repeats nothing of it", async () => {
+  fake.prism = { scam: 0.93, trick: "prize" };
+  fake.replies = ["आपने कार जीती है।", RIGHT];
+  const { verdict, say } = await explainPaper("You won a car", never);
+  expect(verdict).toBe("fraud");
+  expect(say).toStartWith("सावधान! यह कागज़ धोखा लगता है। ऐसे कागज़ पैसे या इनाम का लालच");
+  expect(say).toEndWith(OTP);
+  expect(say).not.toMatch(/कार जीती|मैसेज|लिंक/);
+  while (fake.replies.length) await Bun.sleep(1); // The explanation nobody hears must not reach into the next test.
+});
+
+test.each([
+  "Tab. Amlodipine 5 mg 1-0-0 x 30 days", "Metformin [?] mg", "पैरासिटामोल ५०० मि.ग्रा.", "1 गोली रात को", "Rx",
+  "सुबह शाम 1 - 0 - 1", "Capsule after food", "यह दवाई खाने के बाद लें",
+])("never reads out medicine, even when the fraud check fails: %s", async (paper) => {
+  fake.prism = 422;
+  fake.replies = ["रोज़ दो लीजिए।", RIGHT];
+  const { verdict, say } = await explainPaper(paper, never);
+  expect(verdict).toBe("medicine");
+  expect(say).toContain("डॉक्टर");
+  expect(fake.asked).toEqual([]); // No model was asked to explain it.
+});
+
+test.each([
+  "Crocin 650 BD x 5 days", "Syp. Ambrolite 5 ml", "Cap. Omez", "Inj. Vit B12", "Dolo 650 1–0–1", "Shelcal ½ - 0 - ½", "Ecosprin ०-१-०",
+  "Montek once a day", "Pan 40 before food", "Dr. A. Sample, MBBS", "Thyronorm 50 खाली पेट", "क्रोसिन दिन में दो बार", "सुबह-शाम एक", "सुबह, दोपहर, शाम 1",
+  "2 चम्मच रात को", "ख़ुराक: एक", "इंजेक्शन लगवाएं", "आँख में दो बूँद", "खाने के बाद", "५०० मि.ग्रा.", "10 मि.ली.", "दवाइयाँ",
+])("takes this for medicine: %s", async (paper) => {
+  fake.replies = [BILL, RIGHT];
+  expect((await explainPaper(paper, never)).verdict).toBe("medicine");
+});
+
+test("trusts the model when it says that a paper is about medicine", async () => {
+  fake.replies = ["MEDICINE"];
+  expect((await explainPaper("Haemoglobin 9.1", never)).verdict).toBe("medicine");
+});
+
+test.each(["Due date 01-01-2027, table no. 5", "बिजली का बिल 1,240 रुपये, 10-1-2027", "Capital account, Tablighi road", "MG Road 14", "राशि ₹500 मिली", "पानी सुबह-शाम आएगा", "152 units", "खाते के बाद", "Phone 011-2-3456", "Hdfc 500 HSBC", "दबाव"])(
+  "does not take this for medicine: %s",
+  async (paper) => {
+    fake.replies = [BILL, RIGHT];
+    expect((await explainPaper(paper, never)).verdict).toBe("clear");
+  },
+);
+
+// --- On the phone ---
+
+const HOME: Screen = { app: "home", appName: "Home", title: "", labels: [{ text: "Phone", role: "button", box: [0, 200, 1000, 250], tappable: true }] };
+const SPEAK: ClientMessage = { type: "speak", audio: "", names: [], openable: [], screen: HOME };
+const PHOTO: ClientMessage = { type: "photo", photo: "AQ==" };
+const aboutPaper = request({ goal: "Read the paper", call: "none", who: "", is_about_person: false, is_about_paper: true, say: "कागज़ पढ़ते हैं।" });
+
+function phone() {
+  const sent: ServerMessage[] = [];
+  const session = new Session((message) => sent.push(message));
+  const say = async (text: string, reply: object) => {
+    fake.heard = text;
+    fake.replies = [reply, ...fake.replies];
+    await session.handle(SPEAK);
+  };
+  return { sent, session, say };
+}
+
+test("asks for a photo of the paper, then explains it", async () => {
+  const { sent, session, say } = phone();
+  await say("यह कागज़ क्या कह रहा है?", aboutPaper);
+  expect(sent.map(({ type }) => type)).toEqual(["heard", "photo"]);
+
+  fake.replies = [BILL, RIGHT];
+  await session.handle(PHOTO);
+  expect(sent.at(-1)).toMatchObject({ type: "say", say: BILL, done: true, callHome: false });
+});
+
+test("asks for another photo, but not for ever", async () => {
+  const { sent, session, say } = phone();
+  await say("यह चिट्ठी पढ़ दो", aboutPaper);
+  fake.page.mixed = [{ text: "Something else 7" }];
+  await session.handle(PHOTO);
+  expect(sent.at(-1)).toMatchObject({ type: "photo", say: expect.stringContaining("साफ़ नहीं") });
+  await session.handle(PHOTO);
+  expect(sent.at(-1)).toMatchObject({ type: "photo" });
+  await session.handle(PHOTO);
+  expect(sent.at(-1)).toMatchObject({ type: "say", done: true, callHome: true });
+});
+
+test.each(["fraud", "medicine"])("offers to phone the family about %s", async (about) => {
+  const { sent, session, say } = phone();
+  await say("यह कागज़ पढ़ दो", aboutPaper);
+  if (about === "fraud") fake.prism = { scam: 0.93, trick: "blocked" };
+  else fake.page = { printed: [{ text: "Tab. Metformin 500 mg" }], mixed: [{ text: "Tab. Metformin 500 mg" }] };
+  fake.replies = [BILL, RIGHT];
+  await session.handle(PHOTO);
+  expect(sent.at(-1)).toMatchObject({ type: "say", done: true, callHome: true });
+  while (about === "fraud" && fake.replies.length) await Bun.sleep(1);
+});
+
+test("opens the camera again when they only comment, and leaves it when they want something else", async () => {
+  const { sent, say } = phone();
+  await say("यह कागज़ पढ़ दो", aboutPaper);
+  await say("बटन कहाँ है", { ...aboutPaper, only_going_on: true });
+  expect(sent.at(-1)).toMatchObject({ type: "photo" });
+  fake.replies = [step({ say: "मैसेज खोलिए।" })];
+  await say("नहीं, मैसेज", request({ goal: "Read the message", call: "none", who: "", is_about_person: false }));
+  expect(sent.at(-1)).toMatchObject({ type: "say", say: "मैसेज खोलिए।" });
+});
+
+test.each(["कैमरा बंद करो", "Camera बंद कर दो", "रहने दो", "नहीं पढ़ना है", "मत पढ़ो", "छोड़ो", "फ़ोटो नहीं लेनी", "stop"])("leaves the paper after: %s", async (text) => {
+  const { sent, say } = phone();
+  await say("यह कागज़ पढ़ दो", aboutPaper);
+  await say(text, aboutPaper);
+  expect(sent.at(-1)).toMatchObject({ type: "say", say: "ठीक है, यह कागज़ रहने देते हैं।", done: true });
+
+  // The model also calls this the same task, but not about a paper.
+  await say("यह कागज़ पढ़ दो", aboutPaper);
+  await say(text, { ...aboutPaper, only_going_on: true, is_about_paper: false });
+  expect(sent.at(-1)).toMatchObject({ type: "say", done: true });
+});
+
+test.each(["मैं नहीं पढ़ पा रहा", "फ़ोटो कैसे लूँ", "अब क्या करूँ", "रुको"])("keeps the camera after: %s", async (text) => {
+  const { sent, say } = phone();
+  await say("यह कागज़ पढ़ दो", aboutPaper);
+  await say(text, aboutPaper);
+  expect(sent.at(-1)).toMatchObject({ type: "photo" });
+});
+
+test("does something else instead of the paper", async () => {
+  const { sent, say } = phone();
+  await say("यह कागज़ पढ़ दो", aboutPaper);
+  fake.replies = [step({ say: "मैसेज खोलिए।" })];
+  await say("कागज़ नहीं पढ़ना, मैसेज पढ़ दो", request({ goal: "Read the message", call: "none", who: "", is_about_person: false }));
+  expect(sent.at(-1)).toMatchObject({ say: "मैसेज खोलिए।" });
+});
+
+test.each([["यह क्या लिखा है", false], ["बिल्कुल समझ नहीं आया", false], ["काग़ज़ पढ़ दो", true], ["यह bill कितने का है", true], ["दो चिट्ठियाँ आई हैं", true]])(
+  "%s: opens the camera is %p, although the model always takes it for a paper",
+  async (text, opens) => {
+    const { sent, say } = phone();
+    fake.replies = [step()];
+    await say(text, aboutPaper);
+    expect(sent.at(-1)!.type === "photo").toBe(opens);
+  },
+);

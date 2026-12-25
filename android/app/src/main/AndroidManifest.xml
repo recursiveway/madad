@@ -5,6 +5,9 @@
     <!-- To tell "no internet" at once, instead of after a long wait. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- For the photo of a paper that they ask about. They take it themselves. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <!-- Lets us read app names (to say "WhatsApp", and to spot banking apps) and use the phone's own voice. -->
     <queries>
@@ -34,6 +37,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- A task of its own, so that closing it leads back to the app that was open, and not to the setup. -->
+        <activity
+            android:name=".PaperActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="portrait"
+            android:taskAffinity="com.madad.app.paper" />
 
         <service
             android:name=".MadadService"

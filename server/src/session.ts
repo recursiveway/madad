@@ -1,4 +1,5 @@
-import type { Named } from "./names.ts";
+import { type Named, withoutDots } from "./names.ts";
+import { explainPaper, readPaper } from "./paper.ts";
 import type { ClientMessage, Label, Screen, ServerMessage } from "./protocol.ts";
 import { record } from "./recordings.ts";
 import { understand } from "./request.ts";
@@ -11,6 +12,29 @@ const MAX_TURNS = 24;
 
 /** The same step is given again, more simply, if the screen keeps changing for this long without progress. */
 const SAY_AGAIN_AFTER_MS = 8_000;
+
+/** After this many photos that cannot be used, somebody else should read the paper to them. */
+const MAX_PHOTOS = 3;
+
+const TAKE_PHOTO = "कागज़ की फ़ोटो लेते हैं। कागज़ मेज़ पर रखिए। जब पूरा कागज़ दिखे, तब नीचे का बड़ा सफ़ेद बटन दबाइए।";
+const TAKE_ANOTHER = {
+  blurred: "फ़ोटो साफ़ नहीं आई। कागज़ रोशनी में रखिए, और फ़ोन को बिना हिलाए फिर से वही बटन दबाइए।",
+  "cut off": "पूरा कागज़ नहीं दिखा। फ़ोन थोड़ा ऊपर उठाइए, और फिर से वही बटन दबाइए।",
+};
+const NO_CLEAR_PHOTO = "फ़ोटो साफ़ नहीं आ रही, इसलिए मैं यह कागज़ नहीं पढ़ सकता। घर में किसी से पढ़वा लीजिए।";
+
+const PAPER_LEFT = "ठीक है, यह कागज़ रहने देते हैं।";
+
+/**
+ * "कैमरा बंद करो" or "रहने दो". The model takes this for the same task, and then the camera would open again.
+ * Written without the dots under letters.
+ */
+const ENOUGH = new RegExp(
+  "बंद\\s+(?:कर\\s+)?(?:करो|करिए|कीजिए|करना|दो|दीजिए)|रहने\\s+(?:दो|दीजिए)|छोडो|छोडिए|छोड\\s+(?:दो|दीजिए)|" +
+    "(?:नहीं|मत)\\s+(?:पढना|पढाना|पढो|पढिए|लेनी|लेना|खींचनी|खींचना|खींचो|चाहिए)|(?:पढना|पढाना|लेनी|खींचनी)\\s+नहीं|" +
+    "\\b(?:stop|cancel|close)\\b",
+  "iu",
+);
 
 /** A step that was spoken, and the screen it was spoken for. */
 interface Step {
@@ -67,6 +91,9 @@ export class Session {
   private people: Named[] = [];
   private goal = "";
   private callOnly = "";
+  /** True while they ask about a paper, and how many photos of it could not be used. */
+  private aboutPaper = false;
+  private badPhotos = 0;
   /** Whose chat the phone was told to open, and the top of the screen before that. Until the new screen arrives. */
   private opening: { name: string; before: string[] } | null = null;
   private opened: Question["opened"];
@@ -101,10 +128,12 @@ export class Session {
       if (message.type === "speak") {
         this.people = message.names.map((name) => ({ name, alsoCalled: message.alsoCalled?.[name] ?? [] }));
         await this.hear(message.audio, message.openable, message.screen, work.signal);
-      } else if (this.turns.length > 0) {
-        await this.look(message.screen, message.why, work.signal);
-      } else {
+      } else if (this.turns.length === 0) {
         this.send({ type: "error", reason: "forgotten" });
+      } else if (message.type === "photo") {
+        await this.readPhoto(message.photo, work.signal);
+      } else {
+        await this.look(message.screen, message.why, work.signal);
       }
     } catch (error) {
       if (work.signal.aborted) return;
@@ -139,11 +168,18 @@ export class Session {
 
     const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal);
     signal.throwIfAborted();
+    // If they want something else instead, such as a call, then this is no longer about the paper.
+    const stillPaper = this.aboutPaper && (request.aboutPaper || !request.isNew);
+    if (stillPaper && ENOUGH.test(withoutDots(text))) return this.say(PAPER_LEFT, { done: true }, signal);
     if (request.isNew || !this.goal) {
       this.goal = request.goal;
       this.callOnly = request.callOnly;
       this.opened = undefined;
+      this.aboutPaper = request.aboutPaper;
+      this.badPhotos = 0;
     }
+    // The camera closed when they pressed the button, so it opens again even if they only said "आगे".
+    if (this.aboutPaper) return this.askForPhoto(TAKE_PHOTO, signal);
     if (request.askWhich.length > 3) return this.say("इस नाम के कई लोग हैं। पूरा नाम बोलिए।", { listen: true }, signal);
     if (request.askWhich.length) {
       return this.say(`${request.askWhich.join(" या ")}, इनमें से कौन?`, { listen: true }, signal);
@@ -160,6 +196,23 @@ export class Session {
     next.catch(() => {}); // It is awaited below. This only stops a warning if the voice fails first.
     await this.sayBack(request.say, "", signal);
     await this.act(await next, screen, "changed", signal);
+  }
+
+  private async askForPhoto(say: string, signal: AbortSignal) {
+    const audio = await this.voice(say, signal);
+    this.send({ type: "photo", say, audio });
+  }
+
+  private async readPhoto(photo: string, signal: AbortSignal) {
+    console.log("photo of a paper");
+    const paper = await readPaper(Uint8Array.fromBase64(photo), signal);
+    signal.throwIfAborted();
+    if (paper.problem) {
+      if (++this.badPhotos < MAX_PHOTOS) return this.askForPhoto(TAKE_ANOTHER[paper.problem], signal);
+      return this.say(NO_CLEAR_PHOTO, { done: true, callHome: true }, signal);
+    }
+    const { say, verdict } = await explainPaper(paper.text, signal);
+    return this.say(say, { done: true, callHome: verdict !== "clear" && verdict !== "unsure" }, signal);
   }
 
   private async look(screen: Screen, why: "changed" | "interrupted" | "stuck", signal: AbortSignal) {
@@ -259,6 +312,8 @@ export class Session {
     this.turns = [];
     this.goal = "";
     this.callOnly = "";
+    this.aboutPaper = false;
+    this.badPhotos = 0;
     this.opening = null;
     this.opened = undefined;
     this.lastStep = null;

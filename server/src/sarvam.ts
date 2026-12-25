@@ -22,28 +22,36 @@ export async function askTwice<T>(ask: () => Promise<T>): Promise<T> {
 
 const RETRY_ONCE = new Set([429, 500, 502, 503, 504]);
 
-async function post<T>(
-  api: { baseUrl: string; key: string },
+interface Api {
+  baseUrl: string;
+  key: string;
+}
+
+const post = <T>(api: Api, path: string, body: FormData | object, signal: AbortSignal, timeoutMs?: number) =>
+  send<T>(api, path, { method: "POST", body }, signal, timeoutMs);
+
+async function send<T>(
+  api: Api,
   path: string,
-  body: FormData | object,
+  { method, body, headers: more }: { method: "GET" | "POST"; body?: FormData | object; headers?: Record<string, string> },
   signal: AbortSignal,
   timeoutMs = 8_000,
 ): Promise<T> {
-  const headers: Record<string, string> = { "api-subscription-key": api.key };
+  const headers: Record<string, string> = { "api-subscription-key": api.key, ...more };
   const isForm = body instanceof FormData;
-  if (!isForm) headers["Content-Type"] = "application/json";
+  if (body && !isForm) headers["Content-Type"] = "application/json";
 
   for (let attempt = 0; ; attempt++) {
     const started = performance.now();
     let res: Response;
     try {
       res = await fetch(api.baseUrl + path, {
-        method: "POST",
+        method,
         headers,
-        body: isForm ? body : JSON.stringify(body),
+        body: isForm ? body : body && JSON.stringify(body),
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
       });
-      console.log(`  ${path} ${res.status} ${Math.round(performance.now() - started)}ms`);
+      if (method === "POST") console.log(`  ${path} ${res.status} ${Math.round(performance.now() - started)}ms`);
       if (res.ok) return (await res.json()) as T;
     } catch (error) {
       // Too slow, or the connection broke. These calls usually take under a second, so a new try is quicker.
@@ -225,4 +233,53 @@ export async function classify<Q extends Record<string, Choice>>(
     if (!answer?.choice || !answer.probabilities) throw new BadReply(`${config.decisionModel} did not answer "${id}"`);
   }
   return answers as never;
+}
+
+const PARSE = "/doc-ai/v1/job";
+const ASK_AGAIN_AFTER_MS = 300;
+
+export interface Page {
+  /** Tables are HTML in "printed", and Markdown in "mixed". */
+  text: string;
+  /** True if some text goes up to the edge of the photo, so more of it may be outside. Only "printed" can tell. */
+  touchesEdge: boolean;
+}
+
+/**
+ * Reads a photo of one page with Sarvam Document AI.
+ * Never log its results: they hold a link that opens the photo without a key.
+ */
+export async function parsePage(photo: Uint8Array<ArrayBuffer>, contentType: "printed" | "mixed", signal: AbortSignal): Promise<Page> {
+  const form = new FormData();
+  form.set("file", new File([photo], "paper.jpg", { type: "image/jpeg" }));
+  form.set("language", "hi-IN"); // This reads the English on a page too. Without it, English comes out badly.
+  form.set("content_type", contentType);
+  // With the key, a second try after a dropped connection does not start, and cost, a second job.
+  const headers = { "Idempotency-Key": crypto.randomUUID() };
+  const { job_id } = await send<{ job_id: string }>(config.sarvam, `${PARSE}/parse`, { method: "POST", body: form, headers }, signal);
+
+  const ask = <T>(what: string) => send<T>(config.sarvam, `${PARSE}/${job_id}/${what}`, { method: "GET" }, signal);
+  let status = "pending";
+  while (status === "pending" || status === "running") {
+    await Bun.sleep(ASK_AGAIN_AFTER_MS);
+    signal.throwIfAborted();
+    ({ status } = await ask<{ status: string }>("status"));
+  }
+  if (status !== "completed") throw new Error(`Document AI could not read the page: ${status}`);
+
+  interface Block {
+    text?: string;
+    layout_tag?: string;
+    /** left, top, right, bottom, from 0 to 1. */
+    bbox_norm?: number[];
+  }
+  const { documents } = await ask<{ documents: { pages?: { blocks?: Block[] }[] }[] }>("results");
+  const blocks = documents
+    .flatMap(({ pages = [] }) => pages.flatMap(({ blocks = [] }) => blocks))
+    // For a picture, the text is what the model says about it, such as "this page is empty".
+    .filter(({ layout_tag }) => layout_tag !== "image");
+  return {
+    text: blocks.map(({ text = "" }) => text).join("\n"),
+    touchesEdge: blocks.some(({ bbox_norm = [] }) => bbox_norm.some((edge) => edge < 0.005 || edge > 0.995)),
+  };
 }

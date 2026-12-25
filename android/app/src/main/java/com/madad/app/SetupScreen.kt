@@ -59,8 +59,9 @@ import kotlinx.coroutines.launch
 fun SetupScreen(
     settings: Settings,
     micAllowed: Boolean,
+    cameraAllowed: Boolean,
     buttonOn: Boolean,
-    onAllowMic: () -> Unit,
+    onAllow: () -> Unit,
     onPickContact: (use: (Person) -> Unit) -> Unit,
     onOpenAccessibility: () -> Unit,
 ) {
@@ -91,9 +92,16 @@ fun SetupScreen(
         ServerStep(settings, serverWorks) { serverWorks = it }
         PeopleStep(settings, people, hasPeople, onPickContact) { people = it }
 
-        Step("Microphone", done = micAllowed, summary = "Allowed") {
+        val allAllowed = micAllowed && cameraAllowed
+        Step("Microphone and camera", done = allAllowed, summary = "Allowed") {
             Text("Madad listens after the button is pressed, and after it asks a question.")
-            Button(onClick = onAllowMic, enabled = !micAllowed) { Text(if (micAllowed) "Allowed" else "Allow microphone") }
+            Text(
+                "The camera is for papers, such as a bill or a letter. It opens only when they ask about one, and they " +
+                    "take the photo themselves. The phone does not keep it. It goes to your server and Sarvam AI to be read.",
+            )
+            Button(onClick = onAllow, enabled = !allAllowed) {
+                Text(if (allAllowed) "Allowed" else if (micAllowed) "Allow camera" else "Allow microphone and camera")
+            }
         }
 
         Step("Help button", done = buttonOn, summary = "On") {

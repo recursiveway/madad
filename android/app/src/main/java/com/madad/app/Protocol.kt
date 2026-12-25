@@ -108,6 +108,10 @@ object Outgoing {
         .put("why", why.name.lowercase())
         .put("screen", screen.toJson())
 
+    fun photo(jpeg: ByteArray): JSONObject = JSONObject()
+        .put("type", "photo")
+        .put("photo", Base64.encodeToString(jpeg, Base64.NO_WRAP))
+
     fun stop(): String = JSONObject().put("type", "stop").toString()
 }
 
@@ -141,6 +145,9 @@ sealed interface Incoming {
         val callHome: Boolean,
     ) : Incoming
 
+    /** They asked about a paper. Say this, open the camera, or go back to it, and send the photo that they take. */
+    class Photo(val text: String, val audio: ByteArray?) : Incoming
+
     /** Nothing new to say. [target] is where the ring belongs now, or 0 to leave it. */
     class Wait(val target: Int) : Incoming
     data object NotHeard : Incoming
@@ -163,6 +170,7 @@ sealed interface Incoming {
                     listen = json.optBoolean("listen"),
                     callHome = json.optBoolean("callHome"),
                 )
+                "photo" -> Photo(json.getString("say"), audio(json))
                 "wait" -> Wait(json.getInt("target"))
                 "error" -> when (json.getString("reason")) {
                     "not_heard" -> NotHeard

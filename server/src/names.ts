@@ -99,3 +99,6 @@ export function whoFits(said: string, people: Named[]): string[] {
   // One person can fit by two of their names. Two people can also share one name, and stay two.
   return [...new Set((exact.length ? exact : best).map(({ person }) => person))].map(({ name }) => name);
 }
+
+/** Leaves out the dots under Hindi letters, as in "कागज़", because speech to text and print do not always have them. */
+export const withoutDots = (text: string) => text.normalize("NFD").replaceAll("\u093c", "");

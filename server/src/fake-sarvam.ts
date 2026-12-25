@@ -14,6 +14,8 @@ export const fake = {
   checked: [] as object[],
   /** Called before Prism answers, for example to be slow. */
   beforePrism: async () => {},
+  /** What Document AI reads on a photo, in each of its two modes. */
+  page: { printed: [{ text: "Bill 1,240.00" }], mixed: [{ text: "Bill 1240" }] } as Record<string, object[]>,
   /** Called before each chat reply, for example to be slow. */
   before: async () => {},
 };
@@ -35,6 +37,9 @@ const server = Bun.serve({
       const kind = { choice: scam > 0.5 ? "scam" : "money", probabilities: { scam, money: 1 - scam } };
       return Response.json({ answers: { kind, trick: { choice: trick, probabilities: { [trick]: 0.9 } } } });
     },
+    "/doc-ai/v1/job/parse": async (req) => Response.json({ job_id: (await req.formData()).get("content_type"), status: "pending" }),
+    "/doc-ai/v1/job/:id/status": () => Response.json({ status: "completed" }),
+    "/doc-ai/v1/job/:id/results": (req) => Response.json({ documents: [{ pages: [{ blocks: fake.page[req.params.id] }] }] }),
     "/chat/completions": async (req) => {
       fake.asked.push(await req.text());
       await fake.before();
@@ -59,11 +64,12 @@ export function resetFake(): void {
   fake.prism = { scam: 0.01, trick: "other" };
   fake.checked = [];
   fake.beforePrism = async () => {};
+  fake.page = { printed: [{ text: "Bill 1,240.00" }], mixed: [{ text: "Bill 1240" }] };
 }
 
 /** What the model says about a request. */
 export const request = (changes: object = {}) => ({
-  only_going_on: false, goal: "Video call Ashu", call: "video", who: "आशु", is_group: false, is_about_person: true, say: "ठीक है।",
+  only_going_on: false, goal: "Video call Ashu", call: "video", who: "आशु", is_group: false, is_about_person: true, is_about_paper: false, say: "ठीक है।",
   ...changes,
 });
 

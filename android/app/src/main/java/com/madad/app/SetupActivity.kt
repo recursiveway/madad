@@ -13,7 +13,7 @@ import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
 import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,13 +30,14 @@ import androidx.compose.ui.graphics.Color
 /** Where a family member sets Madad up, once. It is in English because the grandparent never sees it. */
 class SetupActivity : ComponentActivity() {
     private var micAllowed by mutableStateOf(false)
+    private var cameraAllowed by mutableStateOf(false)
     private var buttonOn by mutableStateOf(false)
-    private var micRefused by mutableStateOf(false)
+    private var refused = false
     private var onPicked: (Person) -> Unit = {}
 
-    private val askForMic = registerForActivityResult(RequestPermission()) { allowed ->
-        micAllowed = allowed
-        micRefused = !allowed
+    private val askForPermissions = registerForActivityResult(RequestMultiplePermissions()) { answers ->
+        refused = answers.containsValue(false)
+        lookAtPermissions()
     }
 
     /** Android lets us read only the one number that was picked, so no permission is needed. */
@@ -62,8 +63,9 @@ class SetupActivity : ComponentActivity() {
                     SetupScreen(
                         settings = settings,
                         micAllowed = micAllowed,
+                        cameraAllowed = cameraAllowed,
                         buttonOn = buttonOn,
-                        onAllowMic = ::allowMic,
+                        onAllow = ::allow,
                         onPickContact = ::pickContact,
                         onOpenAccessibility = { startActivity(Intent(ACTION_ACCESSIBILITY_SETTINGS)) },
                     )
@@ -74,18 +76,26 @@ class SetupActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        micAllowed = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        lookAtPermissions()
         buttonOn = getSystemService(AccessibilityManager::class.java)
             .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
             .any { it.resolveInfo.serviceInfo.packageName == packageName }
     }
 
-    private fun allowMic() {
+    private fun isAllowed(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun lookAtPermissions() {
+        micAllowed = isAllowed(Manifest.permission.RECORD_AUDIO)
+        cameraAllowed = isAllowed(Manifest.permission.CAMERA)
+    }
+
+    private fun allow() {
+        val missing = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA).filterNot(::isAllowed)
         // After two refusals Android stops showing the question, so open the app's settings instead.
-        if (micRefused && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+        if (refused && missing.none(::shouldShowRequestPermissionRationale)) {
             startActivity(Intent(ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
         } else {
-            askForMic.launch(Manifest.permission.RECORD_AUDIO)
+            askForPermissions.launch(missing.toTypedArray())
         }
     }
 

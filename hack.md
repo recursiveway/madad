@@ -27,6 +27,7 @@ They don't need to type, use menus or read English. A family member sets it up o
 - **Trouble during a call:** for example, the camera flips by mistake and Madad says which button fixes it.
 - **English bank messages:** Madad explains the SMS in simple Hindi.
 - **Fraud messages:** Madad warns them and offers to phone the family.
+- **Papers:** they take a photo of a bill or a letter, and Madad says what it is about.
 
 ## The fraud check with Sarvam Prism
 
@@ -40,6 +41,24 @@ Prism reads a Hindi message in English, translated by Mayura, because it took re
 
 Madad is told never to say that a message is genuine, because the check can make mistakes. It checks only the message they ask about, not every message that arrives.
 
+## Reading paper with Sarvam Document AI
+
+Many bills, bank letters and pension notices still come on paper. They can show Madad a paper too.
+
+1. They press the help button and ask, "Yeh kaagaz kya keh raha hai?"
+2. Madad opens the camera, with one big button to take the photo. The home screen gets no new button.
+3. Sarvam Document AI turns the photo into text. It is tried with printed Hindi and English.
+4. The text goes through the same fraud check as a message. Then Madad explains it in simple Hindi, or warns them and offers to phone the family.
+
+- **They take the photo themselves.** Madad opens the camera only when they ask about a paper, and never presses the button for them. The phone does not keep the photo.
+- **If the photo is not clear,** Madad says so and asks for another one. It does not guess. Document AI does not say that a photo is blurred: it reads a wrong amount instead. So Madad has every photo read twice, in two different ways, and compares. If too many words or numbers differ, it asks for a new photo. A single number that differs is left out. After three photos it says to ask the family.
+- **If a part of the paper is outside the photo,** it asks them to hold the phone a little higher.
+- **It never reads out medicine doses,** because one wrong digit could hurt someone. For a prescription, it says to ask the doctor, the chemist or the family. Plain code looks for words such as "mg" and "goli", so this does not depend on a model.
+- **A second model checks the explanation** against the paper before Madad says it. If it is wrong twice, Madad says to ask the family.
+- **One page at a time.** Photos and PDFs that somebody sends on WhatsApp can come later.
+
+The whole answer usually takes 2 to 5 seconds, without the voice. If the explanation has to be written again, it can take 9. A photo costs ₹1.00, because it is read twice. The limits for "not clear" come from made-up papers, so try them with real photos too. See [README.md](README.md).
+
 ## Safety limits
 
 - Madad never presses anything itself. The grandparent always does the tapping, and the ring lets the tap through.
@@ -49,6 +68,7 @@ Madad is told never to say that a message is genuine, because the check can make
 - It makes the phone louder for a task if it is too quiet, and puts the volume back afterwards.
 - When they want to call one person, it is built not to point to a call button that would ring a group or somebody else. Before each call step the model lists who would be called, and the server refuses the step if that is not the right person. Plain code also checks the name of the button and the title of the chat, so a group is refused even if the model is sure. The model can still misread a screen, so they should look at the name before they press.
 - It never points to a link in a message. Plain code refuses that too.
+- It opens the camera only when they ask about a paper, and closes it when the photo is read or they leave. Plain code checks that they really said a word for a paper.
 - It looks at the screen only during a task, and stops when the task is done. If the connection drops, the server keeps the task for two minutes, so that it can go on.
 - It does not read the screen when a banking or UPI app is open. It says, "Yahan main madad nahi kar sakta."
 - With every bank message it adds, "OTP kisi ko mat bataiye."
@@ -74,6 +94,8 @@ Madad is told never to say that a message is genuine, because the check can make
 | Speak the step | Bulbul v4 Flash, with a warm Hindi voice |
 | Check a message for fraud | Sarvam Prism |
 | Explain an English bank SMS | Mayura translates it, then Sarvam 105B makes it simple |
+| Read a photo of a paper | Sarvam Document AI, twice |
+| Explain a paper | Sarvam 105B, and Gemma 4 checks the explanation |
 
 ### How Madad sees the screen
 
@@ -103,6 +125,7 @@ Android app      opens the person's chat if their number is saved, plays the ste
 
 - Run the server somewhere that is always on, with a password. See [README.md](README.md).
 - Turn on zero data retention for the AI models. One-time codes are hidden in the labels, but a picture of the screen can still show them.
+- Settle how long Sarvam keeps the photos of papers. Its documentation says 45 days by default, and our account shows 8 days. Keeping nothing needs an enterprise contract.
 
 ## Repo layout
 

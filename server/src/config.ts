@@ -32,9 +32,13 @@ export const config = {
 
   stepModel: env.STEP_MODEL || "sarvam-105b",
   visionModel: env.VISION_MODEL || "gemma4",
+  /** Checks what the step model says about a paper. Sarvam 105B itself is no use for that: it objected to right answers. */
+  checkModel: "gemma4",
   /** Decides whether a message looks like a fraud. */
   decisionModel: "sarvam-prism",
   /** For the whole fraud check. It usually takes 0.1 seconds, and about 1 for a message in Hindi. */
   checkTimeoutMs: 4_000,
+  /** For reading a photo of a paper. It usually takes about 2.5 seconds. The phone waits 40 for the whole answer. */
+  readTimeoutMs: 12_000,
   reasoningEffort: env.REASONING_EFFORT || "none",
 };

@@ -51,5 +51,7 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.coroutines.android)
     implementation(libs.okhttp)
+    implementation(libs.camera.camera2)
+    implementation(libs.camera.view)
     testImplementation(libs.junit)
 }

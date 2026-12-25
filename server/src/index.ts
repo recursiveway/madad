@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import type { ServerWebSocket } from "bun";
 import { config } from "./config.ts";
+import { explainPaper, readPaper } from "./paper.ts";
 import type { ClientMessage, Screen, ServerMessage } from "./protocol.ts";
 import { understand } from "./request.ts";
 import { ApiError, synthesize, transcribe } from "./sarvam.ts";
@@ -87,6 +88,7 @@ const server = Bun.serve({
           speak: `${config.ttsModel} / ${config.ttsSpeaker}`,
           translate: config.translateModel,
           fraudCheck: config.decisionModel,
+          paper: "document ai",
         },
       });
     },
@@ -141,6 +143,15 @@ const server = Bun.serve({
       POST: route(async (req) => {
         const body = (await req.json()) as { text?: string; sender?: string };
         return Response.json(await explainMessage(textFrom(body.text, "text"), body.sender ?? "", req.signal));
+      }),
+    },
+    "/api/read-paper": {
+      POST: route(async (req) => {
+        const photo = new Uint8Array(await req.arrayBuffer());
+        if (photo.length === 0) throw new BadRequest("Send a JPEG photo as the body");
+        const paper = await readPaper(photo, req.signal);
+        if (paper.problem) return Response.json({ verdict: paper.problem });
+        return Response.json({ ...(await explainPaper(paper.text, req.signal)), text: paper.text });
       }),
     },
 

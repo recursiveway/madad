@@ -8,7 +8,8 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "eval": "bun evals/run.ts",
-    "eval:messages": "bun evals/messages.ts"
+    "eval:messages": "bun evals/messages.ts",
+    "eval:papers": "bun evals/papers.ts"
   },
   "devDependencies": {
     "@types/bun": "~1.3.14",

@@ -28,7 +28,9 @@ const val TAG = "Madad"
  *     press -> LISTENING -> THINKING -> SPEAKING -> WATCHING -> (screen changes) -> CHECKING -> SPEAKING -> ...
  *
  * If they ask for a person whose number was saved, THINKING also opens that person's chat. After a
- * question from Madad, SPEAKING goes to LISTENING by itself.
+ * question from Madad, SPEAKING goes to LISTENING by itself. If they ask about a paper, it goes
+ *
+ *     press -> LISTENING -> THINKING -> PHOTO -> (they take a photo) -> THINKING -> SPEAKING
  *
  * The screen is read only between a press and the end of that task. Everything here runs on the
  * main thread, so at most one question to the server is open at any time.
@@ -45,6 +47,9 @@ class MadadService : AccessibilityService() {
         CHECKING(HelpButton.Look.READY),
         SPEAKING(HelpButton.Look.SPEAKING),
         WATCHING(HelpButton.Look.READY),
+
+        /** The camera is open, and they take the photo of a paper. Madad does not look at the screen meanwhile. */
+        PHOTO(HelpButton.Look.READY),
 
         /** The task is over. The card stays a little, to hear it again or to call somebody. */
         CLOSING(HelpButton.Look.READY),
@@ -94,6 +99,12 @@ class MadadService : AccessibilityService() {
     private var nudgesLeft = 0
     private var inMoneyApp = false
 
+    /** How to take the photo, while the task is about a paper. */
+    private var howToTake: Speech? = null
+
+    /** The photo that the server still has to answer. It is only ever in memory. */
+    private var photo: ByteArray? = null
+
     /** How often in a row the server failed to answer. */
     private var misses = 0
 
@@ -120,6 +131,12 @@ class MadadService : AccessibilityService() {
         ring = Ring(this).also { it.attach() }
         card = Card(this).also { it.attach() }
         button = HelpButton(this, settings, onPress = ::onPress).also { it.attach() }
+        PaperCamera.listener = object : PaperCamera.Listener {
+            override fun onLaidOut() = arrange()
+            override fun onPhoto(jpeg: ByteArray) = if (mode == Mode.PHOTO) sendPhoto(jpeg) else Unit
+            override fun onFailed() = if (mode == Mode.PHOTO) giveUp(Phrase.FAILED) else Unit
+            override fun onLeft() = if (mode == Mode.PHOTO) onStop() else Unit
+        }
         settings.watchHidden {
             if (settings.buttonHidden && mode != Mode.IDLE) onStop()
             render()
@@ -143,6 +160,7 @@ class MadadService : AccessibilityService() {
 
     override fun onDestroy() {
         endTask()
+        PaperCamera.listener = null
         scope.cancel()
         detach()
         if (::settings.isInitialized) settings.stopWatching()
@@ -182,10 +200,13 @@ class MadadService : AccessibilityService() {
     private fun arrange() {
         val target = target?.toIntRect()
         val keyboard = if (mode == Mode.IDLE) null else reader.keyboard()?.toIntRect()
-        card?.keepClearOf(listOfNotNull(target, keyboard))
+        val shutter = PaperCamera.shutter
+        card?.keepClearOf(listOfNotNull(target, shutter, keyboard))
+        // Never less than before, so that the picture does not jump when the words change.
+        if (mode == Mode.PHOTO) card?.area?.let { PaperCamera.cardEnd = maxOf(PaperCamera.cardEnd, it.bottom) }
         // The text they write is right above the keyboard, with the send button at the end, under the help button.
         val writing = keyboard?.let { it.copy(top = it.top - (WRITING_LINE * resources.displayMetrics.density).toInt()) }
-        button?.keepClearOf(listOfNotNull(target, card?.area, writing))
+        button?.keepClearOf(listOfNotNull(target, shutter, card?.area, writing, PaperCamera.preview))
     }
 
     // --- Buttons ---
@@ -208,7 +229,9 @@ class MadadService : AccessibilityService() {
     /** Says the last words again, exactly as before. */
     private fun repeat() {
         val said = said ?: return
-        if (mode == Mode.CHECKING) {
+        if (mode == Mode.PHOTO) {
+            takePhoto(said)
+        } else if (mode == Mode.CHECKING) {
             // The next step may be on its way, so do not lose it. It waits until this is spoken.
             if (speech == null) speakAside(said)
         } else {
@@ -240,6 +263,7 @@ class MadadService : AccessibilityService() {
     /** With [answering], they are asked something, and the question stays on the card meanwhile. */
     private fun listen(answering: Boolean = false) {
         stopSpeech()
+        PaperCamera.close()
         link?.dropQuestion()
         offered = emptyList()
         cardAtTop = false
@@ -265,17 +289,21 @@ class MadadService : AccessibilityService() {
     /** Adds a picture to [read], sends it, and waits for the server's answer to arrive in [onMessage]. */
     private fun ask(next: Mode, read: Screen, message: (Screen) -> JSONObject) = enter(next) {
         val screen = reader.withPicture(read) ?: return@enter refuse()
-        val link = link ?: ServerLink(settings, ::onMessage, ::onLost).also { link = it }
         lastScreen = screen
+        sendAndWait(message(screen), ANSWER_TIMEOUT)
+    }
+
+    private suspend fun sendAndWait(question: JSONObject, timeout: Long) {
+        val link = link ?: ServerLink(settings, ::onMessage, ::onLost).also { link = it }
         lastSentAt = now()
-        link.ask(message(screen))
+        link.ask(question)
 
         delay(SLOW_AFTER)
-        if (next == Mode.THINKING) {
+        if (mode == Mode.THINKING) {
             speech?.join()
             speaker.say(Phrase.WAIT)
         }
-        delay(lastSentAt + ANSWER_TIMEOUT - now())
+        delay(lastSentAt + timeout - now())
         Log.e(TAG, "The server did not answer in time")
         missed()
     }
@@ -321,6 +349,7 @@ class MadadService : AccessibilityService() {
         stopSpeech()
         endTask()
         offered = people
+        cardAtTop = false
         val lines = if (people.isEmpty()) listOf(phrase) else listOf(phrase, Phrase.CALL_HOME)
         say(Speech(phrase.text) { lines.forEach { speaker.say(it) } })
     }
@@ -344,7 +373,9 @@ class MadadService : AccessibilityService() {
     }
 
     private fun afterSpeaking() {
+        val howToTake = howToTake
         when {
+            howToTake != null -> takePhoto(howToTake) // The camera closed when they pressed the button.
             understood -> watch()
             inMoneyApp -> onStop()
             else -> {
@@ -436,6 +467,33 @@ class MadadService : AccessibilityService() {
         ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED) }
     }
 
+    // --- Photo of a paper ---
+
+    /** Opens the camera, or goes back to it after a photo that was not clear. They press the button there themselves. */
+    private fun takePhoto(how: Speech) {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return giveUp(Phrase.NO_CAMERA)
+        howToTake = how
+        photo = null
+        cardAtTop = true // The button for the photo is at the bottom.
+        show(how)
+        PaperCamera.open(this)
+        enter(Mode.PHOTO) {
+            speech?.join()
+            repeat(PHOTO_REMINDERS) {
+                how.speak()
+                delay(REMIND_AFTER)
+            }
+            giveUp(Phrase.RESTING)
+        }
+    }
+
+    private fun sendPhoto(jpeg: ByteArray) {
+        photo = jpeg
+        said = null
+        words = "ज़रा रुकिए, मैं कागज़ पढ़ रहा हूँ।"
+        enter(Mode.THINKING) { sendAndWait(Outgoing.photo(jpeg), PHOTO_TIMEOUT) }
+    }
+
     // --- Ring ---
 
     /** Puts the ring around [label], or takes it away. Nothing of Madad may cover what is in the ring. */
@@ -474,6 +532,9 @@ class MadadService : AccessibilityService() {
         nudgesLeft = 0
         misses = 0
         inMoneyApp = false
+        howToTake = null
+        photo = null
+        PaperCamera.close()
     }
 
     // --- Server ---
@@ -486,6 +547,7 @@ class MadadService : AccessibilityService() {
         when (message) {
             is Incoming.Heard -> {
                 understood = true
+                howToTake = null
                 said = null
                 pointAt(null) // They want something new, so the old step no longer counts.
                 words = "“${message.text}”"
@@ -509,6 +571,10 @@ class MadadService : AccessibilityService() {
                         say(speech) { if (message.listen) listen(answering = true) else afterSpeaking() }
                     }
                 }
+            }
+            is Incoming.Photo -> {
+                saidBack = true
+                takePhoto(Speech(message.text) { speaker.say(message.text, message.audio) })
             }
             is Incoming.Wait -> {
                 labelNumber(message.target)?.let(::pointAt)
@@ -537,6 +603,7 @@ class MadadService : AccessibilityService() {
         if (!understood || ++misses >= 2) return giveUp(Phrase.FAILED)
         enter(mode) {
             delay(TRY_AGAIN_AFTER)
+            photo?.let { return@enter sendPhoto(it) }
             val screen = reader.read() ?: return@enter refuse()
             ask(mode, screen) { Outgoing.screen(it, Why.CHANGED) }
         }
@@ -577,7 +644,10 @@ class MadadService : AccessibilityService() {
         const val GIVE_UP_AFTER = 60_000L
         const val SLOW_AFTER = 6_000L
         const val ANSWER_TIMEOUT = 25_000L
+        const val PHOTO_TIMEOUT = 40_000L // A photo takes long to send on a weak network.
         const val TRY_AGAIN_AFTER = 1_000L
+        const val PHOTO_REMINDERS = 3
+        const val REMIND_AFTER = 20_000L
         const val OPEN_TIMEOUT = 8_000L
         const val ALREADY_OPEN = 3_000L
         const val CHECK_OPEN = 400L
