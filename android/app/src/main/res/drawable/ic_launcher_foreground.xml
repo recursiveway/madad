@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A speech bubble with a question mark. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,30H70A8,8 0,0 1,78 38V60A8,8 0,0 1,70 68H56L44,79V68H38A8,8 0,0 1,30 60V38A8,8 0,0 1,38 30Z" />
+    <path
+        android:pathData="M48,43.5A6,6 0,1 1,56.5 49C54.6,50 54,51 54,53.5"
+        android:strokeWidth="4"
+        android:strokeColor="@color/madad_blue"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="@color/madad_blue"
+        android:pathData="M51.5,60A2.5,2.5 0,1 1,56.5 60A2.5,2.5 0,1 1,51.5 60Z" />
+</vector>

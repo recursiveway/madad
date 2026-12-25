@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Madad</string>
+    <string name="service_summary">A help button that speaks one small step at a time in Hindi</string>
+    <string name="service_description">Madad shows a help button on the screen. After the button is pressed, it reads the text and button names on the screen to speak the next step in Hindi. It stops when the task is done. It never presses anything, and it does not read banking or UPI apps.</string>
+</resources>

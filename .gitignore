@@ -1,0 +1,19 @@
+.gradle/
+build/
+.kotlin/
+.idea/
+*.iml
+.DS_Store
+captures/
+.cxx/
+*.keystore
+*.jks
+
+# Holds the path to the Android SDK on this computer.
+local.properties
+
+# Server. .env holds the API keys. Never commit it.
+node_modules/
+.env
+.env.*
+!.env.example
