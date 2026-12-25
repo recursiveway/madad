@@ -42,7 +42,7 @@ class ScreenReader(private val service: AccessibilityService) {
         val root = window?.root
             ?: return@withContext Screen(app = "", appName = "", title = "", size.x, size.y, labels = emptyList())
 
-        val labels = Collector(size).apply { collect(root, press = null, parentText = "") }.labels
+        val labels = Collector(size).apply { collect(root, row = null, tappable = false) }.labels
         if (AppGuard.isUpiPinPage(labels)) return@withContext null
 
         val app = root.packageName?.toString().orEmpty()
@@ -115,40 +115,64 @@ class ScreenReader(private val service: AccessibilityService) {
 
     // --- Labels ---
 
+    /**
+     * Everything that is pressed as one thing becomes one label. A chat row is the chat's name with
+     * the last message in [Label.more], so that a name in the message is not taken for the chat.
+     */
     private inner class Collector(private val size: Point) {
         val labels = ArrayList<Label>()
 
-        /** [press] is the nearest row or button around [node] that can be tapped. */
-        fun collect(node: AccessibilityNodeInfo, press: AccessibilityNodeInfo?, parentText: String) {
+        /** [row] is the nearest row or button around [node], and [tappable] is true inside anything that can be tapped. */
+        fun collect(node: AccessibilityNodeInfo, row: Row?, tappable: Boolean) {
             if (!node.isVisibleToUser || labels.size >= MAX_LABELS) return
 
             val box = Rect().also(node::getBoundsInScreen)
-            val tappable = press != null || node.isClickable
-            // A ring around half the screen points at nothing, so then the item itself gets it.
-            val target = if (node.isClickable && isSmall(box)) node else press?.takeIf { isSmall(boxOf(it)) } ?: node
+            // Half the screen is not a button, even if the app says so. Then its texts stay separate.
+            val isRow = node.isClickable && isSmall(box) && !box.isEmpty
+            val mine = if (isRow) Row(node, box) else row
+            val start = labels.size
+
             val text = textOf(node)
-            // Many buttons repeat their own name on the text inside them.
-            if (text.isNotEmpty() && text != parentText && !box.isEmpty) {
-                labels += Label(text, roleOf(node), tappable, box, node, target)
+            if (mine != null) {
+                mine.add(node, text)
+            } else if (text.isNotEmpty() && !box.isEmpty) {
+                labels += Label(text, emptyList(), roleOf(node), tappable || node.isClickable, box, node, node)
             }
-
-            val before = labels.size
             for (i in 0 until node.childCount) {
-                node.getChild(i)?.let {
-                    collect(it, if (node.isClickable) node else press, text.ifEmpty { parentText })
-                }
+                node.getChild(i)?.let { collect(it, mine, tappable || node.isClickable) }
             }
-            // Nothing in it has a name. The picture still shows what it is, so give it a number.
-            if (node.isClickable && text.isEmpty() && labels.size == before && isSmall(box) && !box.isEmpty) {
-                val role = roleOf(node).let { if (it == "text" || it == "image") "button" else it }
-                labels += Label("", role, tappable = true, box, node, node)
-            }
-        }
 
-        private fun boxOf(node: AccessibilityNodeInfo) = Rect().also(node::getBoundsInScreen)
+            // A row without any text is an icon. The picture still shows what it is, so it gets a number
+            // too, unless it only wraps buttons of its own.
+            if (isRow && (mine!!.name != null || labels.size == start)) labels.add(start, mine.label())
+        }
 
         private fun isSmall(box: Rect) =
             box.width().toLong() * box.height() < size.x.toLong() * size.y / 4
+    }
+
+    /** Gathers the texts of one thing that can be pressed. The first one is its name. */
+    private inner class Row(private val node: AccessibilityNodeInfo, private val box: Rect) {
+        var name: Pair<AccessibilityNodeInfo, String>? = null
+            private set
+        private val more = LinkedHashSet<String>()
+
+        fun add(part: AccessibilityNodeInfo, text: String) {
+            when {
+                text.isEmpty() -> Unit
+                name == null -> name = part to text
+                text != name?.second -> more += text // Many buttons repeat their name on the text inside.
+            }
+            // A tick or a switch inside the row often has no text of its own.
+            @Suppress("DEPRECATION") // The replacement needs Android 16.
+            if (part !== node && part.isCheckable && text.isEmpty()) more += if (part.isChecked) "on" else "off"
+            if (part.isSelected) more += "selected"
+        }
+
+        fun label(): Label {
+            val role = roleOf(node).let { if (it == "text" || it == "image") "button" else it }
+            return Label(name?.second.orEmpty(), more.toList(), role, tappable = true, box, name?.first ?: node, node)
+        }
     }
 
     private fun textOf(node: AccessibilityNodeInfo): String {

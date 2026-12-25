@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS
 import android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS
 import android.view.accessibility.AccessibilityManager
@@ -13,10 +14,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -26,10 +29,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -52,10 +57,24 @@ class SetupActivity : ComponentActivity() {
     private var micAllowed by mutableStateOf(false)
     private var buttonOn by mutableStateOf(false)
     private var micRefused by mutableStateOf(false)
+    private var onPicked: (Person) -> Unit = {}
 
     private val askForMic = registerForActivityResult(RequestPermission()) { allowed ->
         micAllowed = allowed
         micRefused = !allowed
+    }
+
+    /** Android lets us read only the one number that was picked, so no permission is needed. */
+    private val contactPicker = registerForActivityResult(StartActivityForResult()) { result ->
+        val picked = result.data?.data ?: return@registerForActivityResult
+        contentResolver.query(picked, arrayOf(Phone.DISPLAY_NAME, Phone.NUMBER), null, null, null)?.use {
+            if (it.moveToFirst()) onPicked(Person(it.getString(0).orEmpty(), it.getString(1).orEmpty()))
+        }
+    }
+
+    private fun pickContact(use: (Person) -> Unit) {
+        onPicked = use
+        contactPicker.launch(Intent(Intent.ACTION_PICK, Phone.CONTENT_URI))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -72,6 +91,7 @@ class SetupActivity : ComponentActivity() {
                         micAllowed = micAllowed,
                         buttonOn = buttonOn,
                         onAllowMic = ::allowMic,
+                        onPickContact = ::pickContact,
                         onOpenAccessibility = { startActivity(Intent(ACTION_ACCESSIBILITY_SETTINGS)) },
                     )
                 }
@@ -103,6 +123,7 @@ private fun SetupScreen(
     micAllowed: Boolean,
     buttonOn: Boolean,
     onAllowMic: () -> Unit,
+    onPickContact: (use: (Person) -> Unit) -> Unit,
     onOpenAccessibility: () -> Unit,
 ) {
     Column(
@@ -116,7 +137,7 @@ private fun SetupScreen(
         Text("Do these four things once. After that, only the round मदद button is needed.")
 
         ServerStep(settings)
-        NamesStep(settings)
+        PeopleStep(settings, onPickContact)
 
         Step("3. Microphone", done = micAllowed) {
             Text("Madad listens only after the button is pressed.")
@@ -129,7 +150,9 @@ private fun SetupScreen(
                     "After the button is pressed, Madad takes a picture of the screen at each step and reads its " +
                     "text and button names. It sends them, with the spoken request, to your server and Sarvam AI " +
                     "to choose the next step, and draws a ring around what to press. It stops when the task is " +
-                    "done. It never presses anything, and it does not read banking or UPI apps.",
+                    "done.\n\nTo help call someone from step 2, it opens their WhatsApp chat. It never presses " +
+                    "anything, so only the person holding the phone can start the call. It does not read " +
+                    "banking or UPI apps.",
             )
             Button(onClick = onOpenAccessibility) {
                 Text(if (buttonOn) "Open accessibility settings" else "Turn on the button")
@@ -195,21 +218,62 @@ private fun ServerStep(settings: Settings) {
 }
 
 @Composable
-private fun NamesStep(settings: Settings) {
-    var names by rememberSaveable { mutableStateOf(settings.names.joinToString(", ")) }
+private fun PeopleStep(settings: Settings, onPickContact: (use: (Person) -> Unit) -> Unit) {
+    val context = LocalContext.current
+    var people by remember { mutableStateOf(settings.people) }
+    var problem by remember { mutableStateOf("") }
 
-    Step("2. Family names", done = names.isNotBlank()) {
-        Text("Write the names as they are saved in WhatsApp, with commas between them. This helps Madad hear them correctly.")
-        OutlinedTextField(
-            value = names,
-            onValueChange = {
-                names = it
-                settings.names = it.split(',')
-            },
-            label = { Text("Names") },
-            placeholder = { Text("Ashu, Priya, Rohan") },
-            modifier = Modifier.fillMaxWidth(),
+    fun save(changed: List<Person>) {
+        people = changed
+        settings.people = changed.filter { it.name.isNotBlank() }.map { it.copy(name = it.name.trim()) }
+    }
+
+    Step("2. Family", done = people.any { it.name.isNotBlank() && it.canOpen }) {
+        Text(
+            "Add the people they call. Write the name they say out loud, such as Ashu. With a number, Madad " +
+                "opens that person's WhatsApp chat by itself, and they only press the call button.",
         )
+        people.forEachIndexed { index, person ->
+            fun change(to: Person) = save(people.toMutableList().also { it[index] = to })
+
+            OutlinedTextField(
+                value = person.name,
+                onValueChange = { change(person.copy(name = it)) },
+                label = { Text("Name they say") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = person.number,
+                onValueChange = { change(person.copy(number = it)) },
+                label = { Text("WhatsApp number") },
+                supportingText = {
+                    if (person.number.isNotBlank() && !person.canOpen) Text("This does not look like a full number.")
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (person.canOpen) {
+                    TextButton(onClick = {
+                        problem = if (person.openChat(context) == null) "WhatsApp is not on this phone." else ""
+                    }) { Text("Test: open chat") }
+                } else {
+                    TextButton(onClick = { onPickContact { change(person.copy(number = it.number)) } }) {
+                        Text("Find number")
+                    }
+                }
+                TextButton(onClick = { save(people.toMutableList().also { it.removeAt(index) }) }) { Text("Remove") }
+            }
+            HorizontalDivider()
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { onPickContact { save(people + it) } }) { Text("Add from contacts") }
+            TextButton(onClick = { save(people + Person("", "")) }) { Text("Type instead") }
+        }
+        Text("Numbers without a country code are taken as Indian (+91). They are used only on this phone, to open the chat.")
+        if (problem.isNotEmpty()) Text(problem)
     }
 }
 

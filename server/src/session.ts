@@ -1,10 +1,14 @@
 import type { ClientMessage, Label, Screen, ServerMessage } from "./protocol.ts";
+import { understand } from "./request.ts";
 import { synthesize, transcribe } from "./sarvam.ts";
 import { explainMessage } from "./sms.ts";
-import { type Decision, decide, type Turn } from "./steps.ts";
+import { type Decision, decide, type Question, topOf, type Turn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
 const MAX_TURNS = 24;
+
+/** The same step is given again, more simply, if the screen keeps changing for this long without progress. */
+const SAY_AGAIN_AFTER_MS = 8_000;
 
 /** A step that was spoken, and the screen it was spoken for. */
 interface Step {
@@ -49,7 +53,15 @@ function isRepeat(last: Step, next: Step): boolean {
 export class Session {
   private turns: Turn[] = [];
   private names: string[] = [];
+  private goal = "";
+  private callOnly = "";
+  /** Whose chat the phone was told to open, and the top of the screen before that. Until the new screen arrives. */
+  private opening: { name: string; before: string[] } | null = null;
+  private opened: Question["opened"];
   private lastStep: Step | null = null;
+  private lastSaidAt = 0;
+  /** True after the screen changed but the step did not, and Madad stayed quiet about it. */
+  private stayedQuiet = false;
   private work: AbortController | null = null;
 
   constructor(private readonly send: (message: ServerMessage) => void) {}
@@ -63,9 +75,10 @@ export class Session {
 
     try {
       if (message.type === "speak") {
-        await this.hear(message.audio, message.names, message.screen, work.signal);
+        this.names = message.names;
+        await this.hear(message.audio, message.openable, message.screen, work.signal);
       } else if (this.turns.length > 0) {
-        await this.advance(message.screen, work.signal);
+        await this.look(message.screen, message.why, work.signal);
       }
     } catch (error) {
       if (work.signal.aborted) return;
@@ -80,68 +93,131 @@ export class Session {
     this.forget();
   }
 
-  private async hear(audio: string, names: string[], screen: Screen, signal: AbortSignal) {
-    const text = await transcribe(Uint8Array.fromBase64(audio), names, signal);
+  private async hear(audio: string, openable: string[], screen: Screen, signal: AbortSignal) {
+    const text = await transcribe(Uint8Array.fromBase64(audio), this.names, signal);
     signal.throwIfAborted();
     console.log(`heard: ${text || "(nothing)"}`);
     if (!text) return this.send({ type: "error", reason: "not_heard" });
 
     this.send({ type: "heard", text });
-    this.names = names;
-    this.lastStep = null; // They spoke, so they get an answer even if it is the same step again.
     this.remember({ who: "user", text });
-    await this.advance(screen, signal);
+    this.opening = null;
+    this.lastStep = null; // They spoke, so they get an answer even if it is the same step again.
+
+    const request = await understand(this.turns, openable, signal);
+    signal.throwIfAborted();
+    if (request.isNew || !this.goal) {
+      this.goal = request.goal;
+      this.callOnly = request.callOnly;
+      this.opened = undefined;
+    }
+    if (request.askWhich.length) return this.say(`${request.askWhich.join(" या ")}, इनमें से कौन?`, {}, signal);
+    if (!request.say) return this.act(await this.choose(screen, false, false, signal), screen, "changed", signal);
+
+    if (request.chatWith) {
+      this.opening = { name: request.chatWith, before: topOf(screen) };
+      // The phone opens the chat and then sends it, so there is nothing to choose on this screen.
+      return this.sayBack(request.say, request.chatWith, signal);
+    }
+    // The first step is chosen while they hear what was understood, so there is no silence in between.
+    const next = this.choose(screen, false, false, signal);
+    next.catch(() => {}); // It is awaited below. This only stops a warning if the voice fails first.
+    await this.sayBack(request.say, "", signal);
+    await this.act(await next, screen, "changed", signal);
   }
 
-  private async advance(screen: Screen, signal: AbortSignal) {
-    const decision = await decide(this.turns, screen, this.names, signal);
-    signal.throwIfAborted();
+  private async look(screen: Screen, why: "changed" | "interrupted" | "stuck", signal: AbortSignal) {
+    if (why === "interrupted") this.lastStep = null; // They did not hear all of it, so it may be said again.
+    console.log(`screen ${why}`);
+    if (this.opening) {
+      // WhatsApp may be slow, and then somebody else's chat is still open. Its title was there before.
+      const { name, before } = this.opening;
+      this.opened = { name, appeared: topOf(screen).filter((text) => !before.includes(text)) };
+      this.opening = null;
+    }
+    const goingNowhere = this.stayedQuiet && Date.now() - this.lastSaidAt > SAY_AGAIN_AFTER_MS;
+    const stuck = why === "stuck" || (why === "changed" && goingNowhere);
+    const decision = await this.choose(screen, true, stuck, signal);
+    await this.act(decision, screen, stuck ? "stuck" : "changed", signal);
+  }
 
+  private async choose(screen: Screen, mayWait: boolean, stuck: boolean, signal: AbortSignal) {
+    const { turns, names, goal, callOnly, opened } = this;
+    const decision = await decide({ turns: [...turns], screen, names, goal, callOnly, opened, mayWait, stuck }, signal);
+    signal.throwIfAborted();
+    return decision;
+  }
+
+  private async act(decision: Decision, screen: Screen, why: "changed" | "stuck", signal: AbortSignal) {
     switch (decision.kind) {
       case "wait":
         // The ring stays where the last step put it.
+        this.stayedQuiet = true;
         return this.send({ type: "wait", target: 0 });
       case "explain_message": {
-        const message = screen.labels[decision.target - 1]!.text;
-        return this.say(await explainMessage(message, signal), 0, true, signal);
+        const { text, more = "" } = screen.labels[decision.target - 1]!;
+        return this.say(await explainMessage(`${text} ${more}`.trim(), signal), { done: true }, signal);
       }
       case "step": {
         // The picture is large and no longer needed.
         const step: Step = { decision, screen: { ...screen, screenshot: undefined } };
-        if (this.lastStep && isRepeat(this.lastStep, step)) {
+        const again = this.lastStep !== null && isRepeat(this.lastStep, step);
+        if (again && why !== "stuck") {
           console.log("  same step as before, so staying quiet");
+          this.stayedQuiet = true;
           // Quiet means the ring must not wander off to something else either.
-          const target = sameItem(itemOf(this.lastStep), itemOf(step)) ? decision.target : 0;
+          const target = sameItem(itemOf(this.lastStep!), itemOf(step)) ? decision.target : 0;
           return this.send({ type: "wait", target });
         }
-        await this.say(decision.say, decision.target, false, signal);
+        await this.say(decision.say, { target: decision.target, again }, signal);
         this.lastStep = step;
         return;
       }
       case "done":
       case "cannot_help":
-        return this.say(decision.say, 0, true, signal);
+        return this.say(decision.say, { done: true }, signal);
     }
   }
 
-  private async say(text: string, target: number, done: boolean, signal: AbortSignal) {
+  private async sayBack(text: string, open: string, signal: AbortSignal) {
+    const audio = await this.voice(text, signal);
+    this.send({ type: "understood", say: text, audio, open });
+  }
+
+  private async say(
+    text: string,
+    { target = 0, again = false, done = false }: { target?: number; again?: boolean; done?: boolean },
+    signal: AbortSignal,
+  ) {
+    const audio = await this.voice(text, signal);
+    this.stayedQuiet = false;
+    this.send({ type: "say", say: text, audio, target, again, done });
+    if (done) this.forget();
+  }
+
+  /** Makes the audio, and remembers that it was said. Empty if the voice failed: the phone has its own. */
+  private async voice(text: string, signal: AbortSignal): Promise<string> {
     let audio = "";
     try {
       audio = await synthesize(text, signal);
     } catch (error) {
-      // The phone can still speak the text with its own voice.
       if (!signal.aborted) console.error("  voice failed:", error);
     }
     signal.throwIfAborted();
     console.log(`says: ${text}`);
     this.remember({ who: "madad", text });
-    this.send({ type: "say", say: text, audio, target, done });
-    if (done) this.forget();
+    this.lastSaidAt = Date.now();
+    return audio;
   }
 
   private forget() {
     this.turns = [];
+    this.goal = "";
+    this.callOnly = "";
+    this.opening = null;
+    this.opened = undefined;
     this.lastStep = null;
+    this.stayedQuiet = false;
   }
 
   private remember(turn: Turn) {

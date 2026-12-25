@@ -39,7 +39,9 @@ object AppGuard {
     private val UPI_PIN_HEADING = Regex("""\bupi pin\b""", RegexOption.IGNORE_CASE)
 
     fun isUpiPinPage(labels: List<Label>): Boolean =
-        labels.any { it.text.length <= 40 && UPI_PIN_HEADING.containsMatchIn(it.text) }
+        labels.any { label ->
+            (label.more + label.text).any { it.length <= 40 && UPI_PIN_HEADING.containsMatchIn(it) }
+        }
 
     private val SECRET_WORD =
         Regex("""\b(otp|one[- ]time|verification code|passcode|cvv|pin)\b|ओटीपी""", RegexOption.IGNORE_CASE)

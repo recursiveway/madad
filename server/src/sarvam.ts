@@ -49,7 +49,10 @@ export async function transcribe(wav: Uint8Array<ArrayBuffer>, names: string[], 
   form.set("mode", "codemix");
   form.set("language_code", "hi-IN");
   // Family names are what the model is most likely to mishear.
-  const keyterms = ["WhatsApp", ...names].map((n) => n.trim()).filter((n) => n && n.length <= 64);
+  // Names come from the phone's contacts. Sarvam rejects the whole request for a comma in one, or if one comes twice.
+  const plain = (name: string) => name.replace(/[^\p{L}\p{M}\p{N}.'-]+/gu, " ").trim();
+  const terms = ["WhatsApp", ...names].map(plain).filter((term) => term && term.length <= 64);
+  const keyterms = [...new Map(terms.map((term) => [term.toLowerCase(), term])).values()];
   form.set("keyterms", JSON.stringify(keyterms.slice(0, 50)));
 
   const res = await post<{ transcript: string }>(config.sarvam, "/speech-to-text", form, signal);

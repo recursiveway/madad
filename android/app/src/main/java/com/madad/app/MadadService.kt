@@ -9,6 +9,7 @@ import android.media.ToneGenerator
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import com.madad.app.Outgoing.Why
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -22,6 +23,8 @@ const val TAG = "Madad"
  * Runs one task from the button press to "ho gaya":
  *
  *     press -> LISTENING -> THINKING -> SPEAKING -> WATCHING -> (screen changes) -> THINKING -> ...
+ *
+ * If they ask for a person whose number was saved, THINKING also opens that person's chat.
  *
  * The screen is read only between a press and the end of that task. Everything here runs on the
  * main thread, so at most one question to the server is open at any time.
@@ -55,14 +58,16 @@ class MadadService : AccessibilityService() {
     private var understood = false
     private var lastScreen: Screen? = null
     private var lastSentAt = 0L
-    private var lastStep: Incoming.Say? = null
     private var lastSpokeAt = 0L
-    private var remindersLeft = 0
+    private var nudgesLeft = 0
     private var inMoneyApp = false
 
     /** The check that follows a screen change, and whether the screen changed again since it began. */
     private var look: Job? = null
     private var changedAgain = false
+
+    /** The sentence that says back what they asked for. It is finished even if the screen changes. */
+    private var sayingBack: Job? = null
 
     /** What the ring is around, and the loop that keeps the ring on it. */
     private var pointed: Label? = null
@@ -81,7 +86,7 @@ class MadadService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         // Outside a task, screen changes are ignored without looking at them.
-        if (mode == Mode.WATCHING) lookSoon()
+        if (isLooking()) lookSoon()
     }
 
     override fun onInterrupt() = Unit
@@ -111,6 +116,7 @@ class MadadService : AccessibilityService() {
     }
 
     private fun onStop() {
+        sayingBack?.cancel()
         endTask()
         enter(Mode.IDLE) {}
     }
@@ -126,6 +132,7 @@ class MadadService : AccessibilityService() {
     }
 
     private fun listen() = enter(Mode.LISTENING) {
+        sayingBack?.cancel()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             return@enter announce(Phrase.NO_MIC)
         }
@@ -135,7 +142,7 @@ class MadadService : AccessibilityService() {
         beep()
         val request = recorder.record() ?: return@enter announce(Phrase.NOT_HEARD)
         val screen = reader.read() ?: return@enter refuse()
-        ask(screen) { Outgoing.speak(request, settings.names, it) }
+        ask(screen) { Outgoing.speak(request, settings.people, it) }
     }
 
     /** Adds a picture to [read], sends it, and waits for the server's answer to arrive in [onMessage]. */
@@ -154,6 +161,7 @@ class MadadService : AccessibilityService() {
     }
 
     private fun announce(phrase: Phrase) = enter(Mode.SPEAKING) {
+        sayingBack?.cancel()
         speaker.say(phrase)
         lastSpokeAt = now()
         watchOrRest()
@@ -162,7 +170,7 @@ class MadadService : AccessibilityService() {
     /** A banking or UPI app is open. Says so once, and stays quiet until the person leaves it. */
     private fun refuse() {
         inMoneyApp = true
-        remindersLeft = 0
+        nudgesLeft = 0
         announce(Phrase.BLOCKED)
     }
 
@@ -173,19 +181,23 @@ class MadadService : AccessibilityService() {
         }
     }
 
-    /** Waits for the screen to change. Repeats the step if nothing happens, then gives up. */
+    /** Waits for the screen to change. If nothing happens, asks for simpler words, then gives up. */
     private fun watch() = enter(Mode.WATCHING) {
         lookSoon() // It may have changed while Madad was speaking.
-        while (remindersLeft > 0) {
-            delay(lastSpokeAt + REMIND_AFTER - now())
-            remindersLeft--
-            lastStep?.let { speaker.say(it.text, it.audio) }
-            lastSpokeAt = now()
+        if (nudgesLeft > 0) {
+            val patience = if (nudgesLeft == NUDGES) FIRST_NUDGE_AFTER else NEXT_NUDGE_AFTER
+            delay(lastSpokeAt + patience - now())
+            nudgesLeft--
+            val screen = reader.read() ?: return@enter refuse()
+            return@enter ask(screen) { Outgoing.screen(it, Why.STUCK) }
         }
         delay(lastSpokeAt + GIVE_UP_AFTER - now())
         endTask()
         announce(Phrase.RESTING)
     }
+
+    /** While Madad speaks during a task too, because they may press before the sentence ends. */
+    private fun isLooking() = mode == Mode.WATCHING || (mode == Mode.SPEAKING && understood)
 
     private fun lookSoon() {
         if (look?.isActive == true) {
@@ -197,18 +209,46 @@ class MadadService : AccessibilityService() {
                 // Let the new screen settle, and never ask the server too often.
                 delay(maxOf(SETTLE, lastSentAt + MIN_GAP - now()))
                 changedAgain = false
-                if (mode != Mode.WATCHING) return@launch
+                if (!isLooking()) return@launch
 
                 val screen = reader.read()
-                if (mode != Mode.WATCHING) return@launch
+                if (!isLooking()) return@launch
                 if (screen == null) {
                     if (!inMoneyApp) refuse()
-                } else {
-                    inMoneyApp = false
-                    if (screen.digest != lastScreen?.digest) ask(screen, Outgoing::screen)
+                    continue
                 }
-            } while (changedAgain && mode == Mode.WATCHING)
+                inMoneyApp = false
+                val last = lastScreen
+                if (mode == Mode.SPEAKING) {
+                    // Only a new page is worth cutting the sentence off. Smaller changes wait until it ends.
+                    if (last != null && !screen.isSamePageAs(last)) ask(screen) { Outgoing.screen(it, Why.INTERRUPTED) }
+                } else if (screen.digest != last?.digest) {
+                    ask(screen) { Outgoing.screen(it, Why.CHANGED) }
+                }
+            } while (changedAgain && isLooking())
         }
+    }
+
+    // --- Opening a chat ---
+
+    /** Opens [name]'s chat and waits until it is there. If it cannot be opened, the steps go on from this screen. */
+    private fun openChat(name: String) = enter(Mode.THINKING) {
+        val before = reader.read() ?: return@enter refuse()
+        val app = settings.people.firstOrNull { it.name == name && it.canOpen }?.openChat(this@MadadService)
+        Log.i(TAG, if (app == null) "The chat could not be opened" else "Opening the chat in $app")
+
+        var screen = before
+        val started = now()
+        while (app != null && now() - started < OPEN_TIMEOUT) {
+            delay(CHECK_OPEN)
+            val next = reader.read() ?: return@enter refuse()
+            val still = next.digest == screen.digest
+            screen = next
+            // The chat may have been open already. Then nothing changes, and waiting longer does not help.
+            val opened = next.digest != before.digest || now() - started > ALREADY_OPEN
+            if (still && opened && next.app == app) break
+        }
+        ask(screen) { Outgoing.screen(it, Why.CHANGED) }
     }
 
     // --- Ring ---
@@ -248,8 +288,7 @@ class MadadService : AccessibilityService() {
         understood = false
         lastScreen = null
         pointAt(null)
-        lastStep = null
-        remindersLeft = 0
+        nudgesLeft = 0
         inMoneyApp = false
     }
 
@@ -264,15 +303,24 @@ class MadadService : AccessibilityService() {
                 understood = true
                 pointAt(null) // They want something new, so the old step no longer counts.
             }
+            is Incoming.Understood -> {
+                nudgesLeft = NUDGES
+                sayingBack = scope.launch {
+                    speaker.say(message.text, message.audio)
+                    lastSpokeAt = now()
+                }
+                // Otherwise the first step is already on its way.
+                if (message.open.isNotEmpty()) openChat(message.open)
+            }
             is Incoming.Say -> {
                 if (message.done) {
                     endTask()
                 } else {
-                    lastStep = message
-                    remindersLeft = REMINDERS
+                    if (!message.again) nudgesLeft = NUDGES
                     pointAt(labelNumber(message.target))
                 }
                 enter(Mode.SPEAKING) {
+                    sayingBack?.join()
                     speaker.say(message.text, message.audio)
                     lastSpokeAt = now()
                     watchOrRest()
@@ -316,10 +364,14 @@ class MadadService : AccessibilityService() {
     private companion object {
         const val SETTLE = 800L
         const val MIN_GAP = 2_500L
-        const val REMINDERS = 2
-        const val REMIND_AFTER = 20_000L
+        const val NUDGES = 3
+        const val FIRST_NUDGE_AFTER = 10_000L
+        const val NEXT_NUDGE_AFTER = 15_000L
         const val GIVE_UP_AFTER = 60_000L
         const val ANSWER_TIMEOUT = 60_000L
+        const val OPEN_TIMEOUT = 8_000L
+        const val ALREADY_OPEN = 3_000L
+        const val CHECK_OPEN = 400L
         const val FOLLOW = 300L
         const val RING_GONE = 80L
     }

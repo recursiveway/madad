@@ -3,6 +3,8 @@ package com.madad.app
 import android.content.Context
 import androidx.core.content.edit
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** What the family member sets up once. */
 class Settings(context: Context) {
@@ -22,10 +24,22 @@ class Settings(context: Context) {
         return true
     }
 
-    /** Names of family members, as saved in WhatsApp. They help the server hear names correctly. */
-    var names: List<String>
-        get() = prefs.getString("names", "").orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        set(value) = prefs.edit { putString("names", value.joinToString(",")) }
+    /** Family members. Their names also help the server hear them correctly. */
+    var people: List<Person>
+        get() {
+            val saved = prefs.getString("people", null)
+            // Before numbers were added, only the names were saved.
+                ?: return prefs.getString("names", "").orEmpty().split(',')
+                    .map { it.trim() }.filter { it.isNotEmpty() }.map { Person(it, number = "") }
+            val list = JSONArray(saved)
+            return List(list.length()) { i ->
+                list.getJSONObject(i).let { Person(it.getString("name"), it.getString("number")) }
+            }
+        }
+        set(value) = prefs.edit {
+            val list = JSONArray(value.map { JSONObject().put("name", it.name).put("number", it.number) })
+            putString("people", list.toString())
+        }
 
     /** Where the button was last dragged to, or null before it is ever moved. */
     var buttonPosition: Pair<Int, Int>?

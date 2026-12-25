@@ -10,10 +10,13 @@ Many grandparents call their family less because the phone is hard to use, not b
 
 1. A big help button always floats on the screen.
 2. The grandparent presses it and says, "Ashu ko video call karna hai."
-3. Madad looks at the screen, speaks one small step, "Neeche hara WhatsApp ka nishaan dabaiye," and draws a pulsing ring around that icon.
-4. When the screen changes, Madad gives the next step, until "Ho gaya." If the step is still the same, it stays quiet.
+3. Madad says back what it understood: "Ashu ko video call karte hain."
+4. If the family saved Ashu's number, Madad opens Ashu's WhatsApp chat by itself. Only the call button is left to press.
+5. Madad looks at the screen, speaks one small step, "Upar daayin taraf camere jaise nishaan par dabaiye," and draws a pulsing ring around that icon.
+6. When the screen changes, Madad gives the next step, until "Ho gaya." If they press before the sentence ends, it stops talking and moves on. If the step is still the same, it stays quiet.
+7. If nothing happens for 10 seconds, it says the step again in simpler words. After three times it rests.
 
-They don't need to type, use menus or read English. A family member sets it up once.
+They don't need to type, use menus or read English. A family member sets it up once, with the names they say and, if they like, the phone numbers.
 
 ## What it helps with
 
@@ -24,6 +27,8 @@ They don't need to type, use menus or read English. A family member sets it up o
 ## Safety limits
 
 - Madad never presses anything itself. The grandparent always does the tapping, and the ring lets the tap through.
+- The one thing it opens by itself is the WhatsApp chat of a person whose number the family saved. Plain code matches the spoken name to the saved one, not a model. If two people fit, it asks which one. It cannot call or send anything there.
+- When they want to call one person, it is built not to point to a call button that would ring a group or somebody else. Before each call step the model lists who would be called, and the server refuses the step if that is not the right person. The model can still misread a screen, so they should look at the name before they press.
 - It looks at the screen only during a task, and stops when the task is done.
 - It does not read the screen when a banking or UPI app is open. It says, "Yahan main madad nahi kar sakta."
 - With every bank message it adds, "OTP kisi ko mat bataiye."
@@ -43,6 +48,7 @@ They don't need to type, use menus or read English. A family member sets it up o
 | Job | Model |
 |---|---|
 | Hear the Hindi request | Saaras v4 |
+| Understand whom and what they want | Sarvam 105B |
 | Decide the next step from a picture of the screen and its labels | Gemma 4, on Token Factory |
 | Decide the next step when no picture is possible | Sarvam 105B |
 | Speak the step | Bulbul v4 Flash, with a warm Hindi voice |
@@ -66,9 +72,10 @@ Android app      records the voice, takes a picture of the screen, reads its lab
       |  WebSocket
 Bun backend      holds the Sarvam API key
       |
-Sarvam           hears, decides the next step, speaks it
+Sarvam           hears, understands, decides the next step, speaks it
       |
-Android app      plays the step, draws the ring, then waits for the screen to change
+Android app      opens the person's chat if their number is saved, plays the step,
+                 draws the ring, then waits for the screen to change
 ```
 
 ## Before production

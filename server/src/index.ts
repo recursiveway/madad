@@ -1,6 +1,7 @@
 import { networkInterfaces } from "node:os";
 import { config } from "./config.ts";
 import type { ClientMessage, Screen } from "./protocol.ts";
+import { understand } from "./request.ts";
 import { ApiError, synthesize, transcribe } from "./sarvam.ts";
 import { Session } from "./session.ts";
 import { explainMessage } from "./sms.ts";
@@ -69,11 +70,20 @@ const server = Bun.serve({
           screen?: Partial<Screen>;
           names?: string[];
           history?: Turn[];
+          callOnly?: string;
         };
         if (!Array.isArray(body.screen?.labels)) throw new BadRequest('"screen.labels" must be a list');
         const screen: Screen = { app: "", appName: "", title: "", ...body.screen, labels: body.screen.labels };
         const turns: Turn[] = [{ who: "user", text: textFrom(body.request, "request") }, ...(body.history ?? [])];
-        return Response.json(await decide(turns, screen, body.names ?? [], req.signal));
+        const { names = [], callOnly, history } = body;
+        return Response.json(await decide({ turns, screen, names, callOnly, mayWait: Boolean(history?.length) }, req.signal));
+      }),
+    },
+    "/api/understand": {
+      POST: route(async (req) => {
+        const body = (await req.json()) as { request?: string; openable?: string[] };
+        const turns: Turn[] = [{ who: "user", text: textFrom(body.request, "request") }];
+        return Response.json(await understand(turns, body.openable ?? [], req.signal));
       }),
     },
     "/api/tts": {
