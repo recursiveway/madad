@@ -24,6 +24,16 @@ They don't need to type, use menus or read English. A family member sets it up o
 - **Trouble during a call:** for example, the camera flips by mistake and Madad says which button fixes it.
 - **English bank messages:** Madad explains the SMS in simple Hindi.
 
+## Coming next: a fraud check with Sarvam Prism
+
+This is planned, not built yet. When they ask what a message says, Sarvam Prism will check it before Madad explains it. Prism is a decision model: it does not write text, it gives a probability for each possible answer. Madad will ask it two things: is this likely to be a scam, and what kind of message is it?
+
+- **Looks like fraud:** Madad gives a clear warning first and offers to phone the family. It never repeats the scam's claim as if it were true.
+- **No warning signs:** Madad explains the message in simple Hindi, as it does now.
+- **Not sure, or Prism does not answer:** Madad explains the message, and says to ask someone in the family before doing anything.
+
+Madad will never say that a message is genuine, only that it sees nothing wrong, because the check can make mistakes. It will check only the message they ask about, not every message that arrives.
+
 ## Safety limits
 
 - Madad never presses anything itself. The grandparent always does the tapping, and the ring lets the tap through.
