@@ -90,6 +90,13 @@ const message = (app: string, link: Partial<Label> = {}): Screen => ({
   app, appName: "", title: "", labels: [{ ...label(LINK, [30, 600, 880, 640]), ...link }],
 });
 
+test("explains the whole message, not only the link in it", async () => {
+  const screen = message("com.google.android.apps.messaging");
+  screen.labels.push(label(`Your KYC has expired. Update now: ${LINK}`, [30, 500, 880, 640]));
+  fake.replies = [step({ kind: "explain_message", action: "other", target: 1, say: "" })];
+  expect(await decide({ ...about(screen), callOnly: "" }, signal)).toMatchObject({ kind: "explain_message", target: 2 });
+});
+
 test("never points to a link in a message", async () => {
   fake.replies = [step({ target: 1, say: "लिंक दबाइए।" })];
   const decision = await decide(about(message("com.whatsapp"), { callOnly: "" }), signal);

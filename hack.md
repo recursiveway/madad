@@ -26,16 +26,19 @@ They don't need to type, use menus or read English. A family member sets it up o
 - **Calling family:** finding the right person in WhatsApp and starting a video call.
 - **Trouble during a call:** for example, the camera flips by mistake and Madad says which button fixes it.
 - **English bank messages:** Madad explains the SMS in simple Hindi.
+- **Fraud messages:** Madad warns them and offers to phone the family.
 
-## Coming next: a fraud check with Sarvam Prism
+## The fraud check with Sarvam Prism
 
-This is planned, not built yet. When they ask what a message says, Sarvam Prism will check it before Madad explains it. Prism is a decision model: it does not write text, it gives a probability for each possible answer. Madad will ask it two things: is this likely to be a scam, and what kind of message is it?
+When they ask what a message says, or whether it is true, Sarvam Prism checks it before Madad says anything about it. Prism is a decision model: it does not write text, it gives a probability for each possible answer. Madad asks it two things: what kind of message is this, with "a scam" as one of the kinds, and if it is a scam, what is the trick?
 
-- **Looks like fraud:** Madad gives a clear warning first and offers to phone the family. It never repeats the scam's claim as if it were true.
-- **No warning signs:** Madad explains the message in simple Hindi, as it does now.
-- **Not sure, or Prism does not answer:** Madad explains the message, and says to ask someone in the family before doing anything.
+- **Looks like fraud** (80% or more): Madad gives a clear warning and offers to phone the family. It does not explain the message, so it never repeats the scam's claim. The warning is fixed text, and the trick decides one sentence of it, such as "aise message paise ya inaam ka laalach dekar thagte hain."
+- **No warning signs** (under 10%): Madad explains the message in simple Hindi.
+- **Not sure, or Prism does not answer in 4 seconds:** Madad explains the message, and says to ask someone in the family before doing anything.
 
-Madad will never say that a message is genuine, only that it sees nothing wrong, because the check can make mistakes. It will check only the message they ask about, not every message that arrives.
+Prism reads a Hindi message in English, translated by Mayura, because it took real Hindi bills for scams. If the screen shows who sent the message, Prism gets that too.
+
+Madad is told never to say that a message is genuine, because the check can make mistakes. It checks only the message they ask about, not every message that arrives.
 
 ## Safety limits
 
@@ -69,6 +72,7 @@ Madad will never say that a message is genuine, only that it sees nothing wrong,
 | Decide the next step from a picture of the screen and its labels | Gemma 4, on Token Factory |
 | Decide the next step when no picture is possible | Sarvam 105B |
 | Speak the step | Bulbul v4 Flash, with a warm Hindi voice |
+| Check a message for fraud | Sarvam Prism |
 | Explain an English bank SMS | Mayura translates it, then Sarvam 105B makes it simple |
 
 ### How Madad sees the screen

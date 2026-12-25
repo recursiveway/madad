@@ -103,8 +103,17 @@ export async function synthesize(text: string, signal: AbortSignal): Promise<str
 
 const MAYURA_LIMIT = 1000;
 
-/** English to everyday Hindi with Mayura, which takes at most 1,000 characters at a time. */
-export async function translateToHindi(text: string, signal: AbortSignal): Promise<string> {
+export const isHindi = (text: string) => /[\u0900-\u097F]/.test(text);
+
+/** English to everyday Hindi. */
+export const translateToHindi = (text: string, signal: AbortSignal) =>
+  translate(text, { source_language_code: "en-IN", target_language_code: "hi-IN", mode: "modern-colloquial" }, signal);
+
+export const translateToEnglish = (text: string, signal: AbortSignal) =>
+  translate(text, { source_language_code: "hi-IN", target_language_code: "en-IN", mode: "formal" }, signal);
+
+/** Mayura takes at most 1,000 characters at a time. */
+async function translate(text: string, how: object, signal: AbortSignal): Promise<string> {
   const chunks: string[] = [];
   for (let rest = text.trim(); rest; ) {
     let end = rest.length;
@@ -121,13 +130,7 @@ export async function translateToHindi(text: string, signal: AbortSignal): Promi
       post<{ translated_text: string }>(
         config.sarvam,
         "/translate",
-        {
-          input,
-          source_language_code: "en-IN",
-          target_language_code: "hi-IN",
-          model: config.translateModel,
-          mode: "modern-colloquial",
-        },
+        { input, model: config.translateModel, ...how },
         signal,
       ),
     ),
@@ -194,4 +197,32 @@ export async function chatJson(o: ChatOptions & { schema: object }): Promise<Rec
   } catch {
     throw new BadReply(`${o.model} did not reply with JSON: ${reply}`);
   }
+}
+
+/** A question with a fixed set of answers. Each one is described by when it applies. */
+export interface Choice {
+  type: "choice";
+  instructions: string;
+  criteria: Record<string, string>;
+}
+
+interface Chosen<Option extends string> {
+  /** The most likely one. */
+  choice: Option;
+  probabilities: Partial<Record<Option, number>>;
+}
+
+/** Asks Sarvam Prism, which writes no text. It gives a probability for every answer to every question. */
+export async function classify<Q extends Record<string, Choice>>(
+  state: object,
+  questions: Q,
+  signal: AbortSignal,
+): Promise<{ [K in keyof Q]: Chosen<keyof Q[K]["criteria"] & string> }> {
+  const body = { model: config.decisionModel, state, questions };
+  const { answers } = await post<{ answers?: Record<string, Partial<Chosen<string>>> }>(config.tokenFactory, "/systemone", body, signal);
+  for (const id of Object.keys(questions)) {
+    const answer = answers?.[id];
+    if (!answer?.choice || !answer.probabilities) throw new BadReply(`${config.decisionModel} did not answer "${id}"`);
+  }
+  return answers as never;
 }

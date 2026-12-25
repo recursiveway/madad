@@ -32,5 +32,9 @@ export const config = {
 
   stepModel: env.STEP_MODEL || "sarvam-105b",
   visionModel: env.VISION_MODEL || "gemma4",
+  /** Decides whether a message looks like a fraud. */
+  decisionModel: "sarvam-prism",
+  /** For the whole fraud check. It usually takes 0.1 seconds, and about 1 for a message in Hindi. */
+  checkTimeoutMs: 4_000,
   reasoningEffort: env.REASONING_EFFORT || "none",
 };

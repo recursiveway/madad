@@ -8,6 +8,12 @@ export const fake = {
   replies: [] as (object | string | number)[],
   /** The bodies that the chat models got. */
   asked: [] as string[],
+  /** What Prism says about a message: how likely it is a scam, and its trick. A number is an HTTP error. */
+  prism: { scam: 0.01, trick: "other" } as { scam: number; trick: string } | number,
+  /** What Prism was asked about. */
+  checked: [] as object[],
+  /** Called before Prism answers, for example to be slow. */
+  beforePrism: async () => {},
   /** Called before each chat reply, for example to be slow. */
   before: async () => {},
 };
@@ -17,7 +23,18 @@ const server = Bun.serve({
   routes: {
     "/speech-to-text": () => Response.json({ transcript: fake.heard }),
     "/text-to-speech": () => Response.json({ audios: ["QUJD"] }),
-    "/translate": async (req) => Response.json({ translated_text: ((await req.json()) as { input: string }).input }),
+    "/translate": async (req) => {
+      const { input, target_language_code } = (await req.json()) as { input: string; target_language_code: string };
+      return Response.json({ translated_text: target_language_code === "en-IN" ? `In English: ${input}` : input });
+    },
+    "/systemone": async (req) => {
+      fake.checked.push(((await req.json()) as { state: object }).state);
+      await fake.beforePrism();
+      if (typeof fake.prism === "number") return new Response("no", { status: fake.prism });
+      const { scam, trick } = fake.prism;
+      const kind = { choice: scam > 0.5 ? "scam" : "money", probabilities: { scam, money: 1 - scam } };
+      return Response.json({ answers: { kind, trick: { choice: trick, probabilities: { [trick]: 0.9 } } } });
+    },
     "/chat/completions": async (req) => {
       fake.asked.push(await req.text());
       await fake.before();
@@ -39,6 +56,9 @@ export function resetFake(): void {
   fake.replies = [];
   fake.asked = [];
   fake.before = async () => {};
+  fake.prism = { scam: 0.01, trick: "other" };
+  fake.checked = [];
+  fake.beforePrism = async () => {};
 }
 
 /** What the model says about a request. */

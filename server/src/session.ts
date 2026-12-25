@@ -4,7 +4,7 @@ import { record } from "./recordings.ts";
 import { understand } from "./request.ts";
 import { synthesize, transcribe } from "./sarvam.ts";
 import { explainMessage } from "./sms.ts";
-import { type Decision, decide, type Question, topOf, type Turn } from "./steps.ts";
+import { type Decision, decide, type Question, titlesOf, topOf, type Turn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
 const MAX_TURNS = 24;
@@ -194,7 +194,9 @@ export class Session {
         return this.send({ type: "wait", target: 0 });
       case "explain_message": {
         const { text, more = "" } = screen.labels[decision.target - 1]!;
-        return this.say(await explainMessage(`${text} ${more}`.trim(), signal), { done: true }, signal);
+        const sender = titlesOf(screen).filter((title) => title !== screen.appName).join(", ");
+        const { say, verdict } = await explainMessage(`${text} ${more}`.trim(), sender, signal);
+        return this.say(say, { done: true, callHome: verdict === "fraud" }, signal);
       }
       case "ask":
       case "step": {

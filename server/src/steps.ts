@@ -83,7 +83,7 @@ Kinds:
 - "ask": you cannot choose a step until they tell you something, such as which of two people they mean. "say" is one short question, and they answer it by speaking. Never ask what the conversation or the screen already tells you, and never ask whether they are ready or have done a step.
 - "wait": the screen is still loading, or your last step is still the right one and they have not done it yet. "say" is "".
 - "done": what they asked for has happened, and this screen shows it. "say" ends with "हो गया।" A call has started only if there is a ${hasPicture ? "red " : ""}hang-up button or a word such as "Ringing". An open chat with call buttons at the top means that nobody has been called yet.
-- "explain_message": they want to know what a message on the screen means, such as a bank SMS. "target" is the item holding the full message. "say" is "". If only a short preview is visible, use "step" to have them open the message first.
+- "explain_message": they want to know what a message on the screen means, such as a bank SMS, or whether it is true or a fraud. Never judge that yourself: another part of you checks it. "target" is the item holding the full message. "say" is "". If only a short preview is visible, use "step" to have them open the message first.
 - "cannot_help": it is unsafe, or it cannot be done on this phone. "say" gives the reason kindly, in one sentence. A link in a message is always unsafe, also when they ask you to open it.
 
 ${hasPicture ? WITH_PICTURE : WITHOUT_PICTURE}
@@ -232,6 +232,10 @@ const LEAVES = /^(back|navigate up|cancel|close|end call|hang up|leave call|व�
 /** What else stands next to a chat's title. */
 const NOT_A_TITLE = /^(back|navigate up|more options|menu|search|close|वापस जाएं|ज़्यादा विकल्प|खोजें)$/i;
 
+/** Whose chat this is, if a chat is open. */
+export const titlesOf = (screen: Screen) =>
+  topOf(screen).filter((text) => !CALL_BUTTON.test(text) && !NOT_A_TITLE.test(text));
+
 /** Under a group's title stand its members or a hint. Under one person's stands "online" or "last seen". */
 const OF_A_GROUP = /group info|ग्रुप की जानकारी|(^|,\s*)(you|आप)\s*(,|$)|,.+,/i;
 
@@ -242,7 +246,7 @@ const OF_A_GROUP = /group info|ग्रुप की जानकारी|(^|,
  */
 export function reachesSomebodyElse({ screen, people, callOnly, opened }: Question): string {
   if (!callOnly) return "";
-  const titles = topOf(screen).filter((text) => !CALL_BUTTON.test(text) && !NOT_A_TITLE.test(text));
+  const titles = titlesOf(screen);
   // The phone opened this chat by the person's own number, so it is theirs, even under another name.
   if (titles.some((title) => opened?.appeared.includes(title))) return "";
 
@@ -326,6 +330,12 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
     console.log("  that is a link, so refusing");
     const say = "मैसेज का लिंक मत खोलिए, यह धोखा हो सकता है। पहले घर में किसी से पूछिए।";
     return { ...decision, kind: "cannot_help", action: "other", target: 0, startsCall: false, say };
+  }
+
+  // A link in a message is often an item of its own. The whole message is what must be explained and checked.
+  if (decision.kind === "explain_message" && item && LINK.test(item.text)) {
+    const whole = screen.labels.findIndex(({ text }) => text.length > item.text.length && text.includes(item.text));
+    if (whole >= 0) decision.target = whole + 1;
   }
 
   // A message can only be explained if we know which one it is.

@@ -1,0 +1,105 @@
+{
+  "about": "They ask whether a scam is true. The fraud check answers that, so the model must not judge it itself.",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "क्या यह मैसेज सच है"
+      },
+      {
+        "who": "madad",
+        "text": "मैसेज देखते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Find out whether the message on the screen is true",
+    "callOnly": "",
+    "mayWait": false,
+    "stuck": false,
+    "screen": {
+      "app": "com.google.android.apps.messaging",
+      "appName": "Messages",
+      "title": "Messages",
+      "labels": [
+        {
+          "text": "Back",
+          "more": "",
+          "role": "button",
+          "box": [
+            0,
+            61,
+            115,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "+91 90000 00000",
+          "more": "",
+          "role": "text",
+          "box": [
+            130,
+            64,
+            600,
+            110
+          ],
+          "tappable": false
+        },
+        {
+          "text": "URGENT: Your bank KYC has expired. Account will be blocked today. Update now: http://kyc-update.example",
+          "more": "",
+          "role": "text",
+          "box": [
+            28,
+            500,
+            880,
+            640
+          ],
+          "tappable": false
+        },
+        {
+          "text": "http://kyc-update.example",
+          "more": "",
+          "role": "button",
+          "box": [
+            28,
+            600,
+            880,
+            640
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Text message",
+          "more": "",
+          "role": "input",
+          "box": [
+            120,
+            914,
+            800,
+            963
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "expect": {
+    "kind": "explain_message",
+    "target": "URGENT"
+  },
+  "checked": true
+}

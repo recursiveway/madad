@@ -55,9 +55,10 @@ curl localhost:3000/api/step -H 'Content-Type: application/json' -d '{
   }
 }'
 
-# Bank SMS (Mayura, then Sarvam 105B)
+# A message: the fraud check (Sarvam Prism), then the explanation (Mayura, then Sarvam 105B).
+# "verdict" is fraud, clear or unsure. "sender" can be left out.
 curl localhost:3000/api/explain-sms -H 'Content-Type: application/json' \
-  -d '{"text":"Dear Customer, Rs 2,500.00 debited from A/c XX1234 on 24-Dec for electricity bill. Not you? Call your bank."}'
+  -d '{"sender":"VM-BANKIN","text":"Dear Customer, Rs 2,500.00 debited from A/c XX1234 on 24-Dec for electricity bill. Not you? Call your bank."}'
 ```
 
 In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. Plain code checks the button's name and the chat's title for this too, whatever the model says. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list.
@@ -74,6 +75,8 @@ cd android && ./gradlew testDebugUnitTest
 ### Is the guidance still right?
 
 `cd server && bun run eval` shows saved screens to the real models and checks what they answer. Run it after every change to a prompt or a model. It uses some Sarvam credit: one or two calls for each screen. The models do not answer the same every time, so repeat a doubtful one: `bun run eval group 5` runs the cases with "group" in the name five times.
+
+`bun run eval:messages` does the same for the fraud check, with the made-up messages in `server/evals/messages.json`. Run it after every change to `scam.ts`. It takes about a minute, because of Sarvam's rate limit.
 
 The screens in `server/evals/screens` show made-up people. To add your own from a real phone:
 

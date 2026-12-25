@@ -86,6 +86,7 @@ const server = Bun.serve({
           screenshot: config.visionModel,
           speak: `${config.ttsModel} / ${config.ttsSpeaker}`,
           translate: config.translateModel,
+          fraudCheck: config.decisionModel,
         },
       });
     },
@@ -138,8 +139,8 @@ const server = Bun.serve({
     },
     "/api/explain-sms": {
       POST: route(async (req) => {
-        const body = (await req.json()) as { text?: string };
-        return Response.json({ say: await explainMessage(textFrom(body.text, "text"), req.signal) });
+        const body = (await req.json()) as { text?: string; sender?: string };
+        return Response.json(await explainMessage(textFrom(body.text, "text"), body.sender ?? "", req.signal));
       }),
     },
 
