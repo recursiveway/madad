@@ -1,4 +1,6 @@
+import type { Named } from "./names.ts";
 import type { ClientMessage, Label, Screen, ServerMessage } from "./protocol.ts";
+import { record } from "./recordings.ts";
 import { understand } from "./request.ts";
 import { synthesize, transcribe } from "./sarvam.ts";
 import { explainMessage } from "./sms.ts";
@@ -21,16 +23,22 @@ const itemOf = ({ decision, screen }: Step): Label | undefined => screen.labels[
 /** Icons without a name are told apart by place. */
 const nameOf = (label: Label) => label.text || `${label.role} at ${label.box.map((edge) => Math.round(edge / 50))}`;
 
+/** How much of what was on the screen still is, from 0 to 1. */
+function kept(a: Screen, b: Screen): number {
+  if (a.app !== b.app) return 0;
+  const before = new Set(a.labels.map(nameOf));
+  const after = new Set(b.labels.map(nameOf));
+  return before.intersection(after).size / Math.max(before.size, after.size, 1);
+}
+
 /**
  * True when most of what was on the screen still is, for example when only a message arrived.
  * The title cannot tell, because many apps give all their pages the same one.
  */
-function samePage(a: Screen, b: Screen): boolean {
-  if (a.app !== b.app) return false;
-  const before = new Set(a.labels.map(nameOf));
-  const after = new Set(b.labels.map(nameOf));
-  return before.intersection(after).size * 2 >= Math.max(before.size, after.size);
-}
+const samePage = (a: Screen, b: Screen) => kept(a, b) >= 0.5;
+
+/** True when the screen has not even scrolled. */
+const sameView = (a: Screen, b: Screen) => kept(a, b) >= 0.9;
 
 /** The same item, even if its number changed because other things on the screen did. */
 function sameItem(a: Label | undefined, b: Label | undefined): boolean {
@@ -44,15 +52,19 @@ function sameItem(a: Label | undefined, b: Label | undefined): boolean {
 function isRepeat(last: Step, next: Step): boolean {
   if (!samePage(last.screen, next.screen)) return false;
   if (last.decision.say === next.decision.say) return true;
-  // One swipe is often followed by another, so those are spoken again.
-  if (last.decision.action !== next.decision.action || next.decision.action === "swipe") return false;
+  if (last.decision.kind !== next.decision.kind || last.decision.action !== next.decision.action) return false;
+  // One swipe is often followed by another, so after a real one the next is spoken again.
+  if (next.decision.action === "swipe") return sameView(last.screen, next.screen);
   return sameItem(itemOf(last), itemOf(next));
 }
 
-/** One phone, one task at a time. It lives as long as the phone's socket, and nothing is saved. */
+/**
+ * One phone, one task at a time. It lives as long as the phone's connection, and a little longer if that
+ * drops (see index.ts). Nothing is saved.
+ */
 export class Session {
   private turns: Turn[] = [];
-  private names: string[] = [];
+  private people: Named[] = [];
   private goal = "";
   private callOnly = "";
   /** Whose chat the phone was told to open, and the top of the screen before that. Until the new screen arrives. */
@@ -63,11 +75,23 @@ export class Session {
   /** True after the screen changed but the step did not, and Madad stayed quiet about it. */
   private stayedQuiet = false;
   private work: AbortController | null = null;
+  /** The question being answered, and the replies to it so far. */
+  private question: number | undefined;
+  private replies: ServerMessage[] = [];
 
-  constructor(private readonly send: (message: ServerMessage) => void) {}
+  /** [deliver] sends to the phone. It is replaced when the phone comes back on a new connection. */
+  constructor(public deliver: (message: ServerMessage) => void) {}
 
   async handle(message: ClientMessage): Promise<void> {
     if (message.type === "stop") return this.stop();
+
+    if (message.id !== undefined && message.id === this.question) {
+      // The connection dropped before the answer was complete. The work went on meanwhile.
+      for (const reply of this.replies.slice(message.seen ?? 0)) this.deliver(reply);
+      return;
+    }
+    this.question = message.id;
+    this.replies = [];
 
     // Anything new from the phone replaces what we were still working on.
     this.work?.abort();
@@ -75,10 +99,12 @@ export class Session {
 
     try {
       if (message.type === "speak") {
-        this.names = message.names;
+        this.people = message.names.map((name) => ({ name, alsoCalled: message.alsoCalled?.[name] ?? [] }));
         await this.hear(message.audio, message.openable, message.screen, work.signal);
       } else if (this.turns.length > 0) {
         await this.look(message.screen, message.why, work.signal);
+      } else {
+        this.send({ type: "error", reason: "forgotten" });
       }
     } catch (error) {
       if (work.signal.aborted) return;
@@ -93,8 +119,15 @@ export class Session {
     this.forget();
   }
 
+  private send(message: ServerMessage) {
+    const reply = { ...message, id: this.question };
+    this.replies.push(reply);
+    this.deliver(reply);
+  }
+
   private async hear(audio: string, openable: string[], screen: Screen, signal: AbortSignal) {
-    const text = await transcribe(Uint8Array.fromBase64(audio), this.names, signal);
+    const words = this.people.flatMap(({ name, alsoCalled = [] }) => [name, ...alsoCalled]);
+    const text = await transcribe(Uint8Array.fromBase64(audio), words, signal);
     signal.throwIfAborted();
     console.log(`heard: ${text || "(nothing)"}`);
     if (!text) return this.send({ type: "error", reason: "not_heard" });
@@ -104,14 +137,17 @@ export class Session {
     this.opening = null;
     this.lastStep = null; // They spoke, so they get an answer even if it is the same step again.
 
-    const request = await understand(this.turns, openable, signal);
+    const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal);
     signal.throwIfAborted();
     if (request.isNew || !this.goal) {
       this.goal = request.goal;
       this.callOnly = request.callOnly;
       this.opened = undefined;
     }
-    if (request.askWhich.length) return this.say(`${request.askWhich.join(" या ")}, इनमें से कौन?`, {}, signal);
+    if (request.askWhich.length > 3) return this.say("इस नाम के कई लोग हैं। पूरा नाम बोलिए।", { listen: true }, signal);
+    if (request.askWhich.length) {
+      return this.say(`${request.askWhich.join(" या ")}, इनमें से कौन?`, { listen: true }, signal);
+    }
     if (!request.say) return this.act(await this.choose(screen, false, false, signal), screen, "changed", signal);
 
     if (request.chatWith) {
@@ -142,9 +178,11 @@ export class Session {
   }
 
   private async choose(screen: Screen, mayWait: boolean, stuck: boolean, signal: AbortSignal) {
-    const { turns, names, goal, callOnly, opened } = this;
-    const decision = await decide({ turns: [...turns], screen, names, goal, callOnly, opened, mayWait, stuck }, signal);
+    const { turns, people, goal, callOnly, opened } = this;
+    const question: Question = { turns: [...turns], screen, people, goal, callOnly, opened, mayWait, stuck };
+    const decision = await decide(question, signal);
     signal.throwIfAborted();
+    record(question, decision);
     return decision;
   }
 
@@ -158,6 +196,7 @@ export class Session {
         const { text, more = "" } = screen.labels[decision.target - 1]!;
         return this.say(await explainMessage(`${text} ${more}`.trim(), signal), { done: true }, signal);
       }
+      case "ask":
       case "step": {
         // The picture is large and no longer needed.
         const step: Step = { decision, screen: { ...screen, screenshot: undefined } };
@@ -169,13 +208,16 @@ export class Session {
           const target = sameItem(itemOf(this.lastStep!), itemOf(step)) ? decision.target : 0;
           return this.send({ type: "wait", target });
         }
-        await this.say(decision.say, { target: decision.target, again }, signal);
+        // An answer to a screen where nothing happens never earns new patience. Otherwise a model that
+        // words or picks the step differently each time would keep Madad talking to an empty room.
+        const said = { target: decision.target, again: again || why === "stuck", listen: decision.kind === "ask" };
+        await this.say(decision.say, said, signal);
         this.lastStep = step;
         return;
       }
       case "done":
       case "cannot_help":
-        return this.say(decision.say, { done: true }, signal);
+        return this.say(decision.say, { done: true, callHome: decision.kind === "cannot_help" }, signal);
     }
   }
 
@@ -186,12 +228,13 @@ export class Session {
 
   private async say(
     text: string,
-    { target = 0, again = false, done = false }: { target?: number; again?: boolean; done?: boolean },
+    how: { target?: number; again?: boolean; done?: boolean; listen?: boolean; callHome?: boolean },
     signal: AbortSignal,
   ) {
+    const { target = 0, again = false, done = false, listen = false, callHome = false } = how;
     const audio = await this.voice(text, signal);
     this.stayedQuiet = false;
-    this.send({ type: "say", say: text, audio, target, again, done });
+    this.send({ type: "say", say: text, audio, target, again, done, listen, callHome });
     if (done) this.forget();
   }
 

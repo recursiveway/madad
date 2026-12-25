@@ -26,7 +26,10 @@ enum class Phrase(val text: String) {
     FAILED("कुछ गड़बड़ हो गई। थोड़ी देर बाद फिर से बटन दबाइए।"),
     NO_NETWORK("इंटरनेट नहीं चल रहा है। घर में किसी से देखने को कहिए।"),
     NO_MIC("माइक चालू नहीं है। घर में किसी से मदद ऐप खोलने को कहिए।"),
-    RESTING("मैं अब रुक रहा हूँ। ज़रूरत हो तो फिर से बटन दबाइए।");
+    RESTING("मैं अब रुक रहा हूँ। ज़रूरत हो तो फिर से बटन दबाइए।"),
+    WAIT("ज़रा रुकिए, मैं देख रहा हूँ।"),
+    CALL_HOME("आप नाम दबाकर घर वालों को फ़ोन भी कर सकते हैं।"),
+    PRESS_CALL("नंबर लिख दिया है। अब फ़ोन वाला बटन दबाइए।");
 
     /** The name changes with the text, so an edited line is downloaded again. */
     fun file(context: Context) = File(context.filesDir, "phrase-$name-${text.hashCode()}.wav")
@@ -39,6 +42,9 @@ class Speaker(private val context: Context) {
         .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
+
+    /** The volume before Madad turned it up, and the one it chose. */
+    private var turnedUp: Pair<Int, Int>? = null
 
     private var phoneVoiceReady = false
     private val phoneVoice: TextToSpeech = TextToSpeech(context) { status -> onPhoneVoiceReady(status) }
@@ -60,6 +66,29 @@ class Speaker(private val context: Context) {
     suspend fun say(text: String, wav: ByteArray?) = lowerOtherSound {
         if (wav == null || !play(wav)) readAloud(text)
     }
+
+    /**
+     * Turns the volume up for a task if it is so low that they would hear nothing, and wonder why the
+     * button does not work. It is left alone during a call.
+     */
+    fun makeAudible() {
+        val was = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val enough = (audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) * ENOUGH).toInt()
+        if (was >= enough || audio.isVolumeFixed || inCall()) return
+        // Some phones refuse this in Do Not Disturb. The card still shows the words.
+        runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, enough, 0) }
+            .onSuccess { turnedUp = (turnedUp?.first ?: was) to enough }
+    }
+
+    /** Puts the volume back after the task, unless they changed it themselves meanwhile. */
+    fun restoreVolume() {
+        val (was, chosen) = turnedUp ?: return
+        turnedUp = null
+        if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != chosen) return
+        runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, was, 0) }
+    }
+
+    private fun inCall() = audio.mode == AudioManager.MODE_IN_CALL || audio.mode == AudioManager.MODE_IN_COMMUNICATION
 
     private suspend fun play(wav: ByteArray): Boolean = suspendCancellableCoroutine { waiting ->
         val player = MediaPlayer()
@@ -109,8 +138,7 @@ class Speaker(private val context: Context) {
 
     /** Turns other sound down while Madad speaks. A call is left alone, or it could be put on hold. */
     private suspend fun lowerOtherSound(speak: suspend () -> Unit) {
-        val inCall = audio.mode == AudioManager.MODE_IN_CALL || audio.mode == AudioManager.MODE_IN_COMMUNICATION
-        if (inCall) return speak()
+        if (inCall()) return speak()
 
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
             .setAudioAttributes(attributes)
@@ -123,7 +151,14 @@ class Speaker(private val context: Context) {
         }
     }
 
-    fun release() = phoneVoice.shutdown()
+    fun release() {
+        restoreVolume()
+        phoneVoice.shutdown()
+    }
+
+    private companion object {
+        const val ENOUGH = 0.55f
+    }
 
     private class Bytes(private val data: ByteArray) : MediaDataSource() {
         override fun getSize() = data.size.toLong()

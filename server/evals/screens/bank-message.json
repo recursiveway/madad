@@ -1,0 +1,93 @@
+{
+  "about": "Another part of Madad explains it, so only the right message has to be found.",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "यह मैसेज क्या कह रहा है"
+      },
+      {
+        "who": "madad",
+        "text": "मैसेज देखते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Explain the message on the screen",
+    "callOnly": "",
+    "mayWait": false,
+    "stuck": false,
+    "screen": {
+      "app": "com.google.android.apps.messaging",
+      "appName": "Messages",
+      "title": "Messages",
+      "labels": [
+        {
+          "text": "Back",
+          "more": "",
+          "role": "button",
+          "box": [
+            0,
+            61,
+            115,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "VM-BANKIN",
+          "more": "",
+          "role": "text",
+          "box": [
+            130,
+            64,
+            600,
+            110
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Dear Customer, Rs 2,500.00 debited from A/c XX1234 on 24-Dec for electricity bill. Not you? Call your bank.",
+          "more": "",
+          "role": "text",
+          "box": [
+            28,
+            500,
+            880,
+            640
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Text message",
+          "more": "",
+          "role": "input",
+          "box": [
+            120,
+            914,
+            800,
+            963
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "expect": {
+    "kind": "explain_message",
+    "target": "Dear Customer"
+  },
+  "checked": true
+}

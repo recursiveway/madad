@@ -17,3 +17,6 @@ node_modules/
 .env
 .env.*
 !.env.example
+
+# Real screens from a phone, kept with RECORD=1. They can show private messages.
+server/recordings/

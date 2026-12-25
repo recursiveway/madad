@@ -1,6 +1,7 @@
 package com.madad.app
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
@@ -13,6 +14,20 @@ class Settings(context: Context) {
     /** The address typed in setup, or else the one this build was made with (see build.gradle.kts). */
     val serverUrl: String
         get() = prefs.getString("serverUrl", null) ?: BuildConfig.SERVER_URL
+
+    /** The server's password, typed in setup or else from this build. Empty if the server has none. */
+    val serverPassword: String
+        get() = prefs.getString("serverPassword", null) ?: BuildConfig.SERVER_PASSWORD
+
+    /** Returns false, and saves nothing, if it has letters that cannot be sent as a password. */
+    fun saveServerPassword(typed: String): Boolean {
+        val password = typed.trim()
+        if (password.any { it !in '!'..'~' }) return false
+        prefs.edit {
+            if (password == BuildConfig.SERVER_PASSWORD) remove("serverPassword") else putString("serverPassword", password)
+        }
+        return true
+    }
 
     /** Returns false, and saves nothing, if this is not a web address. */
     fun saveServerUrl(typed: String): Boolean {
@@ -33,18 +48,42 @@ class Settings(context: Context) {
                     .map { it.trim() }.filter { it.isNotEmpty() }.map { Person(it, number = "") }
             val list = JSONArray(saved)
             return List(list.length()) { i ->
-                list.getJSONObject(i).let { Person(it.getString("name"), it.getString("number")) }
+                list.getJSONObject(i).let { Person(it.getString("name"), it.getString("number"), it.optString("alsoCalled")) }
             }
         }
         set(value) = prefs.edit {
-            val list = JSONArray(value.map { JSONObject().put("name", it.name).put("number", it.number) })
+            val list = JSONArray(value.map {
+                JSONObject().put("name", it.name).put("number", it.number).put("alsoCalled", it.alsoCalled)
+            })
             putString("people", list.toString())
         }
 
-    /** Where the button was last dragged to, or null before it is ever moved. */
-    var buttonPosition: Pair<Int, Int>?
-        get() = if (prefs.contains("buttonX")) prefs.getInt("buttonX", 0) to prefs.getInt("buttonY", 0) else null
-        set(value) = prefs.edit {
-            if (value != null) putInt("buttonX", value.first).putInt("buttonY", value.second)
-        }
+    /** Where the button belongs, as a share of the way across and down the screen, so that it fits a turned phone too. */
+    var buttonPlace: Pair<Float, Float>
+        get() = prefs.getFloat("buttonAcross", 1f) to prefs.getFloat("buttonDown", 0.57f) // In reach of the thumb.
+        set(value) = prefs.edit { putFloat("buttonAcross", value.first).putFloat("buttonDown", value.second) }
+
+    /** True when only the slim tab is on screen. Changed on the button itself or in setup. */
+    var buttonHidden: Boolean
+        get() = prefs.getBoolean(HIDDEN, false)
+        set(value) = prefs.edit { putBoolean(HIDDEN, value) }
+
+    /** Android keeps only a weak hold on this, so it must stay in a field. */
+    private var watcher: SharedPreferences.OnSharedPreferenceChangeListener? = null
+
+    /** Calls [onChange] when the button was hidden or shown, no matter where. */
+    fun watchHidden(onChange: () -> Unit) {
+        stopWatching()
+        watcher = SharedPreferences.OnSharedPreferenceChangeListener { _, key -> if (key == HIDDEN) onChange() }
+            .also(prefs::registerOnSharedPreferenceChangeListener)
+    }
+
+    fun stopWatching() {
+        watcher?.let(prefs::unregisterOnSharedPreferenceChangeListener)
+        watcher = null
+    }
+
+    private companion object {
+        const val HIDDEN = "buttonHidden"
+    }
 }

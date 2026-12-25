@@ -12,7 +12,11 @@ data class Person(
     val name: String,
     /** As typed or picked from the contacts. Empty if it was not given. */
     val number: String,
+    /** Other words they use for this person, as typed, such as "पोता, छोटू". */
+    val alsoCalled: String = "",
 ) {
+    val otherNames: List<String> get() = alsoCalled.split(',', '،', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+
     /** The number with its country code and nothing else, or null if it cannot be a phone number. */
     private val digits: String?
         get() {
@@ -47,6 +51,21 @@ data class Person(
             }
         }
         return null
+    }
+
+    /**
+     * Opens the phone's own calling app with this number filled in. It calls nobody: they still press the
+     * call button themselves. This works without the internet. Returns false if there is no such app.
+     */
+    fun dial(context: Context): Boolean {
+        val number = Uri.fromParts("tel", "+${digits ?: return false}", null)
+        return try {
+            context.startActivity(Intent(Intent.ACTION_DIAL, number).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } catch (_: ActivityNotFoundException) {
+            Log.i(TAG, "This phone has no calling app")
+            false
+        }
     }
 
     private companion object {

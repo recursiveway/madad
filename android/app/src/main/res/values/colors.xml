@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="madad_blue">#1A4FBF</color>
+    <!-- The card with the spoken words. Darker than the button, so that white text on it is easy to read. -->
+    <color name="madad_deep_blue">#12306E</color>
+    <color name="madad_listening">#C62828</color>
+    <color name="madad_thinking">#454F5E</color>
 </resources>

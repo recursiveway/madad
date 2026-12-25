@@ -7,10 +7,11 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// The address the app starts with. Set madad.serverUrl in local.properties to a tunnel link, and rebuild.
-val serverUrl: String = Properties()
+// The server the app starts with. Set madad.serverUrl and madad.serverPassword in local.properties, and rebuild.
+val local = Properties()
     .apply { rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use(::load) }
-    .getProperty("madad.serverUrl", "http://localhost:3000")
+val serverUrl: String = local.getProperty("madad.serverUrl", "http://localhost:3000")
+val serverPassword: String = local.getProperty("madad.serverPassword", "")
 
 android {
     namespace = "com.madad.app"
@@ -23,6 +24,7 @@ android {
         versionCode = 1
         versionName = "0.1"
         buildConfigField("String", "SERVER_URL", "\"$serverUrl\"")
+        buildConfigField("String", "SERVER_PASSWORD", "\"$serverPassword\"")
     }
 
     compileOptions {
@@ -49,4 +51,5 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.coroutines.android)
     implementation(libs.okhttp)
+    testImplementation(libs.junit)
 }

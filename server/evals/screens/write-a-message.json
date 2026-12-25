@@ -1,0 +1,143 @@
+{
+  "about": "The chat is open already.",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "नेहा को मैसेज भेजना है"
+      },
+      {
+        "who": "madad",
+        "text": "नेहा को मैसेज भेजते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Send a message to Neha",
+    "callOnly": "",
+    "mayWait": false,
+    "stuck": false,
+    "screen": {
+      "app": "com.whatsapp",
+      "appName": "WhatsApp",
+      "title": "WhatsApp",
+      "labels": [
+        {
+          "text": "Back",
+          "more": "",
+          "role": "button",
+          "box": [
+            0,
+            61,
+            115,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Neha",
+          "more": "last seen today at 8:02 am",
+          "role": "button",
+          "box": [
+            115,
+            64,
+            652,
+            110
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Video call",
+          "more": "",
+          "role": "button",
+          "box": [
+            652,
+            61,
+            768,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Voice call",
+          "more": "",
+          "role": "button",
+          "box": [
+            768,
+            61,
+            884,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "More options",
+          "more": "",
+          "role": "button",
+          "box": [
+            884,
+            61,
+            1000,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Photo",
+          "more": "",
+          "role": "text",
+          "box": [
+            28,
+            854,
+            189,
+            895
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Message",
+          "more": "",
+          "role": "input",
+          "box": [
+            19,
+            914,
+            875,
+            963
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Voice message",
+          "more": "",
+          "role": "button",
+          "box": [
+            875,
+            912,
+            990,
+            965
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "picture": "neha.jpg",
+  "expect": {
+    "kind": "step",
+    "target": "Message",
+    "startsCall": false
+  },
+  "checked": true
+}

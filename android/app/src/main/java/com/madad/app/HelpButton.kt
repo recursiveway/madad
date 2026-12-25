@@ -5,7 +5,6 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
-import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
@@ -14,25 +13,28 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
+import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
 import kotlin.math.hypot
 
 /**
- * The big button that floats over every app, with a small stop button under it during a task.
+ * The big button that floats over every app. Between tasks it has a small "छिपाएँ" under it, which
+ * leaves only a slim tab at the edge of the screen. The tab brings the button back, so it cannot get lost.
  * These are plain views because Compose needs an activity's lifecycle, which a service window lacks.
  */
 class HelpButton(
     private val context: Context,
     private val settings: Settings,
     private val onPress: () -> Unit,
-    private val onStop: () -> Unit,
 ) {
     enum class Look(val text: String, val color: Int) {
-        READY("मदद", Color.rgb(0x1A, 0x4F, 0xBF)),
-        LISTENING("बोलिए", Color.rgb(0xC6, 0x28, 0x28)),
-        THINKING("रुकिए", Color.rgb(0x45, 0x4F, 0x5E)),
-        SPEAKING("सुनिए", Color.rgb(0x1A, 0x4F, 0xBF)),
+        READY("मदद", R.color.madad_blue),
+        LISTENING("बोलिए", R.color.madad_listening),
+        THINKING("रुकिए", R.color.madad_thinking),
+        SPEAKING("सुनिए", R.color.madad_blue),
     }
 
     private val windows = context.getSystemService(WindowManager::class.java)
@@ -46,42 +48,58 @@ class HelpButton(
         setTextSize(TypedValue.COMPLEX_UNIT_DIP, 26f)
         typeface = Typeface.DEFAULT_BOLD
         maxLines = 1
-        elevation = dp(6).toFloat()
+        elevation = dp(4).toFloat()
         setOnClickListener { onPress() }
     }
 
-    private val stop = TextView(context).apply {
-        text = "बंद करें"
+    /** The finger gets the whole 48 dp, and the eye only a small label. */
+    private val hide = LinearLayout(context).apply {
+        gravity = Gravity.CENTER
+        contentDescription = "छिपाएँ"
+        setOnClickListener { settings.buttonHidden = true }
+        addView(TextView(context).apply {
+            text = "छिपाएँ"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+            setPadding(dp(14), dp(4), dp(14), dp(4))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.argb(0xD9, 0x2B, 0x2F, 0x36))
+            }
+        })
+    }
+
+    /** All that is left while the button is hidden. */
+    private val tab = TextView(context).apply {
+        text = "मदद"
         gravity = Gravity.CENTER
         setTextColor(Color.WHITE)
-        textSize = 18f
-        minHeight = dp(48)
-        setPadding(dp(16), 0, dp(16), 0)
-        background = GradientDrawable().apply {
-            cornerRadius = dp(24).toFloat()
-            setColor(Color.rgb(0x2B, 0x2F, 0x36))
-        }
-        setOnClickListener { onStop() }
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+        typeface = Typeface.DEFAULT_BOLD
+        elevation = dp(4).toFloat()
+        contentDescription = "मदद का बटन दिखाएँ"
+        setOnClickListener { settings.buttonHidden = false }
     }
 
     private val root = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
         clipToPadding = false
-        setPadding(dp(8), dp(8), dp(8), dp(8))
         addView(circle, LinearLayout.LayoutParams(dp(SIZE), dp(SIZE)))
-        addView(stop, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(8)
-        })
+        addView(hide, LinearLayout.LayoutParams(dp(SIZE), dp(48)))
+        addView(tab, LinearLayout.LayoutParams(dp(TAB_WIDTH), dp(TAB_HEIGHT)))
     }
 
-    private val place = LayoutParams(
-        LayoutParams.WRAP_CONTENT,
-        LayoutParams.WRAP_CONTENT,
-        LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-        LayoutParams.FLAG_NOT_FOCUSABLE,
-        PixelFormat.TRANSLUCENT,
-    ).apply { gravity = Gravity.TOP or Gravity.START }
+    private val place = overlay(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+
+    /** What the button must not cover. */
+    private var taken = emptyList<IntRect>()
+
+    private var atRest = true
+    private var dragging = false
+    private var goal = IntOffset.Zero
+    private var move: ValueAnimator? = null
 
     private val pulse = ObjectAnimator.ofFloat(circle, View.ALPHA, 1f, 0.6f).apply {
         duration = 600
@@ -90,47 +108,114 @@ class HelpButton(
     }
 
     fun attach() {
-        val screen = context.resources.displayMetrics
-        val (x, y) = settings.buttonPosition
-            ?: ((screen.widthPixels - dp(SIZE + 16)) to (screen.heightPixels / 2))
         makeDraggable()
-        show(Look.READY, taskRunning = false)
-        moveTo(x, y)
+        show(Look.READY, atRest = true)
         windows.addView(root, place)
     }
 
     fun detach() {
         pulse.cancel()
+        move?.cancel()
         if (root.isAttachedToWindow) windows.removeView(root)
     }
 
-    fun show(look: Look, taskRunning: Boolean) {
+    /** [atRest] is true between tasks. Only then the button can be hidden. */
+    fun show(look: Look, atRest: Boolean) {
+        this.atRest = atRest
         circle.text = look.text
         circle.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(look.color)
+            setColor(context.getColor(look.color))
             setStroke(dp(3), Color.WHITE)
         }
-        stop.visibility = if (taskRunning) View.VISIBLE else View.GONE
-
         if (look == Look.LISTENING) {
             if (!pulse.isStarted) pulse.start()
         } else {
             pulse.cancel()
             circle.alpha = 1f
         }
+
+        val hidden = settings.buttonHidden
+        circle.visibility = if (hidden) View.GONE else View.VISIBLE
+        hide.visibility = if (!hidden && atRest) View.VISIBLE else View.GONE
+        tab.visibility = if (hidden) View.VISIBLE else View.GONE
+        val pad = if (hidden) 0 else dp(GAP)
+        root.setPadding(pad, pad, pad, if (hide.visibility == View.VISIBLE) 0 else pad)
+        settle(glide = false)
     }
 
-    /** Keeps the button on screen after the phone is turned sideways. */
-    fun keepOnScreen() {
-        moveTo(place.x, place.y)
+    /** Moves aside when it would cover something in [taken], and goes back home when it no longer does. */
+    fun keepClearOf(taken: List<IntRect>) {
+        this.taken = taken
+        settle(glide = true)
+    }
+
+    /** Puts the button back at its place after the phone is turned. */
+    fun keepOnScreen() = settle(glide = false)
+
+    private fun settle(glide: Boolean) {
+        if (dragging) return
+        val safe = context.safeArea()
+        root.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        val width = root.measuredWidth
+        val height = root.measuredHeight
+        val hidden = settings.buttonHidden
+        val (across, down) = settings.buttonPlace
+        val atRight = across > 0.5f
+        val free = room(safe)
+        val x = when {
+            !hidden -> safe.left + (across * free.x).toInt()
+            atRight -> safe.right - width
+            else -> safe.left
+        }
+        val y = (safe.top + (down * free.y).toInt()).coerceAtMost(maxOf(safe.top, safe.bottom - height))
+        if (hidden) shapeTab(atRight)
+
+        val spot = clearSpot(IntRect(x, y, x + width, y + height), safe, taken, dp(GAP), bothSides = !hidden)
+        val isOnItsWay = move?.isRunning == true && spot == goal
+        if (glide && (isOnItsWay || spot == IntOffset(place.x, place.y))) return
+        goal = spot
+        if (glide && ValueAnimator.areAnimatorsEnabled()) glideTo(spot) else put(spot)
+    }
+
+    /** How far the button can move inside [safe]. */
+    private fun room(safe: IntRect): IntOffset {
+        val size = dp(SIZE + 2 * GAP)
+        return IntOffset(maxOf(1, safe.width - size), maxOf(1, safe.height - size))
+    }
+
+    private fun shapeTab(atRight: Boolean) {
+        val round = dp(18).toFloat()
+        val left = if (atRight) round else 0f
+        val right = if (atRight) 0f else round
+        tab.background = GradientDrawable().apply {
+            setColor(context.getColor(R.color.madad_blue))
+            setStroke(dp(2), Color.WHITE)
+            cornerRadii = floatArrayOf(left, left, right, right, right, right, left, left)
+        }
+    }
+
+    private fun put(spot: IntOffset) {
+        move?.cancel()
+        place.x = spot.x
+        place.y = spot.y
         if (root.isAttachedToWindow) windows.updateViewLayout(root, place)
     }
 
-    private fun moveTo(x: Int, y: Int) {
-        val screen = context.resources.displayMetrics
-        place.x = x.coerceIn(0, (screen.widthPixels - dp(SIZE + 16)).coerceAtLeast(0))
-        place.y = y.coerceIn(0, (screen.heightPixels - dp(SIZE + 16)).coerceAtLeast(0))
+    private fun glideTo(spot: IntOffset) {
+        move?.cancel()
+        val from = IntOffset(place.x, place.y)
+        move = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 240
+            interpolator = DecelerateInterpolator(2f)
+            addUpdateListener {
+                val part = it.animatedValue as Float
+                place.x = from.x + ((spot.x - from.x) * part).toInt()
+                place.y = from.y + ((spot.y - from.y) * part).toInt()
+                if (root.isAttachedToWindow) windows.updateViewLayout(root, place)
+            }
+            start()
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility") // A tap still ends in performClick.
@@ -139,36 +224,47 @@ class HelpButton(
         val slop = dp(24)
         var fromX = 0f
         var fromY = 0f
-        var startX = 0
-        var startY = 0
-        var dragging = false
+        var start = IntOffset.Zero
 
         circle.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     fromX = event.rawX
                     fromY = event.rawY
-                    startX = place.x
-                    startY = place.y
-                    dragging = false
+                    start = IntOffset(place.x, place.y)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - fromX
                     val dy = event.rawY - fromY
                     if (!dragging && hypot(dx, dy) > slop) dragging = true
                     if (dragging) {
-                        moveTo(startX + dx.toInt(), startY + dy.toInt())
-                        windows.updateViewLayout(root, place)
+                        val safe = context.safeArea()
+                        val x = (start.x + dx.toInt()).coerceIn(safe.left, maxOf(safe.left, safe.right - root.width))
+                        val y = (start.y + dy.toInt()).coerceIn(safe.top, maxOf(safe.top, safe.bottom - root.height))
+                        put(IntOffset(x, y))
                     }
                 }
-                MotionEvent.ACTION_UP ->
-                    if (dragging) settings.buttonPosition = place.x to place.y else view.performClick()
+                MotionEvent.ACTION_UP -> if (dragging) dropped() else view.performClick()
+                MotionEvent.ACTION_CANCEL -> if (dragging) dropped()
             }
             true
         }
     }
 
+    private fun dropped() {
+        dragging = false
+        val safe = context.safeArea()
+        val free = room(safe)
+        val across = (place.x - safe.left) / free.x.toFloat()
+        val down = (place.y - safe.top) / free.y.toFloat()
+        settings.buttonPlace = across.coerceIn(0f, 1f) to down.coerceIn(0f, 1f)
+        settle(glide = true)
+    }
+
     private companion object {
         const val SIZE = 88
+        const val GAP = 8
+        const val TAB_WIDTH = 60
+        const val TAB_HEIGHT = 56
     }
 }

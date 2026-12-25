@@ -4,8 +4,10 @@ import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.net.ConnectivityManager
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
@@ -16,15 +18,17 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 const val TAG = "Madad"
 
 /**
  * Runs one task from the button press to "ho gaya":
  *
- *     press -> LISTENING -> THINKING -> SPEAKING -> WATCHING -> (screen changes) -> THINKING -> ...
+ *     press -> LISTENING -> THINKING -> SPEAKING -> WATCHING -> (screen changes) -> CHECKING -> SPEAKING -> ...
  *
- * If they ask for a person whose number was saved, THINKING also opens that person's chat.
+ * If they ask for a person whose number was saved, THINKING also opens that person's chat. After a
+ * question from Madad, SPEAKING goes to LISTENING by itself.
  *
  * The screen is read only between a press and the end of that task. Everything here runs on the
  * main thread, so at most one question to the server is open at any time.
@@ -33,10 +37,21 @@ class MadadService : AccessibilityService() {
     private enum class Mode(val look: HelpButton.Look) {
         IDLE(HelpButton.Look.READY),
         LISTENING(HelpButton.Look.LISTENING),
+
+        /** They spoke, and wait for an answer. */
         THINKING(HelpButton.Look.THINKING),
+
+        /** The server looks at a changed screen. They do not wait for that, and the last step still counts. */
+        CHECKING(HelpButton.Look.READY),
         SPEAKING(HelpButton.Look.SPEAKING),
         WATCHING(HelpButton.Look.READY),
+
+        /** The task is over. The card stays a little, to hear it again or to call somebody. */
+        CLOSING(HelpButton.Look.READY),
     }
+
+    /** Something Madad says. It is on the card meanwhile, and can be heard again. */
+    private class Speech(val text: String, val speak: suspend () -> Unit)
 
     private val scope: CoroutineScope = MainScope()
     private lateinit var settings: Settings
@@ -44,6 +59,7 @@ class MadadService : AccessibilityService() {
     private lateinit var reader: ScreenReader
     private val recorder = Recorder()
     private var button: HelpButton? = null
+    private var card: Card? = null
     private var ring: Ring? = null
 
     private var mode = Mode.IDLE
@@ -51,36 +67,63 @@ class MadadService : AccessibilityService() {
     /** What Madad is doing in this mode. Entering a new mode cancels it. */
     private var current: Job? = null
 
+    /** The words on the card, and what "फिर से सुनिए" repeats. They outlast the task until the card goes. */
+    private var words = ""
+    private var said: Speech? = null
+
+    /** The people the card offers to call, because Madad cannot help. */
+    private var offered: List<Person> = emptyList()
+
+    /** True when Madad is done, and they use the app under the card again. Most buttons there are at the bottom. */
+    private var cardAtTop = false
+
     // The task. All of this is cleared by endTask().
     private var link: ServerLink? = null
 
-    /** True once the server has understood a request, so there is something to guide. */
+    /** True once the server has heard a request, so there is something to guide. */
     private var understood = false
+
+    /** True once Madad said back what it understood, so they can tell if it is wrong. */
+    private var saidBack = false
+
+    /** The person whose chat this task opened. */
+    private var wanted = ""
     private var lastScreen: Screen? = null
     private var lastSentAt = 0L
     private var lastSpokeAt = 0L
     private var nudgesLeft = 0
     private var inMoneyApp = false
 
+    /** How often in a row the server failed to answer. */
+    private var misses = 0
+
     /** The check that follows a screen change, and whether the screen changed again since it began. */
     private var look: Job? = null
     private var changedAgain = false
 
-    /** The sentence that says back what they asked for. It is finished even if the screen changes. */
-    private var sayingBack: Job? = null
+    /** Speech that goes on while Madad already works on the next step. It is finished even if the screen changes. */
+    private var speech: Job? = null
 
-    /** What the ring is around, and the loop that keeps the ring on it. */
-    private var pointed: Label? = null
+    /** Where the thing to press is right now, and the loop that keeps the ring on it. */
+    private var target: Rect? = null
     private var following: Job? = null
 
     override fun onServiceConnected() {
         settings = Settings(this)
         speaker = Speaker(this)
-        reader = ScreenReader(this)
-        button?.detach()
-        ring?.detach()
+        reader = ScreenReader(this) { on ->
+            ring?.veil(on)
+            card?.veil(on)
+        }
+        detach()
+        // Each later window is above the earlier ones, and the button must stay on top.
         ring = Ring(this).also { it.attach() }
-        button = HelpButton(this, settings, onPress = ::onPress, onStop = ::onStop).also { it.attach() }
+        card = Card(this).also { it.attach() }
+        button = HelpButton(this, settings, onPress = ::onPress).also { it.attach() }
+        settings.watchHidden {
+            if (settings.buttonHidden && mode != Mode.IDLE) onStop()
+            render()
+        }
         Log.i(TAG, "Ready")
     }
 
@@ -93,16 +136,56 @@ class MadadService : AccessibilityService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        card?.hide() // It is drawn again for the new width.
         button?.keepOnScreen()
+        render()
     }
 
     override fun onDestroy() {
         endTask()
         scope.cancel()
-        button?.detach()
-        ring?.detach()
+        detach()
+        if (::settings.isInitialized) settings.stopWatching()
         if (::speaker.isInitialized) speaker.release()
         super.onDestroy()
+    }
+
+    private fun detach() {
+        button?.detach()
+        card?.detach()
+        ring?.detach()
+    }
+
+    // --- What they see ---
+
+    /** Brings the button and the card up to date with the mode. */
+    private fun render() {
+        val stillSpeaking = speech != null && (mode == Mode.THINKING || mode == Mode.CHECKING)
+        button?.show(if (stillSpeaking) HelpButton.Look.SPEAKING else mode.look, atRest = mode == Mode.IDLE)
+
+        // In a banking app only the button is left, so that nothing lies over the app.
+        if (mode == Mode.IDLE || (inMoneyApp && mode == Mode.WATCHING)) card?.hide() else card?.show(words, actions(), atTop = cardAtTop)
+        arrange()
+    }
+
+    private fun actions(): List<Card.Action> = buildList {
+        for (person in offered) {
+            add(Card.Action("${person.name} को फ़ोन करें", R.drawable.ic_call, big = true) { call(person) })
+        }
+        if (said != null && mode != Mode.LISTENING && mode != Mode.THINKING) {
+            add(Card.Action("फिर से सुनिए", R.drawable.ic_hear, onPress = ::repeat))
+        }
+        add(Card.Action("बंद करें", R.drawable.ic_close, onPress = ::onStop))
+    }
+
+    /** Moves the card and the button away from the thing to press, and from the keyboard. */
+    private fun arrange() {
+        val target = target?.toIntRect()
+        val keyboard = if (mode == Mode.IDLE) null else reader.keyboard()?.toIntRect()
+        card?.keepClearOf(listOfNotNull(target, keyboard))
+        // The text they write is right above the keyboard, with the send button at the end, under the help button.
+        val writing = keyboard?.let { it.copy(top = it.top - (WRITING_LINE * resources.displayMetrics.density).toInt()) }
+        button?.keepClearOf(listOfNotNull(target, card?.area, writing))
     }
 
     // --- Buttons ---
@@ -110,15 +193,38 @@ class MadadService : AccessibilityService() {
     private fun onPress() {
         when (mode) {
             Mode.LISTENING -> recorder.finish()
-            Mode.THINKING -> Unit // The answer is on its way. The stop button still works.
-            Mode.IDLE, Mode.SPEAKING, Mode.WATCHING -> listen()
+            // Before Madad says what it understood, a second press is only impatience. After that, it
+            // means "no, not that".
+            Mode.THINKING -> if (saidBack) listen()
+            else -> listen()
         }
     }
 
     private fun onStop() {
-        sayingBack?.cancel()
         endTask()
-        enter(Mode.IDLE) {}
+        rest()
+    }
+
+    /** Says the last words again, exactly as before. */
+    private fun repeat() {
+        val said = said ?: return
+        if (mode == Mode.CHECKING) {
+            // The next step may be on its way, so do not lose it. It waits until this is spoken.
+            if (speech == null) speakAside(said)
+        } else {
+            enter(Mode.SPEAKING) {
+                said.speak()
+                afterSpeaking()
+            }
+        }
+    }
+
+    /** Opens the calling app with this person's number. They press the call button there themselves. */
+    private fun call(person: Person) {
+        if (!person.dial(this)) return
+        offered = emptyList()
+        cardAtTop = true
+        say(speechOf(Phrase.PRESS_CALL))
     }
 
     // --- Modes ---
@@ -127,44 +233,79 @@ class MadadService : AccessibilityService() {
     private fun enter(next: Mode, block: suspend CoroutineScope.() -> Unit) {
         current?.cancel()
         mode = next
-        button?.show(next.look, taskRunning = link != null)
         current = scope.launch(block = block)
+        render()
     }
 
-    private fun listen() = enter(Mode.LISTENING) {
-        sayingBack?.cancel()
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            return@enter announce(Phrase.NO_MIC)
-        }
-        // Say no before they speak, not after.
-        if (reader.read() == null) return@enter refuse()
+    /** With [answering], they are asked something, and the question stays on the card meanwhile. */
+    private fun listen(answering: Boolean = false) {
+        stopSpeech()
+        link?.dropQuestion()
+        offered = emptyList()
+        cardAtTop = false
+        if (!answering) words = "बोलिए, मैं सुन रहा हूँ।"
+        enter(Mode.LISTENING) {
+            speaker.makeAudible()
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                return@enter announce(Phrase.NO_MIC)
+            }
+            // Say no before they speak, not after.
+            if (!isOnline()) return@enter giveUp(Phrase.NO_NETWORK)
+            if (reader.read() == null) return@enter refuse()
 
-        beep()
-        val request = recorder.record() ?: return@enter announce(Phrase.NOT_HEARD)
-        val screen = reader.read() ?: return@enter refuse()
-        ask(screen) { Outgoing.speak(request, settings.people, it) }
+            beep()
+            val request = recorder.record() ?: return@enter announce(Phrase.NOT_HEARD)
+            val screen = reader.read() ?: return@enter refuse()
+            saidBack = false
+            words = "ज़रा रुकिए…"
+            ask(Mode.THINKING, screen) { Outgoing.speak(request, settings.people, it) }
+        }
     }
 
     /** Adds a picture to [read], sends it, and waits for the server's answer to arrive in [onMessage]. */
-    private fun ask(read: Screen, message: (Screen) -> String) = enter(Mode.THINKING) {
-        val screen = photograph(read) ?: return@enter refuse()
-        val link = link ?: ServerLink(settings.serverUrl, ::onMessage, ::onLost).also { link = it }
+    private fun ask(next: Mode, read: Screen, message: (Screen) -> JSONObject) = enter(next) {
+        val screen = reader.withPicture(read) ?: return@enter refuse()
+        val link = link ?: ServerLink(settings, ::onMessage, ::onLost).also { link = it }
         lastScreen = screen
         lastSentAt = now()
-        link.send(message(screen))
-        button?.show(mode.look, taskRunning = true)
+        link.ask(message(screen))
 
-        delay(ANSWER_TIMEOUT)
+        delay(SLOW_AFTER)
+        if (next == Mode.THINKING) {
+            speech?.join()
+            speaker.say(Phrase.WAIT)
+        }
+        delay(lastSentAt + ANSWER_TIMEOUT - now())
         Log.e(TAG, "The server did not answer in time")
-        endTask()
-        announce(Phrase.FAILED)
+        missed()
     }
 
-    private fun announce(phrase: Phrase) = enter(Mode.SPEAKING) {
-        sayingBack?.cancel()
-        speaker.say(phrase)
-        lastSpokeAt = now()
-        watchOrRest()
+    /** Says [next] and shows it. The task goes on after it, or the card closes soon. */
+    private fun say(next: Speech, then: () -> Unit = ::afterSpeaking) {
+        if (speech == null) show(next)
+        enter(Mode.SPEAKING) {
+            speech?.join()
+            show(next)
+            render()
+            next.speak()
+            lastSpokeAt = now()
+            then()
+        }
+    }
+
+    private fun show(speech: Speech) {
+        said = speech
+        words = speech.text
+    }
+
+    /** A line of the phone's own. During a task, the card goes back to the step after it. */
+    private fun announce(phrase: Phrase) {
+        stopSpeech()
+        val step = said.takeIf { understood }
+        say(speechOf(phrase)) {
+            if (step != null) show(step)
+            afterSpeaking()
+        }
     }
 
     /** A banking or UPI app is open. Says so once, and stays quiet until the person leaves it. */
@@ -174,11 +315,55 @@ class MadadService : AccessibilityService() {
         announce(Phrase.BLOCKED)
     }
 
-    private fun watchOrRest() {
-        if (understood) watch() else {
-            endTask()
-            enter(Mode.IDLE) {}
+    /** Ends the task with [phrase], and offers to call the family instead. */
+    private fun giveUp(phrase: Phrase) {
+        val people = callable()
+        stopSpeech()
+        endTask()
+        offered = people
+        val lines = if (people.isEmpty()) listOf(phrase) else listOf(phrase, Phrase.CALL_HOME)
+        say(Speech(phrase.text) { lines.forEach { speaker.say(it) } })
+    }
+
+    private fun speechOf(phrase: Phrase) = Speech(phrase.text) { speaker.say(phrase) }
+
+    /** Speaks while the mode stays as it is. */
+    private fun speakAside(aside: Speech) {
+        speech = scope.launch {
+            aside.speak()
+            lastSpokeAt = now()
+            speech = null
+            render()
         }
+        render()
+    }
+
+    private fun stopSpeech() {
+        speech?.cancel()
+        speech = null
+    }
+
+    private fun afterSpeaking() {
+        when {
+            understood -> watch()
+            inMoneyApp -> onStop()
+            else -> {
+                endTask()
+                enter(Mode.CLOSING) {
+                    delay(if (offered.isNotEmpty() || words.length > LONG_TEXT) CARD_STAYS_LONG else CARD_STAYS)
+                    rest()
+                }
+            }
+        }
+    }
+
+    /** Only the button is left. */
+    private fun rest() {
+        said = null
+        offered = emptyList()
+        cardAtTop = false
+        speaker.restoreVolume()
+        enter(Mode.IDLE) {}
     }
 
     /** Waits for the screen to change. If nothing happens, asks for simpler words, then gives up. */
@@ -189,11 +374,10 @@ class MadadService : AccessibilityService() {
             delay(lastSpokeAt + patience - now())
             nudgesLeft--
             val screen = reader.read() ?: return@enter refuse()
-            return@enter ask(screen) { Outgoing.screen(it, Why.STUCK) }
+            return@enter ask(Mode.CHECKING, screen) { Outgoing.screen(it, Why.STUCK) }
         }
         delay(lastSpokeAt + GIVE_UP_AFTER - now())
-        endTask()
-        announce(Phrase.RESTING)
+        if (inMoneyApp) onStop() else giveUp(Phrase.RESTING)
     }
 
     /** While Madad speaks during a task too, because they may press before the sentence ends. */
@@ -221,9 +405,9 @@ class MadadService : AccessibilityService() {
                 val last = lastScreen
                 if (mode == Mode.SPEAKING) {
                     // Only a new page is worth cutting the sentence off. Smaller changes wait until it ends.
-                    if (last != null && !screen.isSamePageAs(last)) ask(screen) { Outgoing.screen(it, Why.INTERRUPTED) }
+                    if (last != null && !screen.isSamePageAs(last)) ask(Mode.CHECKING, screen) { Outgoing.screen(it, Why.INTERRUPTED) }
                 } else if (screen.digest != last?.digest) {
-                    ask(screen) { Outgoing.screen(it, Why.CHANGED) }
+                    ask(Mode.CHECKING, screen) { Outgoing.screen(it, Why.CHANGED) }
                 }
             } while (changedAgain && isLooking())
         }
@@ -233,6 +417,7 @@ class MadadService : AccessibilityService() {
 
     /** Opens [name]'s chat and waits until it is there. If it cannot be opened, the steps go on from this screen. */
     private fun openChat(name: String) = enter(Mode.THINKING) {
+        wanted = name
         val before = reader.read() ?: return@enter refuse()
         val app = settings.people.firstOrNull { it.name == name && it.canOpen }?.openChat(this@MadadService)
         Log.i(TAG, if (app == null) "The chat could not be opened" else "Opening the chat in $app")
@@ -248,82 +433,81 @@ class MadadService : AccessibilityService() {
             val opened = next.digest != before.digest || now() - started > ALREADY_OPEN
             if (still && opened && next.app == app) break
         }
-        ask(screen) { Outgoing.screen(it, Why.CHANGED) }
+        ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED) }
     }
 
     // --- Ring ---
 
-    /** Puts the ring around [label], or takes it away. */
+    /** Puts the ring around [label], or takes it away. Nothing of Madad may cover what is in the ring. */
     private fun pointAt(label: Label?) {
-        pointed = label
         following?.cancel()
         following = null
         if (label == null) {
+            target = null
             ring?.hide()
-            return
+            return arrange()
         }
         following = scope.launch {
             while (true) {
                 // It moves with the button when the page scrolls, and goes when the button is gone.
                 val box = reader.locate(label)
+                target = box
                 if (box != null) ring?.show(box) else ring?.hide()
+                arrange()
                 delay(FOLLOW)
             }
         }
     }
 
-    /** Takes the picture without the ring in it, or the model would take the ring for part of the app. */
-    private suspend fun photograph(screen: Screen): Screen? {
-        following?.cancel()
-        if (ring?.hide() == true) delay(RING_GONE)
-        return reader.withPicture(screen).also { pointAt(pointed) }
-    }
-
-    /** Stops looking at the screen and forgets the task. */
+    /** Stops looking at the screen and forgets the task. The card stays until [rest]. */
     private fun endTask() {
+        stopSpeech()
         link?.close()
         link = null
         look?.cancel()
         look = null
         understood = false
+        saidBack = false
+        wanted = ""
         lastScreen = null
         pointAt(null)
         nudgesLeft = 0
+        misses = 0
         inMoneyApp = false
     }
 
     // --- Server ---
 
     private fun onMessage(message: Incoming) {
-        // An answer to an older question, for example after the button was pressed again.
-        if (mode != Mode.THINKING) return
+        // They pressed the button again, or something else came first.
+        if (mode != Mode.THINKING && mode != Mode.CHECKING) return
+        if (message !is Incoming.Failed && message.isLast) misses = 0
 
         when (message) {
             is Incoming.Heard -> {
                 understood = true
+                said = null
                 pointAt(null) // They want something new, so the old step no longer counts.
+                words = "“${message.text}”"
+                render()
             }
             is Incoming.Understood -> {
                 nudgesLeft = NUDGES
-                sayingBack = scope.launch {
-                    speaker.say(message.text, message.audio)
-                    lastSpokeAt = now()
-                }
+                saidBack = true
+                words = message.text
+                speakAside(Speech(message.text) { speaker.say(message.text, message.audio) })
                 // Otherwise the first step is already on its way.
                 if (message.open.isNotEmpty()) openChat(message.open)
             }
             is Incoming.Say -> {
-                if (message.done) {
-                    endTask()
-                } else {
-                    if (!message.again) nudgesLeft = NUDGES
-                    pointAt(labelNumber(message.target))
-                }
-                enter(Mode.SPEAKING) {
-                    sayingBack?.join()
-                    speaker.say(message.text, message.audio)
-                    lastSpokeAt = now()
-                    watchOrRest()
+                val speech = Speech(message.text) { speaker.say(message.text, message.audio) }
+                when {
+                    message.done -> finish(speech, message.callHome)
+                    else -> {
+                        if (!message.again) nudgesLeft = NUDGES
+                        pointAt(labelNumber(message.target))
+                        say(speech) { if (message.listen) listen(answering = true) else afterSpeaking() }
+                    }
                 }
             }
             is Incoming.Wait -> {
@@ -331,22 +515,45 @@ class MadadService : AccessibilityService() {
                 watch()
             }
             Incoming.NotHeard -> announce(Phrase.NOT_HEARD)
-            Incoming.Failed -> {
-                endTask()
-                announce(Phrase.FAILED)
-            }
+            Incoming.Failed -> missed()
+            Incoming.Forgotten -> giveUp(Phrase.FAILED)
+        }
+    }
+
+    /** The last words of a task. With [callHome], only a person can help now. */
+    private fun finish(speech: Speech, callHome: Boolean) {
+        val people = if (callHome) callable() else emptyList()
+        val before = this.speech
+        this.speech = null // It is still finished, and then these words follow.
+        endTask()
+        this.speech = before
+        offered = people
+        cardAtTop = people.isEmpty()
+        say(if (people.isEmpty()) speech else Speech(speech.text) { speech.speak(); speaker.say(Phrase.CALL_HOME) })
+    }
+
+    /** One miss is bad luck, so the server is asked again without a word about it. After two, Madad says so. */
+    private fun missed() {
+        if (!understood || ++misses >= 2) return giveUp(Phrase.FAILED)
+        enter(mode) {
+            delay(TRY_AGAIN_AFTER)
+            val screen = reader.read() ?: return@enter refuse()
+            ask(mode, screen) { Outgoing.screen(it, Why.CHANGED) }
         }
     }
 
     /** The server answers about the last screen it was sent, and counts from 1. */
     private fun labelNumber(target: Int): Label? = lastScreen?.labels?.getOrNull(target - 1)
 
-    private fun onLost() {
-        endTask()
-        announce(Phrase.NO_NETWORK)
-    }
+    private fun onLost() = giveUp(if (isOnline()) Phrase.FAILED else Phrase.NO_NETWORK)
 
     // --- Small things ---
+
+    /** Whom the card can offer to call. The person they were trying to reach comes first. */
+    private fun callable(): List<Person> =
+        settings.people.filter { it.canOpen }.sortedByDescending { it.name == wanted }.take(MOST_OFFERED)
+
+    private fun isOnline() = getSystemService(ConnectivityManager::class.java).activeNetwork != null
 
     private suspend fun beep() {
         // ToneGenerator throws when the phone has no free audio track. The beep is not worth failing for.
@@ -368,11 +575,18 @@ class MadadService : AccessibilityService() {
         const val FIRST_NUDGE_AFTER = 10_000L
         const val NEXT_NUDGE_AFTER = 15_000L
         const val GIVE_UP_AFTER = 60_000L
-        const val ANSWER_TIMEOUT = 60_000L
+        const val SLOW_AFTER = 6_000L
+        const val ANSWER_TIMEOUT = 25_000L
+        const val TRY_AGAIN_AFTER = 1_000L
         const val OPEN_TIMEOUT = 8_000L
         const val ALREADY_OPEN = 3_000L
         const val CHECK_OPEN = 400L
         const val FOLLOW = 300L
-        const val RING_GONE = 80L
+        const val CARD_STAYS = 5_000L
+
+        const val WRITING_LINE = 64 // dp
+        const val CARD_STAYS_LONG = 60_000L
+        const val LONG_TEXT = 60
+        const val MOST_OFFERED = 2
     }
 }

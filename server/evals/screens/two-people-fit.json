@@ -1,0 +1,105 @@
+{
+  "about": "Two chats fit the name, so Madad has to ask.",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "प्रिया को मैसेज भेजना है"
+      },
+      {
+        "who": "madad",
+        "text": "प्रिया को मैसेज भेजते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Send a message to Priya",
+    "callOnly": "",
+    "mayWait": false,
+    "stuck": false,
+    "screen": {
+      "app": "com.whatsapp",
+      "appName": "WhatsApp",
+      "title": "WhatsApp",
+      "labels": [
+        {
+          "text": "WhatsApp",
+          "more": "",
+          "role": "text",
+          "box": [
+            38,
+            72,
+            875,
+            107
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Search",
+          "more": "",
+          "role": "button",
+          "box": [
+            760,
+            63,
+            875,
+            115
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Priya Sen",
+          "more": "कल मिलते हैं",
+          "role": "button",
+          "box": [
+            0,
+            124,
+            1000,
+            202
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Neha",
+          "more": "Photo",
+          "role": "button",
+          "box": [
+            0,
+            202,
+            1000,
+            281
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Priya Nair",
+          "more": "ठीक है",
+          "role": "button",
+          "box": [
+            0,
+            281,
+            1000,
+            359
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "expect": {
+    "kind": "ask",
+    "startsCall": false
+  },
+  "checked": true
+}

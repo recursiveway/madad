@@ -1,13 +1,14 @@
 import { config } from "./config.ts";
+import { type Named, whoFits } from "./names.ts";
 import type { Label, Screen } from "./protocol.ts";
-import { chat } from "./sarvam.ts";
+import { askTwice, BadReply, chatJson } from "./sarvam.ts";
 
 export interface Turn {
   who: "user" | "madad";
   text: string;
 }
 
-export type Kind = "step" | "wait" | "done" | "explain_message" | "cannot_help";
+export type Kind = "step" | "ask" | "wait" | "done" | "explain_message" | "cannot_help";
 export type Action = "tap" | "type" | "swipe" | "back" | "home" | "other";
 
 const ACTIONS: Action[] = ["tap", "type", "swipe", "back", "home", "other"];
@@ -31,8 +32,8 @@ export interface Decision {
 export interface Question {
   turns: Turn[];
   screen: Screen;
-  /** Names of family members. */
-  names: string[];
+  /** Family members, with the other words they use for them. */
+  people: Named[];
   /** What they want, from request.ts. */
   goal?: string;
   /** The one person to call. A step that would ring anybody else is then never given. */
@@ -54,7 +55,7 @@ const WITH_PICTURE = `How to use the picture:
 - A thin pink box is drawn around each item that can be tapped, with its number on a yellow tag at the box's top left corner. It is the same number as in the list. They cannot see the boxes or numbers, so never mention them.
 - Items called "no name" are icons. Look at the picture to see what they are.
 - Trust the picture over your memory of how an app usually looks.
-- The round button with a Hindi word such as "रुकिए", and the "बंद करें" button under it, are you. Ignore them.
+- A round button with a Hindi word such as "मदद" or "रुकिए" is you. Ignore it.
 - They may not read English. Say what the thing looks like in the picture, such as "कैमरे जैसा निशान" or "हरा फ़ोन वाला निशान", and its name if it has one.`;
 
 const WITHOUT_PICTURE = `You cannot see the screen:
@@ -69,6 +70,7 @@ You can only speak and draw a ring around one item. They do every tap themselves
 Reply with JSON:
 - "call_reaches": the names of everyone whom a call started from this screen would reach. In an open chat, that is the title of the chat, which is in the first line at the top. A name inside a message says nothing about whose chat it is. In a list with ticks, go through the rows from top to bottom and write down every name that has a tick now. On other screens it is [].
 - "reaches_right": true only if "call_reaches" is exactly the one person they want to call, and nobody else.
+- "who_fits": the names of all items in the list that could be the person or group they said, by first name too. For "प्रिया" that is both "Priya Sen" and "Priya Nair". Once they have told you which one, only that one. If they did not name anybody, or you see no list of people or chats, it is [].
 - "note": in English, under 25 words: which screen this is, which item comes next${hasPicture ? " and what it looks like" : ""}.
 - "kind": one of the kinds below.
 - "action": for a step, what they do: "tap", "type", "swipe", "back" (the phone's back), "home" (the phone's home), or "other". Otherwise "other".
@@ -77,11 +79,12 @@ Reply with JSON:
 - "say": the words to speak, or "" where the kind says so.
 
 Kinds:
-- "step": one small action to take now, such as one tap, one swipe, or saying who to call.
+- "step": one small action to take now, such as one tap or one swipe.
+- "ask": you cannot choose a step until they tell you something, such as which of two people they mean. "say" is one short question, and they answer it by speaking. Never ask what the conversation or the screen already tells you, and never ask whether they are ready or have done a step.
 - "wait": the screen is still loading, or your last step is still the right one and they have not done it yet. "say" is "".
 - "done": what they asked for has happened, and this screen shows it. "say" ends with "हो गया।" A call has started only if there is a ${hasPicture ? "red " : ""}hang-up button or a word such as "Ringing". An open chat with call buttons at the top means that nobody has been called yet.
 - "explain_message": they want to know what a message on the screen means, such as a bank SMS. "target" is the item holding the full message. "say" is "". If only a short preview is visible, use "step" to have them open the message first.
-- "cannot_help": it is unsafe, or it cannot be done on this phone. "say" gives the reason kindly, in one sentence.
+- "cannot_help": it is unsafe, or it cannot be done on this phone. "say" gives the reason kindly, in one sentence. A link in a message is always unsafe, also when they ask you to open it.
 
 ${hasPicture ? WITH_PICTURE : WITHOUT_PICTURE}
 
@@ -96,7 +99,7 @@ How to choose:
 - A video call means WhatsApp, unless they name another app. The Phone app is only for ordinary calls.
 - On the home screen, if the app they need is not there, the step is to swipe up from the middle of the screen, which shows all apps. In the list of all apps, swipe up slowly until it appears.
 - An item may end with "also shows", which is a preview inside it, such as the last message. In a chat list, only the item's own name says whose chat it is. A person's name in the preview means that they wrote in that group. It is not their chat.
-- When several people match a name, ask which one instead of guessing.
+- If "who_fits" has more than one name, never choose for them: use "ask", and say those names.
 - If the person's own chat is not in the chat list, the step is to swipe up slowly to look for it further down, or to use the search at the top.
 
 Calling one person:
@@ -123,9 +126,10 @@ function schemaFor(kinds: Kind[]) {
     schema: {
       type: "object",
       properties: {
-        // First, so that the model looks at who would be called before it has a plan. With a plan, it overlooks ticks.
+        // First, so that the model looks at the people before it has a plan. With a plan, it overlooks ticks and namesakes.
         call_reaches: { type: "array", items: { type: "string" } },
         reaches_right: { type: "boolean" },
+        who_fits: { type: "array", items: { type: "string" } },
         note: { type: "string" },
         kind: { type: "string", enum: kinds },
         action: { type: "string", enum: ACTIONS },
@@ -133,7 +137,7 @@ function schemaFor(kinds: Kind[]) {
         starts_call: { type: "boolean" },
         say: { type: "string" },
       },
-      required: ["call_reaches", "reaches_right", "note", "kind", "action", "target", "starts_call", "say"],
+      required: ["call_reaches", "reaches_right", "who_fits", "note", "kind", "action", "target", "starts_call", "say"],
       additionalProperties: false,
     },
   };
@@ -173,6 +177,9 @@ const STUCK = `Your last step has not led anywhere yet. Look at the screen again
 - They may have done it already. A tick, a selected name or a new button is a sign of that. Then give the step that comes after it.
 - Otherwise say the same step again, in other and simpler words than before. If it is about one item, tell them that an orange ring is drawn around it: "जहाँ नारंगी घेरा बना है, वहाँ एक बार उँगली से दबाइए।"`;
 
+const notTheirChat = (name: string, title: string) =>
+  `This screen belongs to ${clean(title)}. It is not ${clean(name)}'s own chat, so a call from here would be wrong.`;
+
 const notThem = (name: string, reached: string[]) =>
   `You just chose a call button that would call ${reached.map(clean).join(" and ") || "somebody unknown"}, but they want to call only ${clean(name)}. Choose another step, such as removing a wrong tick, or going back to find ${clean(name)}'s own chat.`;
 
@@ -182,10 +189,13 @@ function aboutOpened({ name, appeared }: NonNullable<Question["opened"]>): strin
   if (appeared.length) {
     return `The phone opened ${who}'s own chat by their number, and this appeared at the top: ${clean(appeared.join(", "))}. A chat with one of these as its title is ${who}'s own chat, even if the name is different.`;
   }
-  return `The phone tried to open ${who}'s own chat by their number, but nothing new appeared. Either it was open already, or it did not open. If the open chat has another name as its title, and they have not told you yet whether that is ${who}, the step is to ask them: "ऊपर (that name) लिखा है। क्या यही ${who} हैं?"`;
+  return `The phone tried to open ${who}'s own chat by their number, but nothing new appeared. Either it was open already, or it did not open. If the open chat has another name as its title, and they have not told you yet whether that is ${who}, use "ask": "ऊपर (that name) लिखा है। क्या यही ${who} हैं?"`;
 }
 
-function buildPrompt({ turns, screen, names, goal, opened, stuck }: Question, extra: string): string {
+const nameAndOthers = ({ name, alsoCalled = [] }: Named) =>
+  clean(name) + (alsoCalled.length ? ` (they also say: ${alsoCalled.map(clean).join(", ")})` : "");
+
+function buildPrompt({ turns, screen, people, goal, opened, stuck }: Question, extra: string): string {
   const talk = turns.map((t) => `${t.who === "user" ? "Them" : "You"}: ${clean(t.text)}`).join("\n");
   const labels = screen.labels
     .slice(0, MAX_LABELS)
@@ -195,7 +205,7 @@ function buildPrompt({ turns, screen, names, goal, opened, stuck }: Question, ex
     .join("\n");
   return [
     `<conversation>\n${talk}\n</conversation>`,
-    names.length ? `<family_names>${names.map(clean).join(", ")}</family_names>` : "",
+    people.length ? `<family_names>${people.map(nameAndOthers).join(", ")}</family_names>` : "",
     `<screen app="${clean(screen.appName || screen.app)}" title="${clean(screen.title)}">\n${labels || "(no items)"}\n</screen>`,
     `The first line at the top of the screen: ${clean(topOf(screen).join(", ")) || "(no text)"}. In an open chat, this is its title.`,
     screen.screenshot ? "The picture shows the same screen." : "There is no picture this time.",
@@ -209,29 +219,91 @@ function buildPrompt({ turns, screen, names, goal, opened, stuck }: Question, ex
     .join("\n\n");
 }
 
+/**
+ * "Video call", "Call Ashu", "वीडियो कॉल". Pressing it starts a call, whatever the model says about it.
+ * Not "Calls", "Call info" or "End call".
+ */
+const CALL_BUTTON =
+  /^(start )?((video|voice|audio|phone|whatsapp) )?call( (?!info|links?|logs?|history|settings|details|ended|duration|recording|forwarding|waiting|barring)\S.*)?$|^((वीडियो|वॉइस|वॉयस|ऑडियो|विडियो) )?कॉल( (करें|कीजिए|लगाएं))?$/i;
+
+/** Pressing one of these leaves a chat, a call or a question. */
+const LEAVES = /^(back|navigate up|cancel|close|end call|hang up|leave call|वापस जाएं|रद्द करें|कॉल काटें)$/i;
+
+/** What else stands next to a chat's title. */
+const NOT_A_TITLE = /^(back|navigate up|more options|menu|search|close|वापस जाएं|ज़्यादा विकल्प|खोजें)$/i;
+
+/** Under a group's title stand its members or a hint. Under one person's stands "online" or "last seen". */
+const OF_A_GROUP = /group info|ग्रुप की जानकारी|(^|,\s*)(you|आप)\s*(,|$)|,.+,/i;
+
+/**
+ * Whom a call from this chat would reach, if the screen itself shows that it is not [callOnly]: it is a
+ * group, or the chat of another saved person. This does not depend on what the model believes.
+ * Empty when the screen does not tell.
+ */
+export function reachesSomebodyElse({ screen, people, callOnly, opened }: Question): string {
+  if (!callOnly) return "";
+  const titles = topOf(screen).filter((text) => !CALL_BUTTON.test(text) && !NOT_A_TITLE.test(text));
+  // The phone opened this chat by the person's own number, so it is theirs, even under another name.
+  if (titles.some((title) => opened?.appeared.includes(title))) return "";
+
+  const header = screen.labels.filter(({ box }) => box[1] < 100 && box[3] < 200);
+  const isOfGroup = (text: string) => OF_A_GROUP.test(text) && !/last seen|आखिरी बार/i.test(text);
+  const group = header.find(({ text, more = "" }) => [text, ...more.split(" | ")].some(isOfGroup));
+  if (group) return titles[0] ?? group.text;
+
+  return titles.find((title) => {
+    const fitting = whoFits(title, [...people, { name: callOnly }]);
+    return fitting.length > 0 && !fitting.includes(callOnly);
+  }) ?? "";
+}
+
+/** A web address in a message may come from a cheat, so no step ever points to one. In a browser it is normal. */
+const LINK = /https?:\/\/|\bwww\.|\b[a-z0-9-]+\.[a-z]{2,}\/\S/i;
+const BROWSER = /chrome|browser|firefox|opera|\.emmx$/i;
+
+/** The number of the Back button at the top, or 0. "Go back" is easier to follow with a ring around it. */
+const backButton = ({ labels }: Screen) =>
+  labels.findIndex(({ text, box, tappable }) => tappable && box[3] < 200 && /^(back|navigate up|वापस जाएं)$/i.test(text)) + 1;
+
+const opensLink = (item: Label | undefined, { app }: Screen) =>
+  Boolean(item && item.role !== "input" && LINK.test(item.text) && !BROWSER.test(app));
+
 export async function decide(question: Question, signal: AbortSignal): Promise<Decision> {
   const { callOnly, opened } = question;
+  const somebodyElse = reachesSomebodyElse(question);
   // A family member may be saved in WhatsApp under another name than the one they say.
   const isRight = ({ callReaches, reachesRight }: Decision) =>
-    callReaches.length === 1 && (reachesRight || Boolean(opened?.appeared.includes(callReaches[0]!)));
-  const isWrong = (d: Decision) => d.kind === "step" && d.startsCall && !isRight(d);
-  const decision = await choose(question, "", signal);
+    !somebodyElse &&
+    callReaches.length === 1 &&
+    (reachesRight || Boolean(opened?.appeared.includes(callReaches[0]!)));
+  // In somebody else's chat, only leaving is right. The words of any other step may still send them to the call button.
+  const leaves = ({ action, target }: Decision) =>
+    action === "back" || action === "home" || LEAVES.test(question.screen.labels[target - 1]?.text ?? "");
+  const isWrong = (d: Decision) => d.kind === "step" && ((d.startsCall && !isRight(d)) || (somebodyElse !== "" && !leaves(d)));
+  const reached = (d: Decision) => (somebodyElse ? [somebodyElse] : d.callReaches);
+  const decision = await choose(question, somebodyElse && notTheirChat(callOnly!, somebodyElse), signal);
   if (!callOnly || !isWrong(decision)) return decision;
 
   // The one mistake that must not happen: the whole family, or a stranger, gets a call.
-  console.log(`  that would call ${decision.callReaches.join(" + ") || "somebody unknown"}, so choosing again`);
-  const second = await choose(question, notThem(callOnly, decision.callReaches), signal);
+  console.log(`  that could call ${reached(decision).join(" + ") || "somebody unknown"}, so choosing again`);
+  const why = somebodyElse
+    ? `${notTheirChat(callOnly, somebodyElse)} The only right step here is to leave it, for example with the Back button.`
+    : notThem(callOnly, decision.callReaches);
+  const second = await choose(question, why, signal);
   if (!isWrong(second)) return second;
   const say = "यहाँ से किसी और को भी कॉल लग जाएगा। पहले पीछे जाइए।";
-  return { ...second, action: "back", target: 0, startsCall: false, say };
+  return { ...second, action: "back", target: backButton(question.screen), startsCall: false, say };
 }
 
-async function choose(question: Question, extra: string, signal: AbortSignal): Promise<Decision> {
+const choose = (question: Question, extra: string, signal: AbortSignal) =>
+  askTwice(() => chooseOnce(question, extra, signal));
+
+async function chooseOnce(question: Question, extra: string, signal: AbortSignal): Promise<Decision> {
   const { screen } = question;
-  const kinds: Kind[] = ["step", "done", "explain_message", "cannot_help"];
+  const kinds: Kind[] = ["step", "ask", "done", "explain_message", "cannot_help"];
   if (question.mayWait && !question.stuck) kinds.push("wait");
 
-  const reply = await chat({
+  const raw = await chatJson({
     model: screen.screenshot ? config.visionModel : config.stepModel,
     system: systemPrompt(Boolean(screen.screenshot)),
     user: buildPrompt(question, extra),
@@ -241,36 +313,38 @@ async function choose(question: Question, extra: string, signal: AbortSignal): P
     signal,
   });
 
-  const decision = parse(reply, kinds);
+  const decision = check(raw, kinds);
   // A ring around the wrong thing is worse than no ring, so the target must be something it could know.
   const item = screen.labels[decision.target - 1];
   const seen = item && (item.text || screen.screenshot);
   const pressable = item?.tappable || decision.action !== "tap";
   if (!seen || !pressable) decision.target = 0;
+  if (decision.kind === "step" && decision.action === "back") decision.target ||= backButton(screen);
+  if (item?.tappable && decision.action === "tap" && CALL_BUTTON.test(item.text)) decision.startsCall = true;
+
+  if (decision.kind === "step" && decision.action === "tap" && opensLink(item, screen)) {
+    console.log("  that is a link, so refusing");
+    const say = "मैसेज का लिंक मत खोलिए, यह धोखा हो सकता है। पहले घर में किसी से पूछिए।";
+    return { ...decision, kind: "cannot_help", action: "other", target: 0, startsCall: false, say };
+  }
 
   // A message can only be explained if we know which one it is.
   if (decision.kind === "explain_message" && !decision.target) {
-    throw new Error("explain_message did not point at a message");
+    throw new BadReply("explain_message did not point at a message");
   }
   return decision;
 }
 
-function parse(reply: string, kinds: Kind[]): Decision {
-  let raw: Record<string, unknown>;
-  try {
-    raw = JSON.parse(reply);
-  } catch {
-    throw new Error(`The model did not reply with JSON: ${reply}`);
-  }
+function check(raw: Record<string, unknown>, kinds: Kind[]): Decision {
   const kind = kinds.find((k) => k === raw.kind);
   const action = ACTIONS.find((a) => a === raw.action) ?? "other";
   const callReaches = Array.isArray(raw.call_reaches) ? raw.call_reaches.map((n) => String(n).trim()).filter(Boolean) : [];
   const startsCall = raw.starts_call === true;
   const say = typeof raw.say === "string" ? raw.say.trim() : "";
   const target = Number.isInteger(raw.target) ? (raw.target as number) : 0;
-  if (!kind) throw new Error(`Unknown kind in reply: ${reply}`);
-  if (!say && (kind === "step" || kind === "done" || kind === "cannot_help")) {
-    throw new Error(`Nothing to say in reply: ${reply}`);
+  if (!kind) throw new BadReply(`Unknown kind in reply: ${JSON.stringify(raw)}`);
+  if (!say && kind !== "wait" && kind !== "explain_message") {
+    throw new BadReply(`Nothing to say in reply: ${JSON.stringify(raw)}`);
   }
   console.log(`  decided: ${kind} ${action} ${target}${startsCall ? `, calls ${callReaches.join(" + ")}` : ""} (${String(raw.note)})`);
   return { kind, action, target, callReaches, reachesRight: raw.reaches_right === true, startsCall, say };

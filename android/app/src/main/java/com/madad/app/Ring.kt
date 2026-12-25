@@ -5,10 +5,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
-import android.os.Build
 import android.view.View
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
@@ -23,21 +21,7 @@ class Ring(context: Context) {
     private val view = RingView(context).apply { visibility = View.GONE }
 
     // The window covers the whole display, so that positions on it are positions on the screen.
-    private val place = LayoutParams(
-        LayoutParams.MATCH_PARENT,
-        LayoutParams.MATCH_PARENT,
-        LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-        LayoutParams.FLAG_NOT_TOUCHABLE or LayoutParams.FLAG_NOT_FOCUSABLE or
-            LayoutParams.FLAG_LAYOUT_IN_SCREEN or LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-        PixelFormat.TRANSLUCENT,
-    ).apply {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            fitInsetsTypes = 0
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
-    }
+    private val place = overlay(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, LayoutParams.FLAG_NOT_TOUCHABLE)
 
     private val pulse = ValueAnimator.ofFloat(0f, 1f).apply {
         duration = 700
@@ -62,12 +46,14 @@ class Ring(context: Context) {
         if (!pulse.isStarted) pulse.start()
     }
 
-    /** Returns true if the ring was on screen. */
-    fun hide(): Boolean {
-        if (view.visibility == View.GONE) return false
+    fun hide() {
         pulse.cancel()
         view.visibility = View.GONE
-        return true
+    }
+
+    /** Takes the ring out of a picture of the screen, and puts it back. */
+    fun veil(on: Boolean) {
+        view.alpha = if (on) 0f else 1f
     }
 
     private inner class RingView(context: Context) : View(context) {

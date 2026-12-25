@@ -1,0 +1,101 @@
+{
+  "about": "WhatsApp asks once more before it calls.",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "रोहित को वीडियो कॉल करना है"
+      },
+      {
+        "who": "madad",
+        "text": "Rohit को वीडियो कॉल करते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Video call Rohit",
+    "callOnly": "Rohit",
+    "mayWait": false,
+    "stuck": false,
+    "opened": {
+      "name": "Rohit",
+      "appeared": [
+        "Rohit Mehra",
+        "online"
+      ]
+    },
+    "screen": {
+      "app": "com.whatsapp",
+      "appName": "WhatsApp",
+      "title": "WhatsApp",
+      "labels": [
+        {
+          "text": "Rohit Mehra",
+          "more": "",
+          "role": "text",
+          "box": [
+            230,
+            64,
+            600,
+            90
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Start video call?",
+          "more": "",
+          "role": "text",
+          "box": [
+            120,
+            440,
+            880,
+            490
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Cancel",
+          "more": "",
+          "role": "button",
+          "box": [
+            430,
+            520,
+            620,
+            570
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Start call",
+          "more": "",
+          "role": "button",
+          "box": [
+            640,
+            520,
+            880,
+            570
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "expect": {
+    "kind": "step",
+    "target": "Start call",
+    "startsCall": true
+  },
+  "checked": true
+}

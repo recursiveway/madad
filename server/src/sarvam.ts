@@ -6,14 +6,28 @@ export class ApiError extends Error {
   }
 }
 
-const RETRY_ONCE = new Set([429, 502, 503]);
+/** The model answered, but not with something that can be used. */
+export class BadReply extends Error {}
+
+/** Asks again once if the reply cannot be used. The same question often gets a good answer the second time. */
+export async function askTwice<T>(ask: () => Promise<T>): Promise<T> {
+  try {
+    return await ask();
+  } catch (error) {
+    if (!(error instanceof BadReply)) throw error;
+    console.log(`  ${error.message.slice(0, 200)}, so asking again`);
+    return ask();
+  }
+}
+
+const RETRY_ONCE = new Set([429, 500, 502, 503, 504]);
 
 async function post<T>(
   api: { baseUrl: string; key: string },
   path: string,
   body: FormData | object,
   signal: AbortSignal,
-  timeoutMs = 20_000,
+  timeoutMs = 8_000,
 ): Promise<T> {
   const headers: Record<string, string> = { "api-subscription-key": api.key };
   const isForm = body instanceof FormData;
@@ -21,14 +35,22 @@ async function post<T>(
 
   for (let attempt = 0; ; attempt++) {
     const started = performance.now();
-    const res = await fetch(api.baseUrl + path, {
-      method: "POST",
-      headers,
-      body: isForm ? body : JSON.stringify(body),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-    });
-    console.log(`  ${path} ${res.status} ${Math.round(performance.now() - started)}ms`);
-    if (res.ok) return (await res.json()) as T;
+    let res: Response;
+    try {
+      res = await fetch(api.baseUrl + path, {
+        method: "POST",
+        headers,
+        body: isForm ? body : JSON.stringify(body),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+      });
+      console.log(`  ${path} ${res.status} ${Math.round(performance.now() - started)}ms`);
+      if (res.ok) return (await res.json()) as T;
+    } catch (error) {
+      // Too slow, or the connection broke. These calls usually take under a second, so a new try is quicker.
+      if (signal.aborted || attempt > 0) throw error;
+      console.log(`  ${path} failed after ${Math.round(performance.now() - started)}ms, so trying again`);
+      continue;
+    }
 
     const text = await res.text();
     if (attempt === 0 && RETRY_ONCE.has(res.status)) {
@@ -156,10 +178,20 @@ export async function chat(o: ChatOptions): Promise<string> {
 
   const res = await post<{
     choices: { finish_reason: string; message: { content: string | null } }[];
-  }>(config.tokenFactory, "/chat/completions", body, o.signal, 30_000);
+  }>(config.tokenFactory, "/chat/completions", body, o.signal, 10_000);
 
   const choice = res.choices[0];
   const content = choice?.message.content?.trim();
-  if (!content) throw new Error(`${o.model} returned no text (finish_reason: ${choice?.finish_reason})`);
+  if (!content) throw new BadReply(`${o.model} returned no text (finish_reason: ${choice?.finish_reason})`);
   return content;
+}
+
+/** The same for a reply that must be JSON. */
+export async function chatJson(o: ChatOptions & { schema: object }): Promise<Record<string, unknown>> {
+  const reply = await chat(o);
+  try {
+    return JSON.parse(reply);
+  } catch {
+    throw new BadReply(`${o.model} did not reply with JSON: ${reply}`);
+  }
 }

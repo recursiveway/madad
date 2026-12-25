@@ -92,36 +92,44 @@ data class Screen(
 }
 
 object Outgoing {
-    fun speak(wav: ByteArray, people: List<Person>, screen: Screen): String = JSONObject()
+    fun speak(wav: ByteArray, people: List<Person>, screen: Screen): JSONObject = JSONObject()
         .put("type", "speak")
         .put("audio", Base64.encodeToString(wav, Base64.NO_WRAP))
         .put("names", JSONArray(people.map { it.name }))
         .put("openable", JSONArray(people.filter { it.canOpen }.map { it.name }))
+        .put("alsoCalled", JSONObject(people.associate { it.name to JSONArray(it.otherNames) }))
         .put("screen", screen.toJson())
-        .toString()
 
     /** Why a screen is sent during a task. See protocol.ts for what each one means. */
     enum class Why { CHANGED, INTERRUPTED, STUCK }
 
-    fun screen(screen: Screen, why: Why): String = JSONObject()
+    fun screen(screen: Screen, why: Why): JSONObject = JSONObject()
         .put("type", "screen")
         .put("why", why.name.lowercase())
         .put("screen", screen.toJson())
-        .toString()
 
     fun stop(): String = JSONObject().put("type", "stop").toString()
 }
 
 sealed interface Incoming {
-    data class Heard(val text: String) : Incoming
+    /** False when more replies to the same question follow. */
+    val isLast: Boolean get() = true
+
+    data class Heard(val text: String) : Incoming {
+        override val isLast get() = false
+    }
 
     /** Says back what they asked for. If [open] has a name, open that person's chat and send the new screen. */
-    class Understood(val text: String, val audio: ByteArray?, val open: String) : Incoming
+    class Understood(val text: String, val audio: ByteArray?, val open: String) : Incoming {
+        override val isLast get() = open.isNotEmpty()
+    }
 
     /**
      * [audio] is a WAV, or null if the server could not make one.
      * [target] is the number of the label to draw the ring around, or 0.
-     * [again] is true when it is the last step in other words.
+     * [again] is true when it follows no progress, so it does not earn them new patience.
+     * [listen] is true when it is a question, so the microphone opens after it.
+     * [callHome] is true when only a person can help now.
      */
     class Say(
         val text: String,
@@ -129,6 +137,8 @@ sealed interface Incoming {
         val target: Int,
         val again: Boolean,
         val done: Boolean,
+        val listen: Boolean,
+        val callHome: Boolean,
     ) : Incoming
 
     /** Nothing new to say. [target] is where the ring belongs now, or 0 to leave it. */
@@ -136,9 +146,11 @@ sealed interface Incoming {
     data object NotHeard : Incoming
     data object Failed : Incoming
 
+    /** The server does not know this task any more, so asking again does not help. */
+    data object Forgotten : Incoming
+
     companion object {
-        fun parse(raw: String): Incoming {
-            val json = JSONObject(raw)
+        fun parse(json: JSONObject): Incoming {
             return when (val type = json.getString("type")) {
                 "heard" -> Heard(json.getString("text"))
                 "understood" -> Understood(json.getString("say"), audio(json), json.getString("open"))
@@ -148,9 +160,15 @@ sealed interface Incoming {
                     target = json.getInt("target"),
                     again = json.getBoolean("again"),
                     done = json.getBoolean("done"),
+                    listen = json.optBoolean("listen"),
+                    callHome = json.optBoolean("callHome"),
                 )
                 "wait" -> Wait(json.getInt("target"))
-                "error" -> if (json.getString("reason") == "not_heard") NotHeard else Failed
+                "error" -> when (json.getString("reason")) {
+                    "not_heard" -> NotHeard
+                    "forgotten" -> Forgotten
+                    else -> Failed
+                }
                 else -> throw IllegalArgumentException("Unknown message type: $type")
             }
         }

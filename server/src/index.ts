@@ -1,6 +1,8 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { networkInterfaces } from "node:os";
+import type { ServerWebSocket } from "bun";
 import { config } from "./config.ts";
-import type { ClientMessage, Screen } from "./protocol.ts";
+import type { ClientMessage, Screen, ServerMessage } from "./protocol.ts";
 import { understand } from "./request.ts";
 import { ApiError, synthesize, transcribe } from "./sarvam.ts";
 import { Session } from "./session.ts";
@@ -11,6 +13,22 @@ if (!config.sarvam.key) {
   console.error("SARVAM_API_KEY is missing. Copy .env.example to .env and add your key.");
   process.exit(1);
 }
+if (!config.password) {
+  if (process.env.NODE_ENV === "production") {
+    console.error("MADAD_PASSWORD is missing. On the internet, anyone could use your Sarvam credit without it.");
+    process.exit(1);
+  }
+  console.warn("No MADAD_PASSWORD, so anyone who has the address can use this server.");
+}
+
+const hashOf = (text: string) => createHash("sha256").update(text).digest();
+
+function isAllowed(req: Request): boolean {
+  if (!config.password) return true;
+  return timingSafeEqual(hashOf(req.headers.get("authorization") ?? ""), hashOf(`Bearer ${config.password}`));
+}
+
+const refused = () => Response.json({ error: "Wrong password" }, { status: 401 });
 
 class BadRequest extends Error {}
 
@@ -22,6 +40,7 @@ function textFrom(value: unknown, name: string): string {
 /** Turns thrown errors into JSON, so curl shows what went wrong. */
 function route(handler: (req: Request) => Promise<Response>) {
   return async (req: Request) => {
+    if (!isAllowed(req)) return refused();
     try {
       return await handler(req);
     } catch (error) {
@@ -35,6 +54,20 @@ function route(handler: (req: Request) => Promise<Response>) {
   };
 }
 
+/** How long a task waits for the phone to come back after its connection dropped. */
+const KEEP_TASK_MS = 2 * 60_000;
+
+interface Task {
+  session: Session;
+  socket: ServerWebSocket<Connection>;
+  end?: Timer;
+}
+interface Connection {
+  /** Made up by the phone for each task, so that it can come back to it. */
+  task: string;
+}
+const tasks = new Map<string, Task>();
+
 const server = Bun.serve({
   port: config.port,
   hostname: "0.0.0.0",
@@ -42,8 +75,10 @@ const server = Bun.serve({
   idleTimeout: 60,
 
   routes: {
-    "/health": () =>
-      Response.json({
+    // A hosting service calls this without a password. A wrong password is refused, so that setup can check it.
+    "/health": (req) => {
+      if (req.headers.has("authorization") && !isAllowed(req)) return refused();
+      return Response.json({
         ok: true,
         models: {
           hear: config.sttModel,
@@ -52,7 +87,8 @@ const server = Bun.serve({
           speak: `${config.ttsModel} / ${config.ttsSpeaker}`,
           translate: config.translateModel,
         },
-      }),
+      });
+    },
 
     // The same functions the phone uses, one at a time, for trying with curl. See README.md.
     "/api/stt": {
@@ -69,21 +105,28 @@ const server = Bun.serve({
           request?: string;
           screen?: Partial<Screen>;
           names?: string[];
+          alsoCalled?: Record<string, string[]>;
           history?: Turn[];
           callOnly?: string;
         };
         if (!Array.isArray(body.screen?.labels)) throw new BadRequest('"screen.labels" must be a list');
         const screen: Screen = { app: "", appName: "", title: "", ...body.screen, labels: body.screen.labels };
         const turns: Turn[] = [{ who: "user", text: textFrom(body.request, "request") }, ...(body.history ?? [])];
-        const { names = [], callOnly, history } = body;
-        return Response.json(await decide({ turns, screen, names, callOnly, mayWait: Boolean(history?.length) }, req.signal));
+        const people = (body.names ?? []).map((name) => ({ name, alsoCalled: body.alsoCalled?.[name] }));
+        const { callOnly, history } = body;
+        return Response.json(await decide({ turns, screen, people, callOnly, mayWait: Boolean(history?.length) }, req.signal));
       }),
     },
     "/api/understand": {
       POST: route(async (req) => {
-        const body = (await req.json()) as { request?: string; openable?: string[] };
+        const body = (await req.json()) as {
+          request?: string;
+          openable?: string[];
+          alsoCalled?: Record<string, string[]>;
+        };
         const turns: Turn[] = [{ who: "user", text: textFrom(body.request, "request") }];
-        return Response.json(await understand(turns, body.openable ?? [], req.signal));
+        const people = (body.openable ?? []).map((name) => ({ name, alsoCalled: body.alsoCalled?.[name] }));
+        return Response.json(await understand(turns, people, req.signal));
       }),
     },
     "/api/tts": {
@@ -100,21 +143,32 @@ const server = Bun.serve({
       }),
     },
 
-    "/ws": (req, server) =>
-      server.upgrade(req, { data: { session: null } })
+    "/ws": (req, server) => {
+      if (!isAllowed(req)) return refused();
+      const task = new URL(req.url).searchParams.get("task") ?? "";
+      return server.upgrade(req, { data: { task: task || crypto.randomUUID() } })
         ? undefined
-        : new Response("Expected a WebSocket", { status: 426 }),
+        : new Response("Expected a WebSocket", { status: 426 });
+    },
   },
 
   fetch: () => new Response("Not found", { status: 404 }),
 
   websocket: {
-    data: {} as { session: Session | null },
+    data: {} as Connection,
     // Phones on Wi-Fi drop off quietly. OkHttp pings every 20 seconds.
     idleTimeout: 60,
     open(ws) {
-      console.log("phone connected");
-      ws.data.session = new Session((message) => ws.send(JSON.stringify(message)));
+      const task = tasks.get(ws.data.task);
+      console.log(task ? "phone came back" : "phone connected");
+      if (task) {
+        clearTimeout(task.end);
+        task.socket = ws;
+        // It asks for the rest of the answer itself. Sent before that, it would arrive twice.
+        task.session.deliver = () => {};
+      } else {
+        tasks.set(ws.data.task, { session: new Session(() => {}), socket: ws });
+      }
     },
     message(ws, raw) {
       let message: ClientMessage;
@@ -124,11 +178,21 @@ const server = Bun.serve({
         ws.close(1003, "Expected JSON");
         return;
       }
-      void ws.data.session?.handle(message);
+      const task = tasks.get(ws.data.task);
+      if (task?.socket !== ws) return; // Left over from an old connection.
+      task.session.deliver = (reply: ServerMessage) => void ws.send(JSON.stringify(reply));
+      void task.session.handle(message);
+      if (message.type === "stop") tasks.delete(ws.data.task);
     },
     close(ws) {
-      console.log("phone disconnected");
-      ws.data.session?.stop();
+      const task = tasks.get(ws.data.task);
+      // The task is over, or the phone is back already and this is only the old connection.
+      if (task?.socket !== ws) return;
+      console.log("phone disconnected in the middle of a task");
+      task.end = setTimeout(() => {
+        task.session.stop();
+        tasks.delete(ws.data.task);
+      }, KEEP_TASK_MS);
     },
   },
 });

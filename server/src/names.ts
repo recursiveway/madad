@@ -57,30 +57,45 @@ function soundOf(word: string): string {
   return sound.replace(/(?<=.)a(?=.)/g, "");
 }
 
-const wordsOf = (name: string) => [...new Set((name.match(/[\p{L}\p{M}]+/gu) ?? []).map(soundOf).filter(Boolean))];
+/** A saved person, and the other words they use for that person, such as "पोता" or "छोटू". */
+export interface Named {
+  name: string;
+  alsoCalled?: string[];
+}
+
+const wordsOf = (name: string): string[] => name.match(/[\p{L}\p{M}]+/gu) ?? [];
+const soundsOf = (name: string) => [...new Set(wordsOf(name).map(soundOf).filter(Boolean))];
+
+/** Before को, से or का, a word that ends in आ is said with ए: बेटा is "बेटे को", and मुन्ना is "मुन्ने को". */
+function spokenSounds(word: string): string[] {
+  const sound = soundOf(word);
+  return word.endsWith("े") ? [sound, sound.replace(/e$/, "a")] : [sound];
+}
 
 /** Added to a name out of respect, love or habit, so it may be missing from the saved name. */
 const ADDED = new Set(
-  "जी दीदी भैया भाई बेटा बेटी साहब सर मैडम अंकल आंटी चाचा चाची मामा मामी मौसी बुआ डॉक्टर वाला वाली वाले को Dr Doctor Bhaiyya Uncle Aunty Auntie Sir Madam"
+  "जी दीदी भैया भाई बेटा बेटी साहब सर मैडम अंकल आंटी चाचा चाची मामा मामी मौसी बुआ डॉक्टर वाला वाली वाले को मेरा मेरी अपना अपनी हमारा हमारी Dr Doctor Bhaiyya Uncle Aunty Auntie Sir Madam"
     .split(" ")
     .map(soundOf),
 );
 
-/** The saved people whom [said] can mean. More than one when it cannot be told which. */
-export function whoFits(said: string, people: string[]): string[] {
-  const spoken = wordsOf(said);
-  const candidates = people
-    .map((name) => {
-      const saved = wordsOf(name);
-      const shared = spoken.filter((word) => saved.includes(word));
-      const missing = spoken.filter((word) => !saved.includes(word) && !ADDED.has(word));
-      return { name, shared: shared.length, extra: saved.length - shared.length, fits: shared.length > 0 && !missing.length };
-    })
-    .filter(({ fits }) => fits);
+/** The names of the saved people whom [said] can mean. More than one when it cannot be told which. */
+export function whoFits(said: string, people: Named[]): string[] {
+  const spoken = wordsOf(said).map(spokenSounds).filter(([sound]) => sound);
+  const candidates = people.flatMap((person) =>
+    [person.name, ...(person.alsoCalled ?? [])].map((name) => {
+      const saved = soundsOf(name);
+      const isIn = (sounds: string[]) => sounds.some((sound) => saved.includes(sound));
+      const shared = new Set(spoken.filter(isIn).map((sounds) => sounds.find((sound) => saved.includes(sound))!)).size;
+      const missing = spoken.some((sounds) => !isIn(sounds) && !sounds.some((sound) => ADDED.has(sound)));
+      return { person, shared, extra: saved.length - shared, fits: shared > 0 && !missing };
+    }),
+  ).filter(({ fits }) => fits);
 
   // "नेहा दीदी" is "Neha Didi" rather than "Neha", and "प्रिया" is "Priya" rather than "Priya Sharma".
   const most = Math.max(...candidates.map(({ shared }) => shared));
   const best = candidates.filter(({ shared }) => shared === most);
   const exact = best.filter(({ extra }) => extra === 0);
-  return (exact.length ? exact : best).map(({ name }) => name);
+  // One person can fit by two of their names. Two people can also share one name, and stay two.
+  return [...new Set((exact.length ? exact : best).map(({ person }) => person))].map(({ name }) => name);
 }

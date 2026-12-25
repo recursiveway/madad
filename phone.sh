@@ -14,6 +14,10 @@ log=$(mktemp -t madad-tunnel)
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -f "$log"' EXIT
 trap 'exit 0' INT TERM
 
+# The link is open to the internet, so the server only answers this app. The password is new each time.
+MADAD_PASSWORD=$(openssl rand -hex 16)
+export MADAD_PASSWORD
+
 (cd server && exec bun --watch src/index.ts) &
 # http2, because some networks drop the default (QUIC, over UDP) after a minute or two.
 cloudflared tunnel --protocol http2 --url http://localhost:3000 >"$log" 2>&1 &
@@ -34,10 +38,14 @@ curl -fsS --doh-url https://1.1.1.1/dns-query --retry 30 --retry-delay 3 --retry
   -o /dev/null "$link/health" \
   || fail "The tunnel does not reach the server: $link"
 
-# The app starts with this address (see app/build.gradle.kts).
+# The app starts with this address and password (see app/build.gradle.kts).
 settings=android/local.properties
 touch "$settings"
-{ grep -v '^madad.serverUrl=' "$settings" || true; echo "madad.serverUrl=$link"; } >"$settings.new"
+{
+  grep -vE '^madad\.(serverUrl|serverPassword)=' "$settings" || true
+  echo "madad.serverUrl=$link"
+  echo "madad.serverPassword=$MADAD_PASSWORD"
+} >"$settings.new"
 mv "$settings.new" "$settings"
 
 (cd android && ./gradlew -q assembleDebug)

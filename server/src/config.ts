@@ -6,6 +6,12 @@ const tokenFactoryKey = env.TOKEN_FACTORY_API_KEY?.trim() || sarvamKey;
 export const config = {
   port: Number(env.PORT || 3000),
 
+  /** The app must send the same one. Without it, anyone who has the link can use the Sarvam credit. */
+  password: env.MADAD_PASSWORD?.trim() || "",
+
+  /** Where screens are kept for tests, or "" to keep none. See recordings.ts. */
+  recordTo: env.RECORD === "1" ? `${import.meta.dir}/../recordings` : "",
+
   /** Speech to text, text to speech, translation. */
   sarvam: {
     baseUrl: env.SARVAM_BASE_URL || "https://api.sarvam.ai",

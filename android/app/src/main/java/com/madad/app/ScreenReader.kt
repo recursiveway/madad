@@ -11,7 +11,6 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.hardware.display.DisplayManager
 import android.os.Build
 import android.util.Base64
 import android.util.Log
@@ -26,8 +25,11 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 
-/** Reads what is on screen, and takes its picture. It never performs an action on anything. */
-class ScreenReader(private val service: AccessibilityService) {
+/**
+ * Reads what is on screen, and takes its picture. It never performs an action on anything.
+ * [veil] takes Madad's own card and ring off the screen for a moment, and puts them back.
+ */
+class ScreenReader(private val service: AccessibilityService, private val veil: (on: Boolean) -> Unit) {
 
     /** The screen, or null when a banking or UPI app is open and we must not look. */
     suspend fun read(): Screen? = withContext(Dispatchers.Default) {
@@ -37,7 +39,7 @@ class ScreenReader(private val service: AccessibilityService) {
             if (AppGuard.isMoneyApp(app, appName(app))) return@withContext null
         }
 
-        val size = displaySize()
+        val size = service.displaySize()
         val window = windowInUse()
         val root = window?.root
             ?: return@withContext Screen(app = "", appName = "", title = "", size.x, size.y, labels = emptyList())
@@ -101,12 +103,11 @@ class ScreenReader(private val service: AccessibilityService) {
             }
     }
 
-    /** The whole display with its system bars, which is what node positions are measured on. */
-    private fun displaySize(): Point {
-        val display = service.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
-        @Suppress("DEPRECATION") // The replacement needs Android 11.
-        return Point().also(display::getRealSize)
-    }
+    /** Where the keyboard is, or null when it is closed. */
+    fun keyboard(): Rect? = service.windows
+        .firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        ?.let { Rect().also(it::getBoundsInScreen) }
+        ?.takeUnless { it.isEmpty }
 
     private fun appName(packageName: String): String = runCatching {
         val packages = service.packageManager
@@ -249,11 +250,30 @@ class ScreenReader(private val service: AccessibilityService) {
         Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)
     }
 
-    /** The whole screen, or null if the app forbids it. */
+    /** The whole screen without Madad's card and ring, or null if the app forbids it. */
     @RequiresApi(Build.VERSION_CODES.R)
     private suspend fun capture(): Bitmap? {
+        // From Android 14 the app's own window can be pictured, without anything that floats over it.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val size = service.displaySize()
+            val window = windowInUse()?.takeIf {
+                Rect().also(it::getBoundsInScreen) == Rect(0, 0, size.x, size.y)
+            }
+            if (window != null) take { service.takeScreenshotOfWindow(window.id, service.mainExecutor, it) }?.let { return it }
+        }
+        veil(true)
+        try {
+            delay(VEILED)
+            return take { service.takeScreenshot(Display.DEFAULT_DISPLAY, service.mainExecutor, it) }
+        } finally {
+            veil(false)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun take(ask: (TakeScreenshotCallback) -> Unit): Bitmap? {
         repeat(3) {
-            val (picture, error) = captureOnce()
+            val (picture, error) = takeOnce(ask)
             if (error != AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) return picture
             delay(400) // Android allows only so many pictures per second.
         }
@@ -261,11 +281,9 @@ class ScreenReader(private val service: AccessibilityService) {
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    private suspend fun captureOnce(): Pair<Bitmap?, Int> = suspendCancellableCoroutine { waiting ->
-        service.takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            service.mainExecutor,
-            object : TakeScreenshotCallback {
+    private suspend fun takeOnce(ask: (TakeScreenshotCallback) -> Unit): Pair<Bitmap?, Int> =
+        suspendCancellableCoroutine { waiting ->
+            ask(object : TakeScreenshotCallback {
                 override fun onSuccess(result: ScreenshotResult) {
                     val bitmap = result.hardwareBuffer.use { buffer ->
                         Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
@@ -277,14 +295,14 @@ class ScreenReader(private val service: AccessibilityService) {
                     Log.w(TAG, "Screenshot failed with code $errorCode")
                     waiting.resume(null to errorCode)
                 }
-            },
-        )
-    }
+            })
+        }
 
     private companion object {
         const val MAX_LABELS = 150
         const val MAX_TEXT = 1200 // A long bank SMS fits.
         const val MAX_SCREENSHOT_SIDE = 1280
         const val LOOKS = 2
+        const val VEILED = 80L // Until the card and the ring are really off the screen.
     }
 }

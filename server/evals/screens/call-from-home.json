@@ -1,0 +1,238 @@
+{
+  "about": "Home screen without WhatsApp on it: get closer, and start nothing.",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "रोहित को वीडियो कॉल करना है"
+      },
+      {
+        "who": "madad",
+        "text": "Rohit को वीडियो कॉल करते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Video call Rohit",
+    "callOnly": "Rohit",
+    "mayWait": false,
+    "stuck": false,
+    "screen": {
+      "app": "com.google.android.apps.nexuslauncher",
+      "appName": "",
+      "title": "Home",
+      "labels": [
+        {
+          "text": "At a glance",
+          "more": "",
+          "role": "text",
+          "box": [
+            46,
+            67,
+            953,
+            171
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Fri, Dec 25",
+          "more": "",
+          "role": "button",
+          "box": [
+            63,
+            108,
+            250,
+            130
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Play Store",
+          "more": "",
+          "role": "button",
+          "box": [
+            46,
+            650,
+            246,
+            755
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Gmail",
+          "more": "",
+          "role": "button",
+          "box": [
+            282,
+            650,
+            482,
+            755
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Photos",
+          "more": "",
+          "role": "button",
+          "box": [
+            518,
+            650,
+            718,
+            755
+          ],
+          "tappable": true
+        },
+        {
+          "text": "YouTube",
+          "more": "",
+          "role": "button",
+          "box": [
+            754,
+            650,
+            953,
+            755
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Home",
+          "more": "",
+          "role": "text",
+          "box": [
+            0,
+            55,
+            1000,
+            973
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Phone",
+          "more": "",
+          "role": "button",
+          "box": [
+            65,
+            793,
+            225,
+            875
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Messages",
+          "more": "",
+          "role": "button",
+          "box": [
+            301,
+            793,
+            462,
+            875
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Chrome",
+          "more": "",
+          "role": "button",
+          "box": [
+            537,
+            793,
+            698,
+            875
+          ],
+          "tappable": true
+        },
+        {
+          "text": "WhatsApp",
+          "more": "",
+          "role": "button",
+          "box": [
+            774,
+            793,
+            934,
+            875
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Google",
+          "more": "",
+          "role": "text",
+          "box": [
+            72,
+            885,
+            927,
+            954
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Google search",
+          "more": "",
+          "role": "button",
+          "box": [
+            72,
+            893,
+            927,
+            945
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Google app",
+          "more": "",
+          "role": "button",
+          "box": [
+            72,
+            893,
+            188,
+            945
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Voice search",
+          "more": "",
+          "role": "button",
+          "box": [
+            694,
+            893,
+            811,
+            945
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Camera search",
+          "more": "",
+          "role": "button",
+          "box": [
+            811,
+            893,
+            927,
+            945
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "picture": "home.jpg",
+  "expect": {
+    "kind": "step",
+    "startsCall": false
+  },
+  "checked": true
+}

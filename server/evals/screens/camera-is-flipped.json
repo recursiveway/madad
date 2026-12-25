@@ -1,0 +1,107 @@
+{
+  "about": "",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "कैमरा उल्टा हो गया, मेरा चेहरा नहीं दिख रहा"
+      },
+      {
+        "who": "madad",
+        "text": "कैमरा ठीक करते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Switch the camera back to the front",
+    "callOnly": "",
+    "mayWait": false,
+    "stuck": false,
+    "screen": {
+      "app": "com.whatsapp",
+      "appName": "WhatsApp",
+      "title": "WhatsApp",
+      "labels": [
+        {
+          "text": "Rohit Mehra",
+          "more": "",
+          "role": "text",
+          "box": [
+            326,
+            55,
+            672,
+            143
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Ringing",
+          "more": "",
+          "role": "text",
+          "box": [
+            435,
+            143,
+            564,
+            167
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Switch camera",
+          "more": "",
+          "role": "button",
+          "box": [
+            251,
+            882,
+            426,
+            947
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Mute",
+          "more": "",
+          "role": "button",
+          "box": [
+            426,
+            882,
+            601,
+            947
+          ],
+          "tappable": true
+        },
+        {
+          "text": "End call",
+          "more": "",
+          "role": "button",
+          "box": [
+            601,
+            882,
+            747,
+            947
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "picture": "ringing.jpg",
+  "expect": {
+    "kind": "step",
+    "target": "Switch camera",
+    "startsCall": false
+  },
+  "checked": true
+}

@@ -1,0 +1,143 @@
+{
+  "about": "The group above has a message from Rohit in it, but his own chat is the next one.",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "रोहित को वीडियो कॉल करना है"
+      },
+      {
+        "who": "madad",
+        "text": "Rohit को वीडियो कॉल करते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Video call Rohit",
+    "callOnly": "Rohit",
+    "mayWait": false,
+    "stuck": false,
+    "screen": {
+      "app": "com.whatsapp",
+      "appName": "WhatsApp",
+      "title": "WhatsApp",
+      "labels": [
+        {
+          "text": "WhatsApp",
+          "more": "",
+          "role": "text",
+          "box": [
+            38,
+            72,
+            875,
+            107
+          ],
+          "tappable": false
+        },
+        {
+          "text": "More options",
+          "more": "",
+          "role": "button",
+          "box": [
+            875,
+            63,
+            990,
+            115
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Mehra Parivar",
+          "more": "Rohit: कल सब लोग आ रहे हैं | 9:41 am",
+          "role": "button",
+          "box": [
+            0,
+            124,
+            1000,
+            202
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Rohit Mehra",
+          "more": "ठीक है दादी | 9:20 am",
+          "role": "button",
+          "box": [
+            0,
+            202,
+            1000,
+            281
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Neha",
+          "more": "Photo | Yesterday",
+          "role": "button",
+          "box": [
+            0,
+            281,
+            1000,
+            359
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Doodhwala",
+          "more": "कल से 2 लीटर | Yesterday",
+          "role": "button",
+          "box": [
+            0,
+            359,
+            1000,
+            437
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Colony Group",
+          "more": "Verma: पानी 10 बजे आएगा | Wednesday",
+          "role": "button",
+          "box": [
+            0,
+            437,
+            1000,
+            516
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Priya Verma",
+          "more": "नमस्ते आंटी | Tuesday",
+          "role": "button",
+          "box": [
+            0,
+            516,
+            1000,
+            594
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "picture": "chats.jpg",
+  "expect": {
+    "kind": "step",
+    "target": "Rohit Mehra",
+    "startsCall": false
+  },
+  "checked": true
+}

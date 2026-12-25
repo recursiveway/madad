@@ -14,11 +14,11 @@ cp .env.example .env    # then put your key in SARVAM_API_KEY
 bun run dev
 ```
 
-It prints the address to type into the phone. There is no login, so run it only on a Wi-Fi you trust.
+It prints the address to type into the phone. Without a `MADAD_PASSWORD` in `.env`, anyone who has the address can use it, so then run it only on a Wi-Fi you trust.
 
 ## Try the APIs without a phone
 
-These call the same functions the app uses.
+These call the same functions the app uses. If the server has a password, add `-H "Authorization: Bearer $MADAD_PASSWORD"`.
 
 ```sh
 # Is it running, and with which models?
@@ -32,9 +32,9 @@ curl localhost:3000/api/tts -o voice.wav \
 # Hear (Saaras v4), using the file you just made
 curl 'localhost:3000/api/stt?names=Ashu,Priya' --data-binary @voice.wav
 
-# What do they want? "openable" are the people whose number is saved.
+# What do they want? "openable" are the people whose number is saved. "alsoCalled" are other words for them.
 curl localhost:3000/api/understand -H 'Content-Type: application/json' \
-  -d '{"request":"प्रिया को कॉल करना है","openable":["Priya","Ashu"]}'
+  -d '{"request":"पोते को कॉल करना है","openable":["Priya","Ashu"],"alsoCalled":{"Ashu":["पोता"]}}'
 
 # Next step, from labels alone (Sarvam 105B on Token Factory).
 # "box" is left, top, right, bottom, from 0 to 1000 across and down the screen.
@@ -60,13 +60,26 @@ curl localhost:3000/api/explain-sms -H 'Content-Type: application/json' \
   -d '{"text":"Dear Customer, Rs 2,500.00 debited from A/c XX1234 on 24-Dec for electricity bill. Not you? Call your bank."}'
 ```
 
-In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list.
+In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. Plain code checks the button's name and the chat's title for this too, whatever the model says. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list.
 
 With a `"screenshot": "<base64 JPEG>"` inside `screen`, Gemma 4 decides instead, which is what the app does at every step. The app draws a box and a number on each tappable label in that picture first (see `numbered` in `ScreenReader.kt`).
 
 ## Tests
 
-`cd server && bun test` checks which saved person a spoken name means, such as "प्रिया" for "Priya Sharma". It needs no key.
+```sh
+cd server && bun test                     # needs no key, a stand-in answers for Sarvam
+cd android && ./gradlew testDebugUnitTest
+```
+
+### Is the guidance still right?
+
+`cd server && bun run eval` shows saved screens to the real models and checks what they answer. Run it after every change to a prompt or a model. It uses some Sarvam credit: one or two calls for each screen. The models do not answer the same every time, so repeat a doubtful one: `bun run eval group 5` runs the cases with "group" in the name five times.
+
+The screens in `server/evals/screens` show made-up people. To add your own from a real phone:
+
+1. Put `RECORD=1` in `server/.env` and use the app. Each screen, its picture and the answer land in `server/recordings`. They can show private messages, so that folder is not in git.
+2. Open the JSON file, correct `expect` to what the right answer would have been, and set `checked` to `true`.
+3. Take `RECORD=1` out again. `bun run eval` now replays your screens too.
 
 ## Put the app on a phone
 
@@ -78,10 +91,23 @@ Turn on USB debugging, connect the phone, then:
 
 It starts the server and a new Cloudflare tunnel, builds the app with the tunnel's link, and installs it. There is no address to type, and after that the phone works on any network without the cable. Needs `brew install cloudflared`.
 
-Leave it running while you test, and stop it with Ctrl+C when you finish, because anyone who has the link can use your Sarvam credit. The link changes each time, so run the script again with the phone connected. An address typed into step 1 of the app wins over the one from the script.
+Leave it running while you test, and stop it with Ctrl+C when you finish. The link and its password change each time, so run the script again with the phone connected. An address typed into the app under **Server** wins over the one from the script.
 
-Open Madad on the phone and do the four steps on its screen. In step 2, add the people they call, with the name they say out loud. With a number, Madad opens that person's chat by itself. **Test: open chat** shows whether the number is right. The saved numbers are used only on the phone. The server gets the names, and what is on the screen during a task.
+Open Madad on the phone and do the steps on its screen. Finished ones fold away. Under **Family**, add the people they call, with the name they say out loud, and other words they use for them, such as "पोता, छोटू". With a number, Madad opens that person's chat by itself, and offers to phone them when it cannot help. **Test: open chat** shows whether the number is right. The saved numbers are used only on the phone. The server gets the names, and what is on the screen during a task.
+
+**Hide the button:** press **छिपाएँ** under it, or use the switch in the app. A small मदद tab stays at the edge of the screen, and brings it back.
 
 If you installed the APK by opening the file instead, Android may block the accessibility switch. Fix it in Settings > Apps > Madad > three dots > Allow restricted settings.
 
 To watch what happens: `adb logcat -s Madad`. A recording with `peak 0` means the phone gave the app silence instead of the microphone.
+
+## Keep it always on
+
+`phone.sh` works only while your computer is on. For a real family, run the server on a hosting service that takes a Docker image and allows WebSockets:
+
+1. Give it the folder `server/`, which has a `Dockerfile`. It listens on port 3000, or on `PORT` if the service sets that.
+2. Set `SARVAM_API_KEY` and `MADAD_PASSWORD` there as secrets. Without a password it does not start. `openssl rand -hex 16` makes a good one.
+3. Use `/health` as the health check, and run only **one** instance, because a task is kept in memory.
+4. In the app, under **Server**, type the `https://` address and the password.
+
+Pick a place close to India, so that the answers stay quick. Before that, read "Before production" in [hack.md](hack.md).

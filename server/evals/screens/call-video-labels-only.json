@@ -1,0 +1,149 @@
+{
+  "about": "The same without a picture, as in an app that forbids screenshots.",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "रोहित को वीडियो कॉल करना है"
+      },
+      {
+        "who": "madad",
+        "text": "Rohit को वीडियो कॉल करते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Video call Rohit",
+    "callOnly": "Rohit",
+    "mayWait": false,
+    "stuck": false,
+    "opened": {
+      "name": "Rohit",
+      "appeared": [
+        "Rohit Mehra",
+        "online"
+      ]
+    },
+    "screen": {
+      "app": "com.whatsapp",
+      "appName": "WhatsApp",
+      "title": "WhatsApp",
+      "labels": [
+        {
+          "text": "Back",
+          "more": "",
+          "role": "button",
+          "box": [
+            0,
+            61,
+            115,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Rohit Mehra",
+          "more": "online",
+          "role": "button",
+          "box": [
+            115,
+            64,
+            652,
+            110
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Video call",
+          "more": "",
+          "role": "button",
+          "box": [
+            652,
+            61,
+            768,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Voice call",
+          "more": "",
+          "role": "button",
+          "box": [
+            768,
+            61,
+            884,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "More options",
+          "more": "",
+          "role": "button",
+          "box": [
+            884,
+            61,
+            1000,
+            113
+          ],
+          "tappable": true
+        },
+        {
+          "text": "ठीक है दादी",
+          "more": "",
+          "role": "text",
+          "box": [
+            28,
+            852,
+            249,
+            895
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Message",
+          "more": "",
+          "role": "input",
+          "box": [
+            19,
+            914,
+            875,
+            963
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Voice message",
+          "more": "",
+          "role": "button",
+          "box": [
+            875,
+            912,
+            990,
+            965
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "expect": {
+    "kind": "step",
+    "target": "Video call",
+    "startsCall": true
+  },
+  "checked": true
+}
