@@ -15,7 +15,8 @@ trap 'kill $(jobs -p) 2>/dev/null || true; rm -f "$log"' EXIT
 trap 'exit 0' INT TERM
 
 (cd server && exec bun --watch src/index.ts) &
-cloudflared tunnel --url http://localhost:3000 >"$log" 2>&1 &
+# http2, because some networks drop the default (QUIC, over UDP) after a minute or two.
+cloudflared tunnel --protocol http2 --url http://localhost:3000 >"$log" 2>&1 &
 
 echo "Waiting for the tunnel..."
 link=""
@@ -26,9 +27,11 @@ for _ in $(seq 1 30); do
 done
 [ -n "$link" ] || { cat "$log" >&2; fail "The tunnel did not start."; }
 
-# A new link takes a few seconds to work everywhere.
+# A new link takes a few seconds to work everywhere. Asking the normal DNS too early makes it remember
+# "no such name" for a minute, for the phone too, so this check asks Cloudflare's DNS instead.
 sleep 5
-curl -fsS --retry 12 --retry-delay 3 --retry-all-errors --max-time 10 -o /dev/null "$link/health" \
+curl -fsS --doh-url https://1.1.1.1/dns-query --retry 30 --retry-delay 3 --retry-all-errors --max-time 10 \
+  -o /dev/null "$link/health" \
   || fail "The tunnel does not reach the server: $link"
 
 # The app starts with this address (see app/build.gradle.kts).
