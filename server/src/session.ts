@@ -1,15 +1,55 @@
-import type { ClientMessage, Screen, ServerMessage } from "./protocol.ts";
+import type { ClientMessage, Label, Screen, ServerMessage } from "./protocol.ts";
 import { synthesize, transcribe } from "./sarvam.ts";
 import { explainMessage } from "./sms.ts";
-import { decide, type Turn } from "./steps.ts";
+import { type Decision, decide, type Turn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
 const MAX_TURNS = 24;
+
+/** A step that was spoken, and the screen it was spoken for. */
+interface Step {
+  decision: Decision;
+  screen: Screen;
+}
+
+const itemOf = ({ decision, screen }: Step): Label | undefined => screen.labels[decision.target - 1];
+
+/** Icons without a name are told apart by place. */
+const nameOf = (label: Label) => label.text || `${label.role} at ${label.box.map((edge) => Math.round(edge / 50))}`;
+
+/**
+ * True when most of what was on the screen still is, for example when only a message arrived.
+ * The title cannot tell, because many apps give all their pages the same one.
+ */
+function samePage(a: Screen, b: Screen): boolean {
+  if (a.app !== b.app) return false;
+  const before = new Set(a.labels.map(nameOf));
+  const after = new Set(b.labels.map(nameOf));
+  return before.intersection(after).size * 2 >= Math.max(before.size, after.size);
+}
+
+/** The same item, even if its number changed because other things on the screen did. */
+function sameItem(a: Label | undefined, b: Label | undefined): boolean {
+  if (!a || !b) return a === b;
+  if (a.text !== b.text || a.role !== b.role) return false;
+  // A name is enough, because the item may have scrolled.
+  return a.text !== "" || a.box.every((edge, i) => Math.abs(edge - b.box[i]!) < 40);
+}
+
+/** The model words one step differently each time, so a new sentence does not mean a new step. */
+function isRepeat(last: Step, next: Step): boolean {
+  if (!samePage(last.screen, next.screen)) return false;
+  if (last.decision.say === next.decision.say) return true;
+  // One swipe is often followed by another, so those are spoken again.
+  if (last.decision.action !== next.decision.action || next.decision.action === "swipe") return false;
+  return sameItem(itemOf(last), itemOf(next));
+}
 
 /** One phone, one task at a time. It lives as long as the phone's socket, and nothing is saved. */
 export class Session {
   private turns: Turn[] = [];
   private names: string[] = [];
+  private lastStep: Step | null = null;
   private work: AbortController | null = null;
 
   constructor(private readonly send: (message: ServerMessage) => void) {}
@@ -37,7 +77,7 @@ export class Session {
   stop(): void {
     this.work?.abort();
     this.work = null;
-    this.turns = [];
+    this.forget();
   }
 
   private async hear(audio: string, names: string[], screen: Screen, signal: AbortSignal) {
@@ -48,6 +88,7 @@ export class Session {
 
     this.send({ type: "heard", text });
     this.names = names;
+    this.lastStep = null; // They spoke, so they get an answer even if it is the same step again.
     this.remember({ who: "user", text });
     await this.advance(screen, signal);
   }
@@ -58,21 +99,32 @@ export class Session {
 
     switch (decision.kind) {
       case "wait":
-      case "need_screenshot":
-        return this.send({ type: decision.kind });
+        // The ring stays where the last step put it.
+        return this.send({ type: "wait", target: 0 });
       case "explain_message": {
         const message = screen.labels[decision.target - 1]!.text;
-        return this.say(await explainMessage(message, signal), true, signal);
+        return this.say(await explainMessage(message, signal), 0, true, signal);
       }
-      case "step":
-        return this.say(decision.say, false, signal);
+      case "step": {
+        // The picture is large and no longer needed.
+        const step: Step = { decision, screen: { ...screen, screenshot: undefined } };
+        if (this.lastStep && isRepeat(this.lastStep, step)) {
+          console.log("  same step as before, so staying quiet");
+          // Quiet means the ring must not wander off to something else either.
+          const target = sameItem(itemOf(this.lastStep), itemOf(step)) ? decision.target : 0;
+          return this.send({ type: "wait", target });
+        }
+        await this.say(decision.say, decision.target, false, signal);
+        this.lastStep = step;
+        return;
+      }
       case "done":
       case "cannot_help":
-        return this.say(decision.say, true, signal);
+        return this.say(decision.say, 0, true, signal);
     }
   }
 
-  private async say(text: string, done: boolean, signal: AbortSignal) {
+  private async say(text: string, target: number, done: boolean, signal: AbortSignal) {
     let audio = "";
     try {
       audio = await synthesize(text, signal);
@@ -83,8 +135,13 @@ export class Session {
     signal.throwIfAborted();
     console.log(`says: ${text}`);
     this.remember({ who: "madad", text });
-    this.send({ type: "say", say: text, audio, done });
-    if (done) this.turns = [];
+    this.send({ type: "say", say: text, audio, target, done });
+    if (done) this.forget();
+  }
+
+  private forget() {
+    this.turns = [];
+    this.lastStep = null;
   }
 
   private remember(turn: Turn) {

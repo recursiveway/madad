@@ -32,7 +32,8 @@ curl localhost:3000/api/tts -o voice.wav \
 # Hear (Saaras v4), using the file you just made
 curl 'localhost:3000/api/stt?names=Ashu,Priya' --data-binary @voice.wav
 
-# Next step (Sarvam 105B on Token Factory)
+# Next step, from labels alone (Sarvam 105B on Token Factory).
+# "box" is left, top, right, bottom, from 0 to 1000 across and down the screen.
 curl localhost:3000/api/step -H 'Content-Type: application/json' -d '{
   "request": "Ashu ko video call karna hai",
   "names": ["Ashu"],
@@ -40,11 +41,11 @@ curl localhost:3000/api/step -H 'Content-Type: application/json' -d '{
     "appName": "WhatsApp",
     "title": "Ashu",
     "labels": [
-      {"text":"Back","role":"button","where":"top left","tappable":true},
-      {"text":"Ashu","role":"text","where":"top centre","tappable":true},
-      {"text":"Video call","role":"button","where":"top right","tappable":true},
-      {"text":"Voice call","role":"button","where":"top right","tappable":true},
-      {"text":"Message","role":"input","where":"bottom centre","tappable":true}
+      {"text":"Back","role":"button","box":[0,40,115,90],"tappable":true},
+      {"text":"Ashu","role":"text","box":[150,40,500,90],"tappable":true},
+      {"text":"Video call","role":"button","box":[610,40,725,90],"tappable":true},
+      {"text":"Voice call","role":"button","box":[740,40,855,90],"tappable":true},
+      {"text":"Message","role":"input","box":[150,920,560,975],"tappable":true}
     ]
   }
 }'
@@ -54,29 +55,21 @@ curl localhost:3000/api/explain-sms -H 'Content-Type: application/json' \
   -d '{"text":"Dear Customer, Rs 2,500.00 debited from A/c XX1234 on 24-Dec for electricity bill. Not you? Call your bank."}'
 ```
 
-To try the screenshot model, add `"screenshot": "<base64 JPEG>"` inside `screen`.
+In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it.
+
+With a `"screenshot": "<base64 JPEG>"` inside `screen`, Gemma 4 decides instead, which is what the app does at every step. The app draws a box and a number on each tappable label in that picture first (see `numbered` in `ScreenReader.kt`).
 
 ## Put the app on a phone
 
 Turn on USB debugging, connect the phone, then:
 
 ```sh
-cd android
-./gradlew installDebug
-adb reverse tcp:3000 tcp:3000    # lets the phone reach the server over USB
+./phone.sh
 ```
 
-With `adb reverse`, the app's default address (`http://localhost:3000`) works. Without the cable, use the Wi-Fi address that the server prints.
+It starts the server and a new Cloudflare tunnel, builds the app with the tunnel's link, and installs it. There is no address to type, and after that the phone works on any network without the cable. Needs `brew install cloudflared`.
 
-To test away from the cable and the Wi-Fi, use a Cloudflare tunnel:
-
-```sh
-cloudflared tunnel --url http://localhost:3000    # prints an https://….trycloudflare.com link
-```
-
-Put the link in `android/local.properties` as `madad.serverUrl=https://….trycloudflare.com` and build again, or paste it into step 1 of the app. The link changes each time the tunnel restarts. Anyone who has it can use your Sarvam credit, so stop the tunnel when you finish.
-
-If an emulator is running too, `installDebug` installs on both. For one device, use `adb -s <serial> install -r app/build/outputs/apk/debug/app-debug.apk`.
+Leave it running while you test, and stop it with Ctrl+C when you finish, because anyone who has the link can use your Sarvam credit. The link changes each time, so run the script again with the phone connected. An address typed into step 1 of the app wins over the one from the script.
 
 Open Madad on the phone and do the four steps on its screen. If you installed the APK by opening the file instead, Android may block the accessibility switch. Fix it in Settings > Apps > Madad > three dots > Allow restricted settings.
 
