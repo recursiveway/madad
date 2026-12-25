@@ -41,6 +41,7 @@ class MadadService : AccessibilityService() {
     private lateinit var reader: ScreenReader
     private val recorder = Recorder()
     private var button: HelpButton? = null
+    private var ring: Ring? = null
 
     private var mode = Mode.IDLE
 
@@ -52,7 +53,7 @@ class MadadService : AccessibilityService() {
 
     /** True once the server has understood a request, so there is something to guide. */
     private var understood = false
-    private var lastDigest: Int? = null
+    private var lastScreen: Screen? = null
     private var lastSentAt = 0L
     private var lastStep: Incoming.Say? = null
     private var lastSpokeAt = 0L
@@ -63,11 +64,17 @@ class MadadService : AccessibilityService() {
     private var look: Job? = null
     private var changedAgain = false
 
+    /** What the ring is around, and the loop that keeps the ring on it. */
+    private var pointed: Label? = null
+    private var following: Job? = null
+
     override fun onServiceConnected() {
         settings = Settings(this)
         speaker = Speaker(this)
         reader = ScreenReader(this)
         button?.detach()
+        ring?.detach()
+        ring = Ring(this).also { it.attach() }
         button = HelpButton(this, settings, onPress = ::onPress, onStop = ::onStop).also { it.attach() }
         Log.i(TAG, "Ready")
     }
@@ -88,6 +95,7 @@ class MadadService : AccessibilityService() {
         endTask()
         scope.cancel()
         button?.detach()
+        ring?.detach()
         if (::speaker.isInitialized) speaker.release()
         super.onDestroy()
     }
@@ -126,25 +134,19 @@ class MadadService : AccessibilityService() {
 
         beep()
         val request = recorder.record() ?: return@enter announce(Phrase.NOT_HEARD)
-        ask { screen -> Outgoing.speak(request, settings.names, screen) }
-    }
-
-    /** Reads the screen, sends it, and waits for the server's answer to arrive in [onMessage]. */
-    private fun ask(message: (Screen) -> String) = enter(Mode.THINKING) {
         val screen = reader.read() ?: return@enter refuse()
-        send(screen, message)
-        failIfNoAnswer()
+        ask(screen) { Outgoing.speak(request, settings.names, it) }
     }
 
-    private fun send(screen: Screen, message: (Screen) -> String) {
+    /** Adds a picture to [read], sends it, and waits for the server's answer to arrive in [onMessage]. */
+    private fun ask(read: Screen, message: (Screen) -> String) = enter(Mode.THINKING) {
+        val screen = photograph(read) ?: return@enter refuse()
         val link = link ?: ServerLink(settings.serverUrl, ::onMessage, ::onLost).also { link = it }
-        lastDigest = screen.digest
+        lastScreen = screen
         lastSentAt = now()
         link.send(message(screen))
         button?.show(mode.look, taskRunning = true)
-    }
 
-    private suspend fun failIfNoAnswer() {
         delay(ANSWER_TIMEOUT)
         Log.e(TAG, "The server did not answer in time")
         endTask()
@@ -203,15 +205,38 @@ class MadadService : AccessibilityService() {
                     if (!inMoneyApp) refuse()
                 } else {
                     inMoneyApp = false
-                    if (screen.digest != lastDigest) {
-                        enter(Mode.THINKING) {
-                            send(screen, Outgoing::screen)
-                            failIfNoAnswer()
-                        }
-                    }
+                    if (screen.digest != lastScreen?.digest) ask(screen, Outgoing::screen)
                 }
             } while (changedAgain && mode == Mode.WATCHING)
         }
+    }
+
+    // --- Ring ---
+
+    /** Puts the ring around [label], or takes it away. */
+    private fun pointAt(label: Label?) {
+        pointed = label
+        following?.cancel()
+        following = null
+        if (label == null) {
+            ring?.hide()
+            return
+        }
+        following = scope.launch {
+            while (true) {
+                // It moves with the button when the page scrolls, and goes when the button is gone.
+                val box = reader.locate(label)
+                if (box != null) ring?.show(box) else ring?.hide()
+                delay(FOLLOW)
+            }
+        }
+    }
+
+    /** Takes the picture without the ring in it, or the model would take the ring for part of the app. */
+    private suspend fun photograph(screen: Screen): Screen? {
+        following?.cancel()
+        if (ring?.hide() == true) delay(RING_GONE)
+        return reader.withPicture(screen).also { pointAt(pointed) }
     }
 
     /** Stops looking at the screen and forgets the task. */
@@ -221,7 +246,8 @@ class MadadService : AccessibilityService() {
         look?.cancel()
         look = null
         understood = false
-        lastDigest = null
+        lastScreen = null
+        pointAt(null)
         lastStep = null
         remindersLeft = 0
         inMoneyApp = false
@@ -234,13 +260,17 @@ class MadadService : AccessibilityService() {
         if (mode != Mode.THINKING) return
 
         when (message) {
-            is Incoming.Heard -> understood = true
+            is Incoming.Heard -> {
+                understood = true
+                pointAt(null) // They want something new, so the old step no longer counts.
+            }
             is Incoming.Say -> {
                 if (message.done) {
                     endTask()
                 } else {
                     lastStep = message
                     remindersLeft = REMINDERS
+                    pointAt(labelNumber(message.target))
                 }
                 enter(Mode.SPEAKING) {
                     speaker.say(message.text, message.audio)
@@ -248,12 +278,9 @@ class MadadService : AccessibilityService() {
                     watchOrRest()
                 }
             }
-            Incoming.Wait -> watch()
-            Incoming.NeedScreenshot -> enter(Mode.THINKING) {
-                val picture = reader.screenshot()
-                val screen = reader.read() ?: return@enter refuse()
-                send(screen.copy(screenshot = picture, screenshotFailed = picture == null), Outgoing::screen)
-                failIfNoAnswer()
+            is Incoming.Wait -> {
+                labelNumber(message.target)?.let(::pointAt)
+                watch()
             }
             Incoming.NotHeard -> announce(Phrase.NOT_HEARD)
             Incoming.Failed -> {
@@ -262,6 +289,9 @@ class MadadService : AccessibilityService() {
             }
         }
     }
+
+    /** The server answers about the last screen it was sent, and counts from 1. */
+    private fun labelNumber(target: Int): Label? = lastScreen?.labels?.getOrNull(target - 1)
 
     private fun onLost() {
         endTask()
@@ -290,5 +320,7 @@ class MadadService : AccessibilityService() {
         const val REMIND_AFTER = 20_000L
         const val GIVE_UP_AFTER = 60_000L
         const val ANSWER_TIMEOUT = 60_000L
+        const val FOLLOW = 300L
+        const val RING_GONE = 80L
     }
 }

@@ -126,10 +126,10 @@ private fun SetupScreen(
         Step("4. Help button", done = buttonOn) {
             Text(
                 "Turn on Madad in Accessibility settings to show the button.\n\n" +
-                    "After the button is pressed, Madad reads the text and button names on the screen and sends " +
-                    "them, with the spoken request, to your server and Sarvam AI to choose the next step. If the " +
-                    "text is not enough, it sends a picture of the screen. It stops when the task is done. It never " +
-                    "presses anything, and it does not read banking or UPI apps.",
+                    "After the button is pressed, Madad takes a picture of the screen at each step and reads its " +
+                    "text and button names. It sends them, with the spoken request, to your server and Sarvam AI " +
+                    "to choose the next step, and draws a ring around what to press. It stops when the task is " +
+                    "done. It never presses anything, and it does not read banking or UPI apps.",
             )
             Button(onClick = onOpenAccessibility) {
                 Text(if (buttonOn) "Open accessibility settings" else "Turn on the button")

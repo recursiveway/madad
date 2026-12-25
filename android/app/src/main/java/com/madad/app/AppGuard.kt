@@ -48,7 +48,7 @@ object AppGuard {
     private val SECRET_CODE =
         Regex("""(?<![\d.,₹])(?<!rs\.?\s?)(?<!inr\s?)(?<!₹\s?)(\d{4,8}|\d{3}[- ]\d{3})(?![\d]|[.,]\d)""", RegexOption.IGNORE_CASE)
 
-    /** Hides one-time codes, so that they never leave the phone. */
+    /** Hides one-time codes in the labels. A picture of the screen can still show them. See hack.md. */
     fun hideCodes(text: String): String =
         if (SECRET_WORD.containsMatchIn(text)) text.replace(SECRET_CODE, "••••") else text
 }

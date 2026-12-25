@@ -10,8 +10,8 @@ Many grandparents call their family less because the phone is hard to use, not b
 
 1. A big help button always floats on the screen.
 2. The grandparent presses it and says, "Ashu ko video call karna hai."
-3. Madad looks at the screen and speaks one small step: "Neeche hara WhatsApp ka nishaan dabaiye."
-4. When the screen changes, Madad gives the next step, until "Ho gaya."
+3. Madad looks at the screen, speaks one small step, "Neeche hara WhatsApp ka nishaan dabaiye," and draws a pulsing ring around that icon.
+4. When the screen changes, Madad gives the next step, until "Ho gaya." If the step is still the same, it stays quiet.
 
 They don't need to type, use menus or read English. A family member sets it up once.
 
@@ -23,7 +23,7 @@ They don't need to type, use menus or read English. A family member sets it up o
 
 ## Safety limits
 
-- Madad never presses anything itself. The grandparent always does the tapping.
+- Madad never presses anything itself. The grandparent always does the tapping, and the ring lets the tap through.
 - It looks at the screen only during a task, and stops when the task is done.
 - It does not read the screen when a banking or UPI app is open. It says, "Yahan main madad nahi kar sakta."
 - With every bank message it adds, "OTP kisi ko mat bataiye."
@@ -43,29 +43,37 @@ They don't need to type, use menus or read English. A family member sets it up o
 | Job | Model |
 |---|---|
 | Hear the Hindi request | Saaras v4 |
-| Decide the next step from the screen's text | Sarvam 105B |
-| Read a screenshot (backup only) | Gemma 4 or Qwen 3.8, on Token Factory |
+| Decide the next step from a picture of the screen and its labels | Gemma 4, on Token Factory |
+| Decide the next step when no picture is possible | Sarvam 105B |
 | Speak the step | Bulbul v4 Flash, with a warm Hindi voice |
 | Explain an English bank SMS | Mayura translates it, then Sarvam 105B makes it simple |
 
 ### How Madad sees the screen
 
-1. **Text labels first.** The accessibility service gives us the text and button names on screen, such as "Video call" or "Switch camera". This is plain text, so it is faster and cheaper than an image.
-2. **Screenshot as backup.** We use this only when the labels are poor. It needs Android 11 or newer.
+At every step the phone sends two things together:
+
+1. **Labels.** The accessibility service gives us the text and button names on screen, such as "Video call", and exactly where each one is. Icons that the app gave no name are included too.
+2. **A picture.** The phone draws a box and a number on each item in the picture. The grandparent never sees these. The model looks at the picture and answers with a number, and the phone draws the ring around that item.
+
+Without a picture, the model guessed what icons look like and where they are. Android 11 or newer is needed for pictures. On older phones, or in apps that forbid screenshots, Madad works from the labels alone.
 
 ### How the parts connect
 
 ```text
 Grandparent speaks
       |
-Android app      records the voice, reads the screen labels
+Android app      records the voice, takes a picture of the screen, reads its labels
       |  WebSocket
 Bun backend      holds the Sarvam API key
       |
 Sarvam           hears, decides the next step, speaks it
       |
-Android app      plays the step, then waits for the screen to change
+Android app      plays the step, draws the ring, then waits for the screen to change
 ```
+
+## Before production
+
+- Turn on zero data retention for the AI models. One-time codes are hidden in the labels, but a picture of the screen can still show them.
 
 ## Repo layout
 
