@@ -12,6 +12,18 @@ export const fake = {
   prism: { scam: 0.01, trick: "other" } as { scam: number; trick: string } | number,
   /** What Prism was asked about. */
   checked: [] as object[],
+  /** How likely Prism finds it that a request goes on with an earlier one. A number above 1 is an HTTP error. */
+  goesOn: 0,
+  /** The states that Prism got for that. */
+  linked: [] as object[],
+  /**
+   * What the model says about words that an app needs, and about where these are in a message. They are asked for beside
+   * the other questions, so they are not in `replies`. A number is an HTTP error.
+   */
+  errand: {} as object | number,
+  found: {} as object | number,
+  /** The bodies that the model got for these two. */
+  planned: [] as string[],
   /** Called before Prism answers, for example to be slow. */
   beforePrism: async () => {},
   /** What Document AI reads on a photo, in each of its two modes. */
@@ -19,6 +31,8 @@ export const fake = {
   /** Called before each chat reply, for example to be slow. */
   before: async () => {},
 };
+
+const NO_ERRAND = { goal: "", app_name: "", words: "", in_message: false, message_app: "", wants_to_copy: false };
 
 const server = Bun.serve({
   port: 0,
@@ -30,7 +44,15 @@ const server = Bun.serve({
       return Response.json({ translated_text: target_language_code === "en-IN" ? `In English: ${input}` : input });
     },
     "/systemone": async (req) => {
-      fake.checked.push(((await req.json()) as { state: object }).state);
+      const { state, questions } = (await req.json()) as { state: object; questions: object };
+      if ("link" in questions) {
+        fake.linked.push(state);
+        await fake.beforePrism();
+        if (fake.goesOn > 1) return new Response("no", { status: fake.goesOn });
+        const probabilities = { goes_on: fake.goesOn, new_wish: 1 - fake.goesOn };
+        return Response.json({ answers: { link: { choice: fake.goesOn > 0.5 ? "goes_on" : "new_wish", probabilities } } });
+      }
+      fake.checked.push(state);
       await fake.beforePrism();
       if (typeof fake.prism === "number") return new Response("no", { status: fake.prism });
       const { scam, trick } = fake.prism;
@@ -41,7 +63,16 @@ const server = Bun.serve({
     "/doc-ai/v1/job/:id/status": () => Response.json({ status: "completed" }),
     "/doc-ai/v1/job/:id/results": (req) => Response.json({ documents: [{ pages: [{ blocks: fake.page[req.params.id] }] }] }),
     "/chat/completions": async (req) => {
-      fake.asked.push(await req.text());
+      const body = await req.text();
+      const schema = /"json_schema":\{"name":"(errand|found_words)"/.exec(body)?.[1];
+      if (schema) {
+        fake.planned.push(body);
+        const answer = schema === "errand" ? fake.errand : fake.found;
+        if (typeof answer === "number") return new Response("no", { status: answer });
+        const full = schema === "errand" ? { ...NO_ERRAND, ...answer } : { item: 0, words: "", ...answer };
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(full) } }] });
+      }
+      fake.asked.push(body);
       await fake.before();
       const reply = fake.replies.shift();
       if (reply === undefined) return new Response("The test lined up no reply", { status: 400 });
@@ -63,13 +94,19 @@ export function resetFake(): void {
   fake.before = async () => {};
   fake.prism = { scam: 0.01, trick: "other" };
   fake.checked = [];
+  fake.goesOn = 0;
+  fake.linked = [];
+  fake.errand = {};
+  fake.found = {};
+  fake.planned = [];
   fake.beforePrism = async () => {};
   fake.page = { printed: [{ text: "Bill 1,240.00" }], mixed: [{ text: "Bill 1240" }] };
 }
 
 /** What the model says about a request. */
 export const request = (changes: object = {}) => ({
-  only_going_on: false, goal: "Video call Ashu", call: "video", who: "आशु", is_group: false, is_about_person: true, is_about_paper: false, say: "ठीक है।",
+  only_going_on: false, goal: "Video call Ashu", call: "video", who: "आशु", is_group: false, is_about_person: true, is_about_paper: false,
+  setting: "", app_name: "", say: "ठीक है।",
   ...changes,
 });
 

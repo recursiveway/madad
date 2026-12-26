@@ -5,24 +5,68 @@ import android.util.Base64
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 // The messages the phone and the server exchange over the WebSocket, as JSON text.
 // The TypeScript copy is server/src/protocol.ts. Change both together.
+
+/** How far a slider goes, and where it is now. */
+data class ValueRange(val min: Float, val max: Float, val current: Float)
 
 class Label(
     /** Its name, such as the chat's name in a row. Empty for an icon that the app gave no name. */
     val text: String,
     /** The other texts in the same row or button, such as the last message and the time. */
     val more: List<String>,
-    /** button, input, switch, image or text. */
+    /** button, input, switch, slider, image or text. */
     val role: String,
+    /** True for a slider too, although they drag it. */
     val tappable: Boolean,
     /** Where it is, in screen pixels. */
     val box: Rect,
     /** What holds [text], and what the finger should land on. Often the same. These stay on the phone. */
     val node: AccessibilityNodeInfo,
     val press: AccessibilityNodeInfo,
+    /** How it is set, in the phone's own words, such as "On" or "50%". Empty if the app does not say, or before Android 11. */
+    val state: String = "",
+    /** For a slider, and for the row that holds one. */
+    val range: ValueRange? = null,
+    /** True for a box in which Madad may write if they allow it. See [AppGuard.mayWriteIn]. */
+    val canWrite: Boolean = false,
 )
+
+/** Something they asked for before. Kept for a while, and only in memory, so that "वहाँ" or "थोड़ा और" makes sense. */
+class Earlier(val at: Long, val asked: String, val appName: String, var answer: String = "") {
+    companion object {
+        const val MOST = 20
+        const val KEEP_MS = 60 * 60_000L
+        const val LONGEST_ANSWER = 200
+
+        /** The ones that are not too old, and no more than [MOST]. */
+        fun recent(all: List<Earlier>, now: Long): List<Earlier> = all.filter { now - it.at <= KEEP_MS }.takeLast(MOST)
+    }
+}
+
+/** Madad asks whether it may do something itself. [write] has the exact words that it would write, or is empty. */
+class Offer(val yes: String, val write: String)
+
+/** Times of day and running timers, such as 01:23, 1:02:03 and 12:45 PM. */
+private val CLOCK = Regex("""\b\d{1,2}:\d{2}(:\d{2})?([\s\u00A0\u202F]?[ap]\.?m\b)?""", RegexOption.IGNORE_CASE)
+private val DIGITS = Regex("\\d+")
+
+/**
+ * [text] without what changes by itself. With [keepNumbers] that is only the time, because "30 seconds" and
+ * "2 minutes", or 30% and 80%, are different settings. Elsewhere all digits go. A countdown, a download or a
+ * number of new messages would otherwise send the screen to the server every few seconds.
+ */
+internal fun normalizeForDigest(text: String, keepNumbers: Boolean = true): String =
+    text.replace(if (keepNumbers) CLOCK else DIGITS, "")
+
+/** What of one label counts as a change of the screen. The place of a slider counts only in the settings, because a video has one that moves by itself. */
+internal fun digestOf(name: String, more: List<String>, state: String, range: ValueRange?, inSettings: Boolean): String {
+    val words = (listOf(name) + more + state).joinToString("/") { normalizeForDigest(it, keepNumbers = inSettings) }
+    return if (inSettings && range != null) "$words@${(range.current * 10).roundToInt()}" else words
+}
 
 data class Screen(
     val app: String,
@@ -33,21 +77,29 @@ data class Screen(
     /** The server calls these by number, starting at 1. */
     val labels: List<Label>,
     val screenshot: String? = null,
+    /** Whether something on it can still be scrolled down, or up. Sideways does not count. */
+    val canScrollDown: Boolean = false,
+    val canScrollUp: Boolean = false,
+    /** True in the phone's settings, where numbers matter. */
+    val isSettings: Boolean = false,
+    /** How the phone was set when the screen was read. */
+    val deviceState: DeviceState? = null,
 ) {
     /**
-     * Changes only when the screen really changes. Digits are left out so that a call timer or a
-     * clock does not count, and so is text being typed. Icons without a name count by rough place,
-     * so that a screen with only icons is noticed too.
+     * Changes only when the screen or a setting of the phone really changes. A call timer or a clock does
+     * not count, and neither does text being typed. Icons without a name count by rough place, so that a
+     * screen with only icons is noticed too.
      */
     val digest: Int by lazy {
         buildString {
-            append(app).append('|').append(title)
+            append(app).append('|').append(normalizeForDigest(title, keepNumbers = isSettings))
             for (label in labels) {
                 if (label.role == "input") continue
-                append('|').append(nameOf(label))
-                label.more.forEach { append('/').append(it) }
+                append('|').append(digestOf(nameOf(label), label.more, label.state, label.range, isSettings))
             }
-        }.replace(DIGITS, "").hashCode()
+            append('|').append(canScrollDown).append(canScrollUp)
+            append(deviceState?.stateDigest(inQuickSettings = app == "com.android.systemui"))
+        }.hashCode()
     }
 
     /** True when most of what was here still is, for example when only a message arrived. */
@@ -60,7 +112,7 @@ data class Screen(
 
     private fun nameOf(label: Label) = label.text.ifEmpty { roughPlace(label.box) }
 
-    /** Letters, because the digest ignores digits. */
+    /** Letters, because the digest mostly ignores digits. */
     private fun roughPlace(box: Rect): String {
         val column = 'a' + box.centerX() * 10 / width.coerceAtLeast(1)
         val row = 'a' + box.centerY() * 20 / height.coerceAtLeast(1)
@@ -81,31 +133,59 @@ data class Screen(
                     perMille(it.box.right, width), perMille(it.box.bottom, height),
                 )))
                 .put("tappable", it.tappable)
+                .apply {
+                    if (it.state.isNotEmpty()) put("state", it.state)
+                    if (it.canWrite) put("canWrite", true)
+                    it.range?.run { put("range", JSONArray(listOf(min.toDouble(), max.toDouble(), current.toDouble()))) }
+                }
         }))
+        .put("canScrollDown", canScrollDown)
+        .put("canScrollUp", canScrollUp)
         .apply { if (screenshot != null) put("screenshot", screenshot) }
 
     private fun perMille(pixels: Int, of: Int) = (pixels * 1000 / of.coerceAtLeast(1)).coerceIn(0, 1000)
-
-    private companion object {
-        val DIGITS = Regex("\\d+")
-    }
 }
 
 object Outgoing {
-    fun speak(wav: ByteArray, people: List<Person>, screen: Screen): JSONObject = JSONObject()
+    fun speak(wav: ByteArray, people: List<Person>, device: DeviceContext, earlier: List<Earlier>, now: Long, screen: Screen): JSONObject = JSONObject()
         .put("type", "speak")
         .put("audio", Base64.encodeToString(wav, Base64.NO_WRAP))
         .put("names", JSONArray(people.map { it.name }))
         .put("openable", JSONArray(people.filter { it.canOpen }.map { it.name }))
         .put("alsoCalled", JSONObject(people.associate { it.name to JSONArray(it.otherNames) }))
+        .put(
+            "device",
+            JSONObject()
+                .put("info", device.info.toJson())
+                .put("state", screen.deviceState?.toJson())
+                .put("availableSettings", JSONArray(device.availableSettings))
+                .put("installedApps", device.installedApps.toJson()),
+        )
+        .put("earlier", JSONArray(earlier.map {
+            JSONObject()
+                .put("secondsAgo", (now - it.at) / 1000)
+                .put("asked", it.asked)
+                .put("appName", it.appName)
+                .put("answer", it.answer.take(Earlier.LONGEST_ANSWER))
+        }))
         .put("screen", screen.toJson())
 
     /** Why a screen is sent during a task. See protocol.ts for what each one means. */
     enum class Why { CHANGED, INTERRUPTED, STUCK }
 
-    fun screen(screen: Screen, why: Why): JSONObject = JSONObject()
+    /** [written] is given after a [Incoming.Fill]: whether the words really are in the box. */
+    fun screen(screen: Screen, why: Why, written: Boolean? = null): JSONObject = JSONObject()
         .put("type", "screen")
         .put("why", why.name.lowercase())
+        .put("deviceState", screen.deviceState?.toJson())
+        .put("written", written)
+        .put("screen", screen.toJson())
+
+    /** They pressed one of the two buttons under an [Offer]. */
+    fun permission(allowed: Boolean, screen: Screen): JSONObject = JSONObject()
+        .put("type", "permission")
+        .put("allowed", allowed)
+        .put("deviceState", screen.deviceState?.toJson())
         .put("screen", screen.toJson())
 
     fun photo(jpeg: ByteArray): JSONObject = JSONObject()
@@ -119,13 +199,23 @@ sealed interface Incoming {
     /** False when more replies to the same question follow. */
     val isLast: Boolean get() = true
 
-    data class Heard(val text: String) : Incoming {
+    /** [allows] is true if this was a clear yes to an [Offer]. */
+    data class Heard(val text: String, val allows: Boolean = false) : Incoming {
         override val isLast get() = false
     }
 
-    /** Says back what they asked for. If [open] has a name, open that person's chat and send the new screen. */
-    class Understood(val text: String, val audio: ByteArray?, val open: String) : Incoming {
-        override val isLast get() = open.isNotEmpty()
+    /**
+     * Says back what they asked for. If [open] has a name, open that person's chat and send the new screen.
+     * The same for [openSetting], a key of [SettingDestination], and [openApp], a package name. One at most is set.
+     */
+    class Understood(
+        val text: String,
+        val audio: ByteArray?,
+        val open: String,
+        val openSetting: String = "",
+        val openApp: String = "",
+    ) : Incoming {
+        override val isLast get() = open.isNotEmpty() || openSetting.isNotEmpty() || openApp.isNotEmpty()
     }
 
     /**
@@ -134,6 +224,7 @@ sealed interface Incoming {
      * [again] is true when it follows no progress, so it does not earn them new patience.
      * [listen] is true when it is a question, so the microphone opens after it.
      * [callHome] is true when only a person can help now.
+     * [offer] is there when Madad asks whether it may do something itself.
      */
     class Say(
         val text: String,
@@ -143,7 +234,11 @@ sealed interface Incoming {
         val done: Boolean,
         val listen: Boolean,
         val callHome: Boolean,
+        val offer: Offer? = null,
     ) : Incoming
+
+    /** Write [write] into the box with the number [target], if they allowed exactly these words. Then send the screen. */
+    class Fill(val text: String, val audio: ByteArray?, val target: Int, val write: String) : Incoming
 
     /** They asked about a paper. Say this, open the camera, or go back to it, and send the photo that they take. */
     class Photo(val text: String, val audio: ByteArray?) : Incoming
@@ -159,8 +254,14 @@ sealed interface Incoming {
     companion object {
         fun parse(json: JSONObject): Incoming {
             return when (val type = json.getString("type")) {
-                "heard" -> Heard(json.getString("text"))
-                "understood" -> Understood(json.getString("say"), audio(json), json.getString("open"))
+                "heard" -> Heard(json.getString("text"), allows = json.optBoolean("allows"))
+                "understood" -> Understood(
+                    text = json.getString("say"),
+                    audio = audio(json),
+                    open = json.getString("open"),
+                    openSetting = optional(json, "openSetting"),
+                    openApp = optional(json, "openApp"),
+                )
                 "say" -> Say(
                     text = json.getString("say"),
                     audio = audio(json),
@@ -169,7 +270,9 @@ sealed interface Incoming {
                     done = json.getBoolean("done"),
                     listen = json.optBoolean("listen"),
                     callHome = json.optBoolean("callHome"),
+                    offer = json.optJSONObject("offer")?.let { Offer(it.getString("yes"), it.getString("write")) },
                 )
+                "fill" -> Fill(json.getString("say"), audio(json), json.getInt("target"), json.getString("text"))
                 "photo" -> Photo(json.getString("say"), audio(json))
                 "wait" -> Wait(json.getInt("target"))
                 "error" -> when (json.getString("reason")) {
@@ -180,6 +283,9 @@ sealed interface Incoming {
                 else -> throw IllegalArgumentException("Unknown message type: $type")
             }
         }
+
+        /** Empty if it is missing or null. For a null, optString would give the word "null". */
+        private fun optional(json: JSONObject, key: String): String = if (json.isNull(key)) "" else json.getString(key)
 
         private fun audio(json: JSONObject): ByteArray? =
             json.getString("audio").takeIf { it.isNotEmpty() }?.let { Base64.decode(it, Base64.DEFAULT) }

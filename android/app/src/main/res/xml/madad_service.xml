@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Madad looks, speaks, draws a ring, and can open a saved person's chat or the calling app. It never taps, so canPerformGestures is deliberately left out. -->
+<!-- Madad looks, speaks, draws a ring, and can open a saved person's chat, the calling app, a page of the settings or an app. It never taps, so canPerformGestures is deliberately left out. After they allow it, it can write words into a search or place box, and nowhere else (see AppGuard.mayWriteIn). The view ids only help to tell what a box is for, and stay on the phone. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeViewScrolled"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeViewScrolled|typeViewFocused"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/service_description"

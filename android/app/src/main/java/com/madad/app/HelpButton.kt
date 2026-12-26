@@ -108,7 +108,8 @@ class HelpButton(
     }
 
     fun attach() {
-        makeDraggable()
+        for (part in listOf(circle, hide, tab)) makeDraggable(part)
+        keepEdgeSwipesFor(root)
         show(Look.READY, atRest = true)
         windows.addView(root, place)
     }
@@ -219,14 +220,14 @@ class HelpButton(
     }
 
     @SuppressLint("ClickableViewAccessibility") // A tap still ends in performClick.
-    private fun makeDraggable() {
+    private fun makeDraggable(part: View) {
         // Shaky fingers slide while tapping, so only a clear movement counts as a drag.
         val slop = dp(24)
         var fromX = 0f
         var fromY = 0f
         var start = IntOffset.Zero
 
-        circle.setOnTouchListener { view, event ->
+        part.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     fromX = event.rawX
@@ -255,7 +256,12 @@ class HelpButton(
         dragging = false
         val safe = context.safeArea()
         val free = room(safe)
-        val across = (place.x - safe.left) / free.x.toFloat()
+        val across = when {
+            !settings.buttonHidden -> (place.x - safe.left) / free.x.toFloat()
+            // The tab always sticks to one of the two edges.
+            place.x + root.width / 2 > safe.left + safe.width / 2 -> 1f
+            else -> 0f
+        }
         val down = (place.y - safe.top) / free.y.toFloat()
         settings.buttonPlace = across.coerceIn(0f, 1f) to down.coerceIn(0f, 1f)
         settle(glide = true)

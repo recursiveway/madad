@@ -8,18 +8,18 @@ Many grandparents call their family less because the phone is hard to use, not b
 
 ## How it works
 
-1. A big help button floats on the screen. "Chhipaen" under it leaves only a small tab at the edge, which brings the button back.
+1. A big help button floats on the screen. "Chhipaen" under it leaves only a small tab at the edge, which brings the button back. Both can be dragged anywhere, also to the other side.
 2. The grandparent presses it and says, "Ashu ko video call karna hai."
 3. Madad says back what it understood: "Ashu ko video call karte hain."
 4. If the family saved Ashu's number, Madad opens Ashu's WhatsApp chat by itself. Only the call button is left to press.
 5. Madad looks at the screen, speaks one small step, "Upar daayin taraf camere jaise nishaan par dabaiye," and draws a pulsing ring around that icon.
 6. When the screen changes, Madad gives the next step, until "Ho gaya." If they press before the sentence ends, it stops talking and moves on. If the step is still the same, it stays quiet.
 7. If nothing happens for 10 seconds, it says the step again in simpler words. After three times it rests.
-8. A card shows the words in big letters, with "Phir se suniye" to hear them again and "Band karen" to stop. The card and the button move away from the thing to press.
+8. A card shows the words in big letters, with "Phir se suniye" to hear them again and "Band karen" to stop. The card and the button move away from the thing to press, and from the box they are writing in. The card can be dragged too, and stays there.
 9. If Madad asks something, it listens by itself. If it understood wrongly, they press the button and say it again.
 10. If Madad cannot help, or there is no internet, the card offers to phone someone in the family.
 
-They don't need to type, use menus or read English. A family member sets it up once, with the names they say, other words for the same person such as "pota", and, if they like, the phone numbers.
+They don't need to type (see "Writing a place, or copying it"), use menus or read English. A family member sets it up once, with the names they say, other words for the same person such as "pota", and, if they like, the phone numbers.
 
 ## What it helps with
 
@@ -28,6 +28,20 @@ They don't need to type, use menus or read English. A family member sets it up o
 - **English bank messages:** Madad explains the SMS in simple Hindi.
 - **Fraud messages:** Madad warns them and offers to phone the family.
 - **Papers:** they take a photo of a bill or a letter, and Madad says what it is about.
+- **The phone itself:** "akshar bade karo" or "ghanti nahi bajti". Madad opens the right page of the settings, says which slider or switch to move, and sees when it has changed. If Do Not Disturb is why the phone does not ring, it says so.
+
+## Writing a place, or copying it
+
+A taxi app or a search needs words, and typing is hard. So Madad helps in one of two ways:
+
+- **Madad writes it.** It shows the exact words, says them, and asks, "Main likh doon?" It writes them only after "Haan", on the card or out loud. Then they press the right suggestion themselves.
+- **They copy it.** If they say "Nahin", or ask how to copy, Madad guides them: keep a finger on the message, press Copy, open the other app, and paste.
+
+If the words are in a message, as in "jo address aaya hai, wahan Rapido karna hai", Madad goes to the message first. It takes only the address from it, and plain code checks that it stands there letter by letter. Then it asks before it opens the other app.
+
+## Remembering what they asked before
+
+"Thoda aur badha do" or "copy kaise karte hain?" makes sense only with what came before. The phone keeps the last 20 requests for one hour, in memory only, and sends them along with the next one. Sarvam Prism then says how likely it is that the new request goes on with them. In the first 10 minutes 50% is enough, and later it must be 80%, because older requests count less. If it is a new wish, or Prism does not answer in 1.5 seconds, the earlier ones are left out.
 
 ## The fraud check with Sarvam Prism
 
@@ -62,7 +76,13 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 ## Safety limits
 
 - Madad never presses anything itself. The grandparent always does the tapping, and the ring lets the tap through.
-- The one thing it opens by itself is the WhatsApp chat of a person whose number the family saved. Plain code matches the spoken name to the saved one, not a model. If two people fit, it asks which one. It cannot call or send anything there.
+- It writes only into a box for searching or for a place, and only words that it showed them and that they said yes to. That yes counts for these words in this task. The phone checks both itself, and refuses passwords, codes, amounts, e-mail, phone numbers, chats, the settings, banking apps, and every box that does not say what it is for. It writes no links and nothing that speaks of an OTP or a PIN. It never presses "search" or "send".
+- It never changes a setting of the phone. It only reads them, and the grandparent moves the switch or the slider.
+- It opens only three kinds of things by itself, and only one of them each time they ask for something or say yes:
+  - The WhatsApp chat of a person whose number the family saved. Plain code matches the spoken name to the saved one, not a model. If two people fit, it asks which one. It cannot call or send anything there.
+  - A page of the phone's settings, such as "Display". The phone has a fixed list of these pages, and the server can only name one of them. Pages for the screen lock, passwords or erasing the phone are not in it.
+  - An app that is on the phone, but not a banking or UPI app. The phone checks this itself, by a list of names, so a new or unusual one can be missed.
+- It opens no settings and no app while the screen shows a hang-up button, or when they ask what a message says. That would lead them out of the call, or take the message away before the fraud check. Plain code checks both.
 - If they press "Ashu ko phone karen" on the card, it opens the phone's calling app with the number filled in. They press the call button there themselves.
 - It listens only after a press, and after a question that it asked itself. A beep and a red button show it.
 - It makes the phone louder for a task if it is too quiet, and puts the volume back afterwards.
@@ -70,7 +90,8 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 - It never points to a link in a message. Plain code refuses that too.
 - It opens the camera only when they ask about a paper, and closes it when the photo is read or they leave. Plain code checks that they really said a word for a paper.
 - It looks at the screen only during a task, and stops when the task is done. If the connection drops, the server keeps the task for two minutes, so that it can go on.
-- It does not read the screen when a banking or UPI app is open. It says, "Yahan main madad nahi kar sakta."
+- It does not read the screen when a banking or UPI app is open. It says, "Yahan main madad nahi kar sakta." It does the same on the settings pages for the screen lock, passwords, fingerprint and face, and for erasing the phone. Those are known by their headings, in English and Hindi only.
+- With each request the server gets the kind of phone, how it is set (volume, text size, Wi-Fi and so on), whether it is moved through with buttons or by swiping, what they asked in the last hour, and the names of the apps on it. Banking and UPI apps are left out. The name of the ringtone goes with it, but not the name of a Wi-Fi network or an account.
 - With every bank message it adds, "OTP kisi ko mat bataiye."
 
 ## Tech stack
@@ -93,6 +114,8 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 | Decide the next step when no picture is possible | Sarvam 105B |
 | Speak the step | Bulbul v4 Flash, with a warm Hindi voice |
 | Check a message for fraud | Sarvam Prism |
+| Tell whether a request goes on with an earlier one | Sarvam Prism |
+| Find out which words an app needs, and find them in a message | Sarvam 105B |
 | Explain an English bank SMS | Mayura translates it, then Sarvam 105B makes it simple |
 | Read a photo of a paper | Sarvam Document AI, twice |
 | Explain a paper | Sarvam 105B, and Gemma 4 checks the explanation |
@@ -117,8 +140,8 @@ Bun backend      holds the Sarvam API key
       |
 Sarvam           hears, understands, decides the next step, speaks it
       |
-Android app      opens the person's chat if their number is saved, plays the step,
-                 draws the ring, then waits for the screen to change
+Android app      opens the person's chat, the page of the settings or the app, plays the
+                 step, draws the ring, then waits for the screen or a setting to change
 ```
 
 ## Before production

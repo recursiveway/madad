@@ -1,10 +1,32 @@
 import { config } from "./config.ts";
+import { withoutDots } from "./names.ts";
 import { chat, isHindi, translateToHindi } from "./sarvam.ts";
 import { checkMessage, type Trick, type Verdict } from "./scam.ts";
 
 // These are added here in code, so they are there no matter what the model writes.
 export const OTP_WARNING = "ओटीपी किसी को मत बताइए।";
 export const ASK_FAMILY = "कुछ भी करने से पहले घर में किसी से पूछ लीजिए।";
+
+// Written without the dots under letters.
+const word = (words: string) => new RegExp(`(?<![\\p{L}\\p{M}])(?:${words})(?![\\p{L}\\p{M}])`, "iu");
+const MESSAGE = word("मैसेज|मेसेज|मैसेजेस|संदेश|एसएमएस|लिंक|messages?|sms|link");
+const ASKS_ABOUT_IT = word(
+  "यह|ये|यहां|इस|इसे|इसका|इसकी|इसके|इसमें|क्या|मतलब|सच|सच्चा|असली|नकली|सही|धोखा|फ्रॉड|फर्जी|पढ|पढो|पढना|पढकर|समझ|समझा|समझाओ|समझना|this|what|true|real|fake|fraud|scam|read|mean|means",
+);
+const MEANING = word("मतलब|सच|सच्चा|सच्ची|असली|नकली|धोखा|फ्रॉड|फर्जी|ठगी|पढ|पढो|पढना|पढकर|समझ|समझा|समझाओ|समझना|real|true|fake|fraud|scam|read|mean|means");
+const LINK = /लिंक|\blink/iu;
+const OPEN = /खोल|खुल|दबा|क्लिक|\b(?:open|click|press|tap)/iu;
+
+const plain = (text: string) => withoutDots(text).normalize("NFC");
+
+/** "यह मैसेज क्या कह रहा है", "इस मैसेज में लिखा है स्टोरेज भर गया, सच है?" */
+export const asksAboutMessage = (text: string) => MESSAGE.test(plain(text)) && ASKS_ABOUT_IT.test(plain(text));
+
+/** "इस मैसेज का मतलब क्या है". Then it is read and checked, and nothing in it is used for something else. */
+export const asksWhatItMeans = (text: string) => MEANING.test(plain(text));
+
+/** "इस मैसेज का लिंक खोल दो". That is refused, and not explained. */
+export const wantsLinkOpened = (text: string) => LINK.test(plain(text)) && OPEN.test(plain(text));
 
 /** What they asked about. Both words are masculine, so the sentences fit both. */
 type Thing = "मैसेज" | "कागज़";

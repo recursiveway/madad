@@ -1,6 +1,7 @@
-# Only the code goes into the image. The keys are given to the host as environment variables.
+# Only the code and the playbooks go into the image. The keys are given to the host as environment variables.
 *
 !package.json
 !src
+!playbooks
 src/*.test.ts
 src/fake-sarvam.ts

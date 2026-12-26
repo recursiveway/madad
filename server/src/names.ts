@@ -52,7 +52,7 @@ function soundOfEnglish(word: string): string {
 }
 
 /** The same for "मीना" and "Meena", but not for "मीनाक्षी". An "a" inside a word is written too freely to compare. */
-function soundOf(word: string): string {
+export function soundOf(word: string): string {
   const sound = /[ऀ-ॿ]/.test(word) ? soundOfHindi(word) : soundOfEnglish(word);
   return sound.replace(/(?<=.)a(?=.)/g, "");
 }

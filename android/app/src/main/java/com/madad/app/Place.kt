@@ -8,6 +8,7 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.view.Display
 import android.view.Gravity
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
@@ -22,6 +23,17 @@ fun Context.displaySize(): Point {
     val display = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
     @Suppress("DEPRECATION") // The replacement needs Android 11.
     return Point().also(display::getRealSize)
+}
+
+/**
+ * With swiping, Android takes a finger that starts at the edge for "back". This keeps the drag of [view] for the view itself.
+ * Android allows it only for a small part of each edge.
+ */
+fun keepEdgeSwipesFor(view: View) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+    view.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+        view.systemGestureExclusionRects = listOf(Rect(0, 0, right - left, bottom - top))
+    }
 }
 
 /** The part of the display that no system bar or camera hole covers. */

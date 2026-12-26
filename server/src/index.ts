@@ -3,7 +3,8 @@ import { networkInterfaces } from "node:os";
 import type { ServerWebSocket } from "bun";
 import { config } from "./config.ts";
 import { explainPaper, readPaper } from "./paper.ts";
-import type { ClientMessage, Screen, ServerMessage } from "./protocol.ts";
+import { isSettingTopic, SETTING_TOPICS } from "./playbooks.ts";
+import type { ClientMessage, DeviceContext, DeviceState, Screen, ServerMessage } from "./protocol.ts";
 import { understand } from "./request.ts";
 import { ApiError, synthesize, transcribe } from "./sarvam.ts";
 import { Session } from "./session.ts";
@@ -36,6 +37,13 @@ class BadRequest extends Error {}
 function textFrom(value: unknown, name: string): string {
   if (typeof value !== "string" || !value.trim()) throw new BadRequest(`"${name}" must be some text`);
   return value.trim();
+}
+
+/** For trying with curl, any part of a phone can be left out. */
+function deviceFrom(device: Partial<DeviceContext> | undefined): DeviceContext | undefined {
+  if (!device) return undefined;
+  const info = { manufacturer: "", brand: "", model: "", sdkInt: 0, androidVersion: "", locale: "", osSkin: "aosp", ...device.info };
+  return { ...device, info, availableSettings: device.availableSettings ?? [], installedApps: device.installedApps ?? [] };
 }
 
 /** Turns thrown errors into JSON, so curl shows what went wrong. */
@@ -111,13 +119,19 @@ const server = Bun.serve({
           alsoCalled?: Record<string, string[]>;
           history?: Turn[];
           callOnly?: string;
+          device?: Partial<DeviceContext>;
+          deviceState?: DeviceState;
+          initialState?: DeviceState;
+          setting?: string;
         };
         if (!Array.isArray(body.screen?.labels)) throw new BadRequest('"screen.labels" must be a list');
         const screen: Screen = { app: "", appName: "", title: "", ...body.screen, labels: body.screen.labels };
         const turns: Turn[] = [{ who: "user", text: textFrom(body.request, "request") }, ...(body.history ?? [])];
         const people = (body.names ?? []).map((name) => ({ name, alsoCalled: body.alsoCalled?.[name] }));
-        const { callOnly, history } = body;
-        return Response.json(await decide({ turns, screen, people, callOnly, mayWait: Boolean(history?.length) }, req.signal));
+        const { callOnly, history, deviceState, initialState, setting } = body;
+        if (setting && !isSettingTopic(setting)) throw new BadRequest(`"setting" must be one of: ${SETTING_TOPICS.join(", ")}`);
+        const about = { device: deviceFrom(body.device), deviceState, initialState, setting };
+        return Response.json(await decide({ turns, screen, people, callOnly, mayWait: Boolean(history?.length), ...about }, req.signal));
       }),
     },
     "/api/understand": {
@@ -126,10 +140,11 @@ const server = Bun.serve({
           request?: string;
           openable?: string[];
           alsoCalled?: Record<string, string[]>;
+          device?: Partial<DeviceContext>;
         };
         const turns: Turn[] = [{ who: "user", text: textFrom(body.request, "request") }];
         const people = (body.openable ?? []).map((name) => ({ name, alsoCalled: body.alsoCalled?.[name] }));
-        return Response.json(await understand(turns, people, req.signal));
+        return Response.json(await understand(turns, people, req.signal, deviceFrom(body.device)));
       }),
     },
     "/api/tts": {

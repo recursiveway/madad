@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS
 import android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS
@@ -32,6 +33,7 @@ class SetupActivity : ComponentActivity() {
     private var micAllowed by mutableStateOf(false)
     private var cameraAllowed by mutableStateOf(false)
     private var buttonOn by mutableStateOf(false)
+    private var batteryFree by mutableStateOf(false)
     private var refused = false
     private var onPicked: (Person) -> Unit = {}
 
@@ -65,9 +67,11 @@ class SetupActivity : ComponentActivity() {
                         micAllowed = micAllowed,
                         cameraAllowed = cameraAllowed,
                         buttonOn = buttonOn,
+                        batteryFree = batteryFree,
                         onAllow = ::allow,
                         onPickContact = ::pickContact,
                         onOpenAccessibility = { startActivity(Intent(ACTION_ACCESSIBILITY_SETTINGS)) },
+                        onOpenAppSettings = ::openAppSettings,
                     )
                 }
             }
@@ -80,6 +84,7 @@ class SetupActivity : ComponentActivity() {
         buttonOn = getSystemService(AccessibilityManager::class.java)
             .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
             .any { it.resolveInfo.serviceInfo.packageName == packageName }
+        batteryFree = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
     }
 
     private fun isAllowed(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
@@ -93,11 +98,14 @@ class SetupActivity : ComponentActivity() {
         val missing = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA).filterNot(::isAllowed)
         // After two refusals Android stops showing the question, so open the app's settings instead.
         if (refused && missing.none(::shouldShowRequestPermissionRationale)) {
-            startActivity(Intent(ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+            openAppSettings()
         } else {
             askForPermissions.launch(missing.toTypedArray())
         }
     }
+
+    private fun openAppSettings() =
+        startActivity(Intent(ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
 
     private companion object {
         val LIGHT = lightColorScheme(

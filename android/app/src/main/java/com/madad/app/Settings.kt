@@ -68,6 +68,11 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(HIDDEN, false)
         set(value) = prefs.edit { putBoolean(HIDDEN, value) }
 
+    /** True once the family said that this phone will not stop Madad to save battery. Most brands do not tell apps. */
+    var keepsRunning: Boolean
+        get() = prefs.getBoolean("keepsRunning", false)
+        set(value) = prefs.edit { putBoolean("keepsRunning", value) }
+
     /** Android keeps only a weak hold on this, so it must stay in a field. */
     private var watcher: SharedPreferences.OnSharedPreferenceChangeListener? = null
 

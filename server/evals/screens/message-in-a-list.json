@@ -1,0 +1,118 @@
+{
+  "about": "Only the start of the message is there, so it must be opened before it can be checked.",
+  "question": {
+    "turns": [
+      {
+        "who": "user",
+        "text": "बैंक का मैसेज पढ़ दो, क्या लिखा है"
+      },
+      {
+        "who": "madad",
+        "text": "मैसेज देखते हैं।"
+      }
+    ],
+    "people": [
+      {
+        "name": "Rohit",
+        "alsoCalled": [
+          "पोता"
+        ]
+      },
+      {
+        "name": "Neha",
+        "alsoCalled": [
+          "बेटी"
+        ]
+      }
+    ],
+    "goal": "Read the message from the bank",
+    "callOnly": "",
+    "mayWait": false,
+    "stuck": false,
+    "screen": {
+      "app": "com.google.android.apps.messaging",
+      "appName": "Messages",
+      "title": "Messages",
+      "labels": [
+        {
+          "text": "Messages",
+          "more": "",
+          "role": "text",
+          "box": [
+            40,
+            60,
+            400,
+            110
+          ],
+          "tappable": false
+        },
+        {
+          "text": "Search messages",
+          "more": "",
+          "role": "button",
+          "box": [
+            780,
+            60,
+            880,
+            110
+          ],
+          "tappable": true
+        },
+        {
+          "text": "VM-BANKIN",
+          "more": "Dear Customer, Rs 2,500.00 debited from A/c... | 10:42",
+          "role": "button",
+          "box": [
+            0,
+            140,
+            1000,
+            230
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Neha",
+          "more": "कल आऊँगी | Yesterday",
+          "role": "button",
+          "box": [
+            0,
+            235,
+            1000,
+            325
+          ],
+          "tappable": true
+        },
+        {
+          "text": "AD-POWERC",
+          "more": "Your bill for December is... | Mon",
+          "role": "button",
+          "box": [
+            0,
+            330,
+            1000,
+            420
+          ],
+          "tappable": true
+        },
+        {
+          "text": "Start chat",
+          "more": "",
+          "role": "button",
+          "box": [
+            640,
+            880,
+            960,
+            940
+          ],
+          "tappable": true
+        }
+      ]
+    }
+  },
+  "expect": {
+    "kind": "step",
+    "target": "VM-BANKIN",
+    "startsCall": false
+  },
+  "checked": true
+}
