@@ -45,6 +45,7 @@ class Speaker(private val context: Context) {
         .build()
 
     /** The volume before Madad turned it up, and the one it chose. */
+    @Volatile // The screen is read on another thread.
     private var turnedUp: Pair<Int, Int>? = null
 
     private var phoneVoiceReady = false
@@ -88,6 +89,10 @@ class Speaker(private val context: Context) {
         if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != chosen) return
         runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, was, 0) }
     }
+
+    /** True while the volume is the one that [makeAudible] chose, and not theirs. */
+    val hasRaisedVolume: Boolean
+        get() = turnedUp?.second == audio.getStreamVolume(AudioManager.STREAM_MUSIC)
 
     private fun inCall() = audio.mode == AudioManager.MODE_IN_CALL || audio.mode == AudioManager.MODE_IN_COMMUNICATION
 

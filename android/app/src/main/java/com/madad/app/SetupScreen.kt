@@ -54,20 +54,27 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-/** Four steps. The ones that are done fold up to one line, so what is left to do stands out. */
+/** Five steps. The ones that are done fold up to one line, so what is left to do stands out. */
 @Composable
 fun SetupScreen(
     settings: Settings,
     micAllowed: Boolean,
     cameraAllowed: Boolean,
     buttonOn: Boolean,
+    batteryFree: Boolean,
     onAllow: () -> Unit,
     onPickContact: (use: (Person) -> Unit) -> Unit,
     onOpenAccessibility: () -> Unit,
+    onOpenAppSettings: () -> Unit,
 ) {
     var serverWorks by remember { mutableStateOf(false) }
     var people by remember { mutableStateOf(settings.people) }
     val hasPeople = people.any { it.name.isNotBlank() && it.canOpen }
+
+    val toKeepRunning = remember { stepsToKeepRunning(DeviceInfo.ofThisPhone().osSkin) }
+    var saidKeepsRunning by remember { mutableStateOf(settings.keepsRunning) }
+    // Android can tell only about the first of them, so with more the family has to say it.
+    val keepsRunning = saidKeepsRunning || (batteryFree && toKeepRunning.size == 1)
 
     Column(
         Modifier
@@ -78,7 +85,7 @@ fun SetupScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp), Arrangement.spacedBy(8.dp)) {
-            val ready = serverWorks && hasPeople && micAllowed && buttonOn
+            val ready = serverWorks && hasPeople && micAllowed && buttonOn && keepsRunning
             Text(if (ready) "Madad is ready" else "Set up Madad", style = MaterialTheme.typography.headlineLarge)
             Text(
                 if (ready) "Give the phone back. The round मदद button is all they need."
@@ -109,15 +116,56 @@ fun SetupScreen(
             Text(
                 "During a task, Madad takes a picture of the screen at each step and reads its text and button " +
                     "names. It sends them, with what was said, to your server and Sarvam AI to choose the next " +
-                    "step. It stops when the task is done, and it does not read banking or UPI apps.",
+                    "step. It also sends how the phone is set, such as the volume, and the names of the apps on it, " +
+                    "without banking and UPI apps. It stops when the task is done, and it does not read banking or UPI apps.",
             )
             Text(
-                "It never presses anything. It can open the WhatsApp chat of a person from your family list, and " +
-                    "the calling app with that person's number. Only the person holding the phone can start the call.",
+                "It never presses anything and never changes a setting. It can open the WhatsApp chat of a person from " +
+                    "your family list, the calling app with that person's number, a page of the phone's settings, or an " +
+                    "app. Only the person holding the phone can start the call or change something.",
             )
             Button(onClick = onOpenAccessibility) { Text(if (buttonOn) "Open settings" else "Turn on the button") }
         }
+
+        Step("Keep it running", done = keepsRunning, summary = "Done") {
+            Text("To save battery, phones stop apps that nobody opens. Then the मदद button disappears. On this phone, set:")
+            toKeepRunning.forEach { Text("•  $it") }
+            Text(
+                "The names differ a little from phone to phone.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onOpenAppSettings) { Text("Open app settings") }
+                if (!keepsRunning) {
+                    TextButton(onClick = {
+                        settings.keepsRunning = true
+                        saidKeepsRunning = true
+                    }) { Text("I have done this") }
+                }
+            }
+        }
     }
+}
+
+/** What to change in the phone's page about Madad, so that this brand does not stop it. The battery comes first. */
+private fun stepsToKeepRunning(osSkin: String): List<String> = when (osSkin) {
+    "hyperos_or_miui" -> listOf(
+        "Battery saver: No restrictions",
+        "Autostart, or Background autostart: on",
+        "Other permissions: allow opening new windows, or pop-up windows, while running in the background. Without it, Madad cannot open a chat by itself.",
+    )
+    "coloros" -> listOf(
+        "Battery usage: allow background activity",
+        "Auto launch, or Auto start-up: on",
+        "If there is a permission for pop-up windows from the background, allow it. Without it, Madad may not open a chat by itself.",
+    )
+    "funtouch" -> listOf(
+        "Battery: Unrestricted, or allow background power use",
+        "Autostart: on. It can be under Permissions.",
+        "Permissions: allow Background pop-ups. Without it, Madad may not open a chat by itself.",
+    )
+    else -> listOf("Battery: Unrestricted")
 }
 
 /** The same choice as "छिपाएँ" under the button itself. */

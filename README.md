@@ -65,7 +65,7 @@ curl localhost:3000/api/explain-sms -H 'Content-Type: application/json' \
 curl localhost:3000/api/read-paper --data-binary @evals/papers/electricity-bill.jpg
 ```
 
-In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. Plain code checks the button's name and the chat's title for this too, whatever the model says. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list.
+In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. Plain code checks the button's name and the chat's title for this too, whatever the model says. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list. The app sends more than this example, such as the place of a slider and how the phone is set. All of it is in [protocol.ts](server/src/protocol.ts).
 
 With a `"screenshot": "<base64 JPEG>"` inside `screen`, Gemma 4 decides instead, which is what the app does at every step. The app draws a box and a number on each tappable label in that picture first (see `numbered` in `ScreenReader.kt`).
 
@@ -107,6 +107,8 @@ Open Madad on the phone and do the steps on its screen. Finished ones fold away.
 **Hide the button:** press **छिपाएँ** under it, or use the switch in the app. A small मदद tab stays at the edge of the screen, and brings it back.
 
 If you installed the APK by opening the file instead, Android may block the accessibility switch. Fix it in Settings > Apps > Madad > three dots > Allow restricted settings.
+
+**If the button disappears after a while,** the phone has stopped Madad to save battery. Xiaomi, Redmi, Poco, Oppo, Realme, OnePlus and Vivo do this the most. The step **Keep it running** in the app says what to change on that phone. On Xiaomi, Vivo and Oppo phones it also names the permission for pop-up windows, which Madad may need to open a chat or a settings page by itself. Without it the phone can block that without an error, and Madad guides them there by voice instead.
 
 To watch what happens: `adb logcat -s Madad`. A recording with `peak 0` means the phone gave the app silence instead of the microphone.
 

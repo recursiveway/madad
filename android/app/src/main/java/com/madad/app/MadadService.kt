@@ -2,6 +2,7 @@ package com.madad.app
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
@@ -13,8 +14,10 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import com.madad.app.Outgoing.Why
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -27,7 +30,8 @@ const val TAG = "Madad"
  *
  *     press -> LISTENING -> THINKING -> SPEAKING -> WATCHING -> (screen changes) -> CHECKING -> SPEAKING -> ...
  *
- * If they ask for a person whose number was saved, THINKING also opens that person's chat. After a
+ * If they ask for a person whose number was saved, THINKING also opens that person's chat. It can open a
+ * page of the settings or an app in the same way, if the server asks for one that Madad allows. After a
  * question from Madad, SPEAKING goes to LISTENING by itself. If they ask about a paper, it goes
  *
  *     press -> LISTENING -> THINKING -> PHOTO -> (they take a photo) -> THINKING -> SPEAKING
@@ -62,6 +66,7 @@ class MadadService : AccessibilityService() {
     private lateinit var settings: Settings
     private lateinit var speaker: Speaker
     private lateinit var reader: ScreenReader
+    private lateinit var device: DeviceReader
     private val recorder = Recorder()
     private var button: HelpButton? = null
     private var card: Card? = null
@@ -97,6 +102,8 @@ class MadadService : AccessibilityService() {
     private var lastSentAt = 0L
     private var lastSpokeAt = 0L
     private var nudgesLeft = 0
+
+    /** True at a banking or UPI app, and at the other pages that Madad must not look at. */
     private var inMoneyApp = false
 
     /** How to take the photo, while the task is about a paper. */
@@ -122,7 +129,8 @@ class MadadService : AccessibilityService() {
     override fun onServiceConnected() {
         settings = Settings(this)
         speaker = Speaker(this)
-        reader = ScreenReader(this) { on ->
+        device = DeviceReader(this)
+        reader = ScreenReader(this, deviceState = { device.state(speaker.hasRaisedVolume) }) { on ->
             ring?.veil(on)
             card?.veil(on)
         }
@@ -278,11 +286,14 @@ class MadadService : AccessibilityService() {
             if (reader.read() == null) return@enter refuse()
 
             beep()
+            // Reading the names of all apps takes a moment, so it is done while they speak.
+            val phone = async(Dispatchers.Default) { device.context() }
             val request = recorder.record() ?: return@enter announce(Phrase.NOT_HEARD)
             val screen = reader.read() ?: return@enter refuse()
             saidBack = false
             words = "ज़रा रुकिए…"
-            ask(Mode.THINKING, screen) { Outgoing.speak(request, settings.people, it) }
+            val about = phone.await()
+            ask(Mode.THINKING, screen) { Outgoing.speak(request, settings.people, about, it) }
         }
     }
 
@@ -336,7 +347,7 @@ class MadadService : AccessibilityService() {
         }
     }
 
-    /** A banking or UPI app is open. Says so once, and stays quiet until the person leaves it. */
+    /** Something is open that Madad must not look at, such as a banking app. Says so once, and stays quiet until the person leaves it. */
     private fun refuse() {
         inMoneyApp = true
         nudgesLeft = 0
@@ -444,26 +455,70 @@ class MadadService : AccessibilityService() {
         }
     }
 
-    // --- Opening a chat ---
+    // --- Opening a chat, a page of the settings or an app ---
 
-    /** Opens [name]'s chat and waits until it is there. If it cannot be opened, the steps go on from this screen. */
-    private fun openChat(name: String) = enter(Mode.THINKING) {
+    /** Opens [name]'s chat. */
+    private fun openChat(name: String) {
         wanted = name
+        var app: String? = null
+        // WhatsApp can take long to start, and the server takes the next screen for the chat.
+        open("the chat", isThere = { now, _ -> now.app == app }, blockedAfter = OPEN_TIMEOUT) {
+            app = settings.people.firstOrNull { it.name == name && it.canOpen }?.openChat(this)
+            app != null
+        }
+    }
+
+    /** Opens the page of the settings that belongs to [key]. Only the ones in [SettingDestination] can be opened. */
+    private fun openSetting(key: String) {
+        val page = SettingDestination.fromKey(key)?.intent(this)
+        val app = page?.resolveActivity(packageManager)?.packageName
+        open("the setting", isThere = { now, before -> now.isSettings || now.app == app || isAnotherApp(now, before) }) { start(page) }
+    }
+
+    /** Opens an app that is on this phone, but never a banking or UPI app. */
+    private fun openApp(packageName: String) =
+        open("the app", isThere = { now, before -> now.app == packageName || isAnotherApp(now, before) }) { start(device.appToOpen(packageName)) }
+
+    /** Some apps show one of another app first, for example to sign in. While something loads, there is no app at all. */
+    private fun isAnotherApp(now: Screen, before: Screen) = now.app.isNotEmpty() && now.app != before.app
+
+    private fun start(intent: Intent?): Boolean {
+        startActivity((intent ?: return false).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return true
+    }
+
+    /**
+     * Opens something with [start], which returns false if it cannot, and waits until it is there and stands
+     * still. Then the new screen goes to the server. If nothing opened, the steps go on from this screen.
+     * Some brands, such as Xiaomi, block this without any error. So if nothing at all has changed [blockedAfter]
+     * the start, it is taken for blocked. A change alone is not enough either: the app that is still open can
+     * change too, for example when a message arrives, so [isThere] tells whether it is the right one.
+     */
+    private fun open(
+        what: String,
+        isThere: (now: Screen, before: Screen) -> Boolean,
+        blockedAfter: Long = ALREADY_OPEN,
+        start: () -> Boolean,
+    ) = enter(Mode.THINKING) {
         val before = reader.read() ?: return@enter refuse()
-        val app = settings.people.firstOrNull { it.name == name && it.canOpen }?.openChat(this@MadadService)
-        Log.i(TAG, if (app == null) "The chat could not be opened" else "Opening the chat in $app")
+        val started = runCatching(start)
+            .onFailure { Log.w(TAG, "The phone refused to open $what", it) }
+            .getOrDefault(false)
+        Log.i(TAG, if (started) "Opening $what" else "Could not open $what")
 
         var screen = before
-        val started = now()
-        while (app != null && now() - started < OPEN_TIMEOUT) {
+        val since = now()
+        while (started && now() - since < OPEN_TIMEOUT) {
             delay(CHECK_OPEN)
             val next = reader.read() ?: return@enter refuse()
             val still = next.digest == screen.digest
             screen = next
-            // The chat may have been open already. Then nothing changes, and waiting longer does not help.
-            val opened = next.digest != before.digest || now() - started > ALREADY_OPEN
-            if (still && opened && next.app == app) break
+            val changed = next.digest != before.digest
+            // It may have been open already. Then nothing changes, and waiting longer does not help.
+            if (still && (changed || now() - since > ALREADY_OPEN) && isThere(next, before)) break
+            if (!changed && now() - since > blockedAfter) break
         }
+        if (started && screen.digest == before.digest) Log.w(TAG, "The screen is the same as before opening $what")
         ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED) }
     }
 
@@ -558,8 +613,12 @@ class MadadService : AccessibilityService() {
                 saidBack = true
                 words = message.text
                 speakAside(Speech(message.text) { speaker.say(message.text, message.audio) })
-                // Otherwise the first step is already on its way.
-                if (message.open.isNotEmpty()) openChat(message.open)
+                when {
+                    message.open.isNotEmpty() -> openChat(message.open)
+                    message.openSetting.isNotEmpty() -> openSetting(message.openSetting)
+                    message.openApp.isNotEmpty() -> openApp(message.openApp)
+                    // Otherwise the first step is already on its way.
+                }
             }
             is Incoming.Say -> {
                 val speech = Speech(message.text) { speaker.say(message.text, message.audio) }

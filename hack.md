@@ -62,7 +62,11 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 ## Safety limits
 
 - Madad never presses anything itself. The grandparent always does the tapping, and the ring lets the tap through.
-- The one thing it opens by itself is the WhatsApp chat of a person whose number the family saved. Plain code matches the spoken name to the saved one, not a model. If two people fit, it asks which one. It cannot call or send anything there.
+- It never changes a setting of the phone. It only reads them, and the grandparent moves the switch or the slider.
+- It opens only three kinds of things by itself:
+  - The WhatsApp chat of a person whose number the family saved. Plain code matches the spoken name to the saved one, not a model. If two people fit, it asks which one. It cannot call or send anything there.
+  - A page of the phone's settings, such as "Display". The phone has a fixed list of these pages, and the server can only name one of them. Pages for the screen lock, passwords or erasing the phone are not in it.
+  - An app that is on the phone, but not a banking or UPI app. The phone checks this itself, by a list of names, so a new or unusual one can be missed.
 - If they press "Ashu ko phone karen" on the card, it opens the phone's calling app with the number filled in. They press the call button there themselves.
 - It listens only after a press, and after a question that it asked itself. A beep and a red button show it.
 - It makes the phone louder for a task if it is too quiet, and puts the volume back afterwards.
@@ -70,7 +74,8 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 - It never points to a link in a message. Plain code refuses that too.
 - It opens the camera only when they ask about a paper, and closes it when the photo is read or they leave. Plain code checks that they really said a word for a paper.
 - It looks at the screen only during a task, and stops when the task is done. If the connection drops, the server keeps the task for two minutes, so that it can go on.
-- It does not read the screen when a banking or UPI app is open. It says, "Yahan main madad nahi kar sakta."
+- It does not read the screen when a banking or UPI app is open. It says, "Yahan main madad nahi kar sakta." It does the same on the settings pages for the screen lock, passwords, fingerprint and face, and for erasing the phone. Those are known by their headings, in English and Hindi only.
+- With each request the server gets the kind of phone, how it is set (volume, text size, Wi-Fi and so on), and the names of the apps on it. Banking and UPI apps are left out. The name of the ringtone goes with it, but not the name of a Wi-Fi network or an account.
 - With every bank message it adds, "OTP kisi ko mat bataiye."
 
 ## Tech stack
