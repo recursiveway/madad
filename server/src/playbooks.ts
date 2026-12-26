@@ -47,7 +47,7 @@ const FOLDER = `${import.meta.dir}/../playbooks`;
 const isListOfText = (value: unknown): value is string[] => Array.isArray(value) && value.every((one) => typeof one === "string");
 
 /** What is wrong with a playbook, or "". Nobody writes the crawled ones by hand, so they are checked. */
-function wrongIn(book: PlaybookFile): string {
+export function wrongIn(book: PlaybookFile): string {
   if (typeof book?.osSkin !== "string" || typeof book.settings !== "object" || !book.settings) return "it has no osSkin or no settings";
   for (const [topic, path] of Object.entries(book.settings)) {
     if (!isSettingTopic(topic)) return `"${topic}" is not a topic`;

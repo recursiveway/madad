@@ -79,7 +79,19 @@ With a `"screenshot": "<base64 JPEG>"` inside `screen`, Gemma 4 decides instead,
 
 **Most of these paths were never tried on a real phone.** The stock Android ones were compared with an Android 17 emulator. The others come from support pages and general knowledge, and names change between versions. If Madad sends somebody the wrong way in the settings, correct the path there.
 
-To add the exact menu of one phone, put a file in `server/playbooks/crawled/` in the same format, with its `manufacturer`, `model`, `sdkInt` and `locale`. It is used before `base.json` for that phone. Restart the server after a change.
+### Read the menu of a real phone
+
+```sh
+cd server && bun run crawl-settings          # about 3 minutes
+cd server && bun run crawl-settings --walk   # about 5 minutes, and finds more
+```
+
+Connect the phone by USB, unlock it, and leave it alone meanwhile. The script opens the settings pages, uses the search of the settings, and saves what it finds in `server/playbooks/crawled/`. That file is used before `base.json` for this phone. What it does not find still comes from `base.json`. Read the file through, and restart the server to use it. `--dry-run` only shows it, `--device <serial>` chooses between several phones, and `--help` shows the rest.
+
+- **It changes no setting.** It presses only rows that lead to another page, and never a switch, a slider or a menu such as the screen lock, passwords or reset. At the end it compares all settings with before, and names any that differ. A phone changes some by itself, such as the language of the keyboard when the search opens.
+- **Madad stops working while it runs,** because Android interrupts accessibility services when a computer reads the screen. If it says that it cannot read the screen, switch Madad off there first. Check afterwards that it is on again.
+- **Use the phone in the language that they use.** The names are saved as they are on the screen. On a phone in Hindi use `--walk`, because adb can type only English words into the search.
+- The names of networks, Bluetooth devices and apps are not saved.
 
 ## Tests
 
