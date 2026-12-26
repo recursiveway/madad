@@ -15,6 +15,8 @@ export interface Label {
   state?: string;
   /** min, max and current, for a slider and for the row that holds one. */
   range?: [number, number, number];
+  /** True for a box in which Madad may write if they allow it: to search, or for a place. See AppGuard.kt. */
+  canWrite?: boolean;
 }
 
 export interface Screen {
@@ -45,6 +47,8 @@ export interface DeviceInfo {
   locale: string;
   /** A guess from the brand: "oneui", "hyperos_or_miui", "coloros", "funtouch", "nothingos" or "aosp" for all others. */
   osSkin: string;
+  /** How they go back and home: by swiping from the edge, or with buttons at the bottom. Missing if the phone does not say. */
+  navigation?: "gestures" | "buttons";
 }
 
 /** How the phone is set right now. What is missing is something that this phone does not say. */
@@ -88,6 +92,16 @@ export interface DeviceContext {
   installedApps: { app: string; name: string }[];
 }
 
+/** Something that they asked for before this task. The phone keeps the last 20 for an hour, and only in memory. */
+export interface Earlier {
+  secondsAgo: number;
+  asked: string;
+  /** The app that was open when they asked. */
+  appName: string;
+  /** The last thing that Madad told them. */
+  answer: string;
+}
+
 /**
  * Every question from the phone has its own `id`, and every reply repeats it, so that a late reply to
  * an older question can be told apart. After a dropped connection the phone sends the same question
@@ -111,6 +125,8 @@ export type ClientMessage =
       openable: string[];
       alsoCalled?: Record<string, string[]>;
       device?: DeviceContext;
+      /** What they asked before, oldest first. */
+      earlier?: Earlier[];
       screen: Screen;
     })
   /**
@@ -119,19 +135,29 @@ export type ClientMessage =
    * - interrupted: they moved on while Madad was still speaking, so the last step was not heard in full.
    * - stuck: nothing happened for a while after the last step.
    * `deviceState` tells whether a setting really changed.
+   * `written` is there after a "fill": whether the words really are in the box.
    */
   | (Question & {
       type: "screen";
       why: "changed" | "interrupted" | "stuck";
       deviceState?: DeviceState;
+      written?: boolean;
       screen: Screen;
     })
+  /** They pressed one of the two buttons under an `offer`. */
+  | (Question & { type: "permission"; allowed: boolean; deviceState?: DeviceState; screen: Screen })
   /** The photo they took of a paper, as a base64 JPEG. It answers the server's "photo". */
   | (Question & { type: "photo"; photo: string })
   | { type: "stop" };
 
+export interface Offer {
+  yes: string;
+  write: string;
+}
+
 export type ServerMessage = { id?: number } & (
-  | { type: "heard"; text: string }
+  /** `allows` is true if this was a clear yes to an `offer`. */
+  | { type: "heard"; text: string; allows?: boolean }
   /**
    * Says back what they asked for. The first step follows by itself, unless `open` has a name.
    * Then the phone opens that person's chat, and sends the new screen. It does the same for `openSetting`, one of
@@ -145,6 +171,8 @@ export type ServerMessage = { id?: number } & (
    * `again` is true when it follows no progress, so it does not earn them new patience.
    * `listen` is true when it is a question. The phone then opens the microphone by itself.
    * `callHome` is true when only a person can help, so the phone offers to call the family.
+   * `offer` is there when Madad asks whether it may do something itself. The phone shows a button with `yes` on it,
+   * and one for no. They can also say it. `write` has the exact words that Madad would write, or "".
    */
   | {
       type: "say";
@@ -155,7 +183,13 @@ export type ServerMessage = { id?: number } & (
       done: boolean;
       listen: boolean;
       callHome: boolean;
+      offer?: Offer;
     }
+  /**
+   * Writes `text` into the box with the number `target`. The phone does it only after they allowed it in this task, and
+   * checks the box and the words itself. Then it sends the new screen, with `written`.
+   */
+  | { type: "fill"; say: string; audio: string; target: number; text: string }
   /**
    * They asked about a paper. The phone says this and opens the camera, or goes back to it if the last photo was
    * not clear. Then it sends the photo that they take.

@@ -106,6 +106,8 @@ cd android && ./gradlew testDebugUnitTest
 
 `bun run eval:messages` does the same for the fraud check, with the made-up messages in `server/evals/messages.json`. Run it after every change to `scam.ts`. It takes about a minute, because of Sarvam's rate limit.
 
+`bun run eval:earlier` checks whether "थोड़ी और बढ़ा दो" or "copy कैसे करते हैं" is understood together with what was asked before. The made-up requests are in `server/evals/earlier.json`. Run it after every change to `earlier.ts`, `errand.ts` or `request.ts`.
+
 `bun run eval:papers` does it for photos of papers. The photos in `server/evals/papers` are made up, and `papers.json` says what Madad should answer. Each photo costs about ₹1. When a photo is read, the server prints how much the two readings agree. Real photos will show whether the limits in `paper.ts` are right, but do not put a photo of somebody's real paper into git.
 
 The screens in `server/evals/screens` show made-up people. To add your own from a real phone:
@@ -128,7 +130,9 @@ Leave it running while you test, and stop it with Ctrl+C when you finish. The li
 
 Open Madad on the phone and do the steps on its screen. Finished ones fold away. Madad needs the microphone, and the camera for papers. Under **Family**, add the people they call, with the name they say out loud, and other words they use for them, such as "पोता, छोटू". With a number, Madad opens that person's chat by itself, and offers to phone them when it cannot help. **Test: open chat** shows whether the number is right. The saved numbers are used only on the phone. The server gets the names, and what is on the screen during a task.
 
-**Hide the button:** press **छिपाएँ** under it, or use the switch in the app. A small मदद tab stays at the edge of the screen, and brings it back.
+**Hide the button:** press **छिपाएँ** under it, or use the switch in the app. A small मदद tab stays at the edge of the screen, and brings it back. The button, the tab and the card with the words can all be dragged.
+
+**Writing:** Madad can write a place or a search, but only after they say yes to the words on the card. It knows such a box by its name (see `mayWriteIn` in `AppGuard.kt`). If an app names it in some other way, Madad says how to speak into it with the keyboard's microphone instead.
 
 If you installed the APK by opening the file instead, Android may block the accessibility switch. Fix it in Settings > Apps > Madad > three dots > Allow restricted settings.
 

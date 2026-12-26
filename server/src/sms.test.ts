@@ -9,6 +9,11 @@ const { checkTimeoutMs } = config;
 beforeEach(resetFake);
 afterEach(() => void (config.checkTimeoutMs = checkTimeoutMs));
 
+/** A fraud is answered without waiting for the explanation. Without this, that request would take the next test's reply. */
+afterEach(async () => {
+  for (let i = 0; i < 100 && fake.checked.length > fake.asked.length; i++) await Bun.sleep(1);
+});
+
 const never = new AbortController().signal;
 const about = (message: string, sender = "") => explainMessage(message, sender, never);
 

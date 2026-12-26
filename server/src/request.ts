@@ -1,9 +1,10 @@
 import { config } from "./config.ts";
+import { listed } from "./earlier.ts";
 import { type Named, whoFits, withoutDots } from "./names.ts";
 import { isSettingTopic, matchInstalledApp, resolveSettingGuide, SETTING_TOPICS, type SettingTopic } from "./playbooks.ts";
-import type { DeviceContext } from "./protocol.ts";
+import type { DeviceContext, Earlier } from "./protocol.ts";
 import { askTwice, BadReply, chatJson } from "./sarvam.ts";
-import { asksAboutMessage } from "./sms.ts";
+import { asksAboutMessage, asksWhatItMeans, wantsLinkOpened } from "./sms.ts";
 import type { Turn } from "./steps.ts";
 
 export interface Request {
@@ -25,6 +26,8 @@ export interface Request {
   openSetting: string;
   /** The package name of an app on the phone that they want, or "". */
   openApp: string;
+  /** False for calls, papers, settings, links, and for the question what a message means. Those never become an errand. */
+  mayBeErrand: boolean;
   /** Says back what was understood, in Hindi. Empty when there is nothing new. */
   say: string;
 }
@@ -115,14 +118,27 @@ function whatToOpen(setting: SettingTopic | "", appName: string, device: DeviceC
   return { openSetting, openApp };
 }
 
-/** Runs once after they speak. It needs only their words, so it is quick and does not wait for the screen. */
-export async function understand(turns: Turn[], people: Named[], signal: AbortSignal, device?: DeviceContext): Promise<Request> {
+/** Added only when their words go on with an earlier request. See earlier.ts. */
+const goesOnWith = (earlier: Earlier[]) => `Before this, they asked for these things, oldest first:
+${listed(earlier)}
+
+Their last words go on with these, mostly with the newest one. Use them only to fill in what the last words leave open, such as which setting, which app or whom. "थोड़ा और" after the brightness is "brightness" again, and "फिर से लगाओ" after a call is a call to the same person. What the last words do say always counts more.
+
+`;
+
+/**
+ * Runs once after they speak. It needs only their words, so it is quick and does not wait for the screen.
+ * [earlier] has the requests that these words go on with, or nothing.
+ */
+export async function understand(
+  turns: Turn[], people: Named[], signal: AbortSignal, device?: DeviceContext, earlier: Earlier[] = [],
+): Promise<Request> {
   const talk = turns.map((t) => `${t.who === "user" ? "Them" : "Helper"}: ${t.text}`).join("\n");
   const raw = await askTwice(async () => {
     const reply = (await chatJson({
       model: config.stepModel,
       system: SYSTEM,
-      user: `Conversation:\n${talk}`,
+      user: `${earlier.length ? goesOnWith(earlier) : ""}Conversation:\n${talk}`,
       schema: SCHEMA,
       maxTokens: 1000,
       signal,
@@ -161,6 +177,7 @@ export async function understand(turns: Turn[], people: Named[], signal: AbortSi
     setting,
     openSetting,
     openApp,
+    mayBeErrand: raw.call === "none" && !aboutPaper && !setting && !asksWhatItMeans(lastWords) && !wantsLinkOpened(lastWords),
     // Calls are worded here, so that the name and the kind of call are always both in it.
     say: !isNew ? "" : isCall ? `${who} को ${raw.call === "video" ? "वीडियो" : "वॉइस"} कॉल करते हैं।` : raw.say.trim() || (openSetting || openApp ? "ठीक है, खोलते हैं।" : ""),
   };

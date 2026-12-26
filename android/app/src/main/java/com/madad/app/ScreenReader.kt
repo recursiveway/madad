@@ -10,8 +10,12 @@ import android.graphics.Paint
 import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Region
+import android.graphics.RegionIterator
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Bundle
+import android.text.InputType
 import android.util.Base64
 import android.util.Log
 import android.view.Display
@@ -30,10 +34,25 @@ private val VALUE = Regex("[\\d.,%\\s]+")
 
 /**
  * True if a thing that was called [was] is still the same one, now that it is called [now]. Some sliders have
- * their value in their name, and it changes under the finger, so for those the numbers do not count.
+ * their value in their name, and it changes under the finger, so for those the numbers do not count. A box to
+ * write in is called by what is in it, so its name says nothing.
  */
-internal fun isSameName(was: String, now: String, role: String): Boolean =
-    if (role == "slider") was.replace(VALUE, "") == now.replace(VALUE, "") else was == now
+internal fun isSameName(was: String, now: String, role: String): Boolean = when (role) {
+    "input" -> true
+    "slider" -> was.replace(VALUE, "") == now.replace(VALUE, "")
+    else -> was == now
+}
+
+/** Text of any kind, but no password, number, phone number, date or e-mail address. */
+internal fun isPlainText(inputType: Int): Boolean {
+    val kind = inputType and InputType.TYPE_MASK_CLASS
+    // Some apps leave it out, and then only the name of the box can tell.
+    if (kind == InputType.TYPE_NULL) return true
+    return kind == InputType.TYPE_CLASS_TEXT && (inputType and InputType.TYPE_MASK_VARIATION) !in listOf(
+        InputType.TYPE_TEXT_VARIATION_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD, InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS, InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+    )
+}
 
 /**
  * Something to drag, going by its class name, whether it has a range, and what can be done with it. A loading
@@ -43,7 +62,8 @@ internal fun isDraggable(type: String, hasRange: Boolean, canSet: Boolean, canSt
     "SeekBar" in type || "Slider" in type || canSet || (hasRange && canStep && "Bar" !in type)
 
 /**
- * Reads what is on screen, and takes its picture. It never performs an action on anything.
+ * Reads what is on screen, and takes its picture. It presses nothing. The only thing that it ever changes in an app
+ * is the text of a search or place box, in [write], after they allowed it.
  * [deviceState] says how the phone is set at that moment.
  * [veil] takes Madad's own card and ring off the screen for a moment, and puts them back.
  */
@@ -64,16 +84,19 @@ class ScreenReader(
 
         val size = service.displaySize()
         val window = windowInUse()
-        val root = window?.root
+        val root = window?.let(::freshRoot)
             ?: return@withContext Screen(app = "", appName = "", title = "", size.x, size.y, labels = emptyList())
 
-        val page = Collector(size).apply { collect(root, row = null, tappable = false) }
-        if (AppGuard.isUpiPinPage(page.labels)) return@withContext null
-
         val app = root.packageName?.toString().orEmpty()
+        val page = Collector(size, app).apply { collect(root, row = null, tappable = false) }
+        val popups = popupsOver(window).mapNotNull(::freshRoot)
+            .flatMap { popup -> Collector(size, app).apply { collect(popup, row = null, tappable = false) }.labels }
+        val labels = page.labels + popups
+        if (AppGuard.isUpiPinPage(labels)) return@withContext null
+
         val title = window.title?.toString().orEmpty()
         // A row that only leads to such a page can be pressed, so it is no heading, and the list that it is in stays readable.
-        val headings = page.labels.filterNot { it.tappable }.map { it.text } + title
+        val headings = labels.filterNot { it.tappable }.map { it.text } + title
         if (AppGuard.isSensitiveSettingsPage(app, headings, settingsApps)) return@withContext null
 
         Screen(
@@ -82,7 +105,7 @@ class ScreenReader(
             title = AppGuard.hideCodes(title),
             width = size.x,
             height = size.y,
-            labels = page.labels,
+            labels = labels,
             canScrollDown = page.canScrollDown,
             canScrollUp = page.canScrollUp,
             isSettings = AppGuard.isSettingsApp(app, settingsApps),
@@ -116,8 +139,46 @@ class ScreenReader(
         // Lists reuse their rows, so the same node may hold another name after scrolling.
         if (!label.node.refresh() || !isSameName(label.text, textOf(label.node), label.role)) return@withContext null
         if (!label.press.refresh() || (!label.press.isVisibleToUser && knobOf(label.press) == null)) return@withContext null
-        if (windowInUse()?.id != label.press.windowId) return@withContext null
+        val window = windowInUse() ?: return@withContext null
+        if (label.press.windowId != window.id && popupsOver(window).none { it.id == label.press.windowId }) return@withContext null
         Rect().also(label.press::getBoundsInScreen).takeUnless { it.isEmpty }
+    }
+
+    /**
+     * Puts [text] into the box [label], and returns whether it really is there. It does not press search or send:
+     * they do that. The caller makes sure that they allowed exactly this text. Everything else is checked here
+     * again, because the box may have changed since the screen was read.
+     */
+    suspend fun write(label: Label, text: String): Boolean = withContext(Dispatchers.Default) {
+        if (!AppGuard.isWritable(text) || read() == null) return@withContext false
+        val box = label.press
+        if (!box.refresh() || !box.isVisibleToUser || windowInUse()?.id != box.windowId) return@withContext false
+        if (!mayWriteIn(box, box.packageName?.toString().orEmpty())) return@withContext false
+
+        // Many apps look for places only while the cursor is in the box.
+        if (!box.isFocused) box.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val words = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+        if (!box.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, words)) return@withContext false
+        repeat(WRITE_LOOKS) {
+            delay(WRITING)
+            if (box.refresh() && box.text?.contains(text) == true) return@withContext true
+        }
+        false
+    }
+
+    private fun mayWriteIn(node: AccessibilityNodeInfo, app: String): Boolean {
+        if (!node.isEditable || node.isPassword || !node.isEnabled) return false
+        // Without a hint of its own, an app may put the hint in as a text.
+        val hint = if (node.isShowingHintText) node.text else node.hintText
+        val names = listOfNotNull(hint, node.contentDescription, node.viewIdResourceName).map { it.toString() }
+        return AppGuard.mayWriteIn(app, appName(app), names, isPlainText(node.inputType), settingsApps)
+    }
+
+    /** The box that they are writing in, or null. It must stay free. */
+    suspend fun writingIn(): Rect? = withContext(Dispatchers.Default) {
+        if (keyboard() == null) return@withContext null
+        val box = windowInUse()?.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return@withContext null
+        Rect().also(box::getBoundsInScreen).takeIf { box.isEditable && !it.isEmpty }
     }
 
     // --- Windows ---
@@ -126,13 +187,43 @@ class ScreenReader(
         it.type == AccessibilityWindowInfo.TYPE_APPLICATION || it.type == AccessibilityWindowInfo.TYPE_SYSTEM
     }
 
-    /** Our own button never takes focus, so the focused window is the one the person is using. */
+    /**
+     * Our own button never takes focus, so the focused window is the one the person is using. Only the preview of a
+     * screenshot, and other small things of the phone that go by themselves, take the focus from the app under them.
+     */
     private fun windowInUse(): AccessibilityWindowInfo? {
         val windows = appWindows()
-        return windows.firstOrNull { it.isFocused }
+        return windows.firstOrNull { it.isFocused && !isPassing(it) }
             ?: windows.firstOrNull {
                 it.type == AccessibilityWindowInfo.TYPE_APPLICATION && !it.isInPictureInPictureMode
             }
+    }
+
+    /** Such a preview lies over the whole screen, but the finger goes through most of it. The notifications take all of it. */
+    private fun isPassing(window: AccessibilityWindowInfo): Boolean {
+        if (window.type != AccessibilityWindowInfo.TYPE_SYSTEM || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val size = service.displaySize()
+        val parts = RegionIterator(Region().also(window::getRegionInScreen))
+        val part = Rect()
+        var touchable = 0L
+        while (parts.next(part)) touchable += area(part)
+        return touchable * 2 < size.x.toLong() * size.y
+    }
+
+    /** What floats over [window] without taking the focus, such as the bubble with "Paste" over a text box. */
+    private fun popupsOver(window: AccessibilityWindowInfo) = service.windows.filter {
+        it.type == AccessibilityWindowInfo.TYPE_APPLICATION && !it.isFocused && it.parent?.id == window.id
+    }
+
+    /**
+     * Android keeps a copy of the page for whoever reads it. When a menu opened over a chat, that copy stayed as it
+     * was, so the menu was not seen and the ring was lost. So the copy is thrown away before each reading.
+     */
+    private fun freshRoot(window: AccessibilityWindowInfo): AccessibilityNodeInfo? {
+        val kept = window.root ?: return null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return kept
+        service.clearCachedSubtree(kept)
+        return window.root
     }
 
     /** Where the keyboard is, or null when it is closed. */
@@ -152,7 +243,7 @@ class ScreenReader(
      * Everything that is pressed as one thing becomes one label. A chat row is the chat's name with
      * the last message in [Label.more], so that a name in the message is not taken for the chat.
      */
-    private inner class Collector(private val size: Point) {
+    private inner class Collector(private val size: Point, private val app: String) {
         val labels = ArrayList<Label>()
 
         /** What scrolls up and down. What is inside of something comes after it. */
@@ -170,7 +261,7 @@ class ScreenReader(
             val isSlider = isSlider(node)
             // Half the screen is not a button, even if the app says so. Then its texts stay separate.
             val isRow = !box.isEmpty && (isSlider || (node.isClickable && isSmall(box)))
-            val mine = if (isRow) Row(node, box, inside = row, knob) else row
+            val mine = if (isRow) Row(node, box, inside = row, knob, canWrite = mayWriteIn(node, app)) else row
             val start = labels.size
             if (!isSlider && node.isScrollable && !isSideways(node)) {
                 val actions = node.actionList
@@ -186,7 +277,7 @@ class ScreenReader(
                 mine.add(node, text)
                 if (knob != null) mine.addKnob(knob)
             } else if (text.isNotEmpty() && !box.isEmpty) {
-                labels += Label(text, emptyList(), roleOf(node), tappable || node.isClickable, box, node, node, stateOf(node))
+                labels += Label(text, emptyList(), roleOf(node), tappable || node.isClickable, box, node, node, stateOf(node), canWrite = mayWriteIn(node, app))
             }
             // The knob is the slider itself once more.
             if (knob == null) for (i in 0 until node.childCount) {
@@ -229,6 +320,7 @@ class ScreenReader(
         private val box: Rect,
         private val inside: Row?,
         knob: AccessibilityNodeInfo?,
+        private val canWrite: Boolean,
     ) {
         var name: Pair<AccessibilityNodeInfo, String>? = null
             private set
@@ -267,7 +359,7 @@ class ScreenReader(
             val role = roleOf(node).let { if (it == "text" || it == "image") "button" else it }
             // The name of a slider is often only in the row around it.
             val name = name ?: inside?.name?.takeIf { role == "slider" }
-            return Label(name?.second.orEmpty(), more.toList(), role, tappable = true, box, name?.first ?: node, node, state, range)
+            return Label(name?.second.orEmpty(), more.toList(), role, tappable = true, box, name?.first ?: node, node, state, range, canWrite)
         }
     }
 
@@ -387,7 +479,7 @@ class ScreenReader(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val size = service.displaySize()
             val window = windowInUse()?.takeIf {
-                Rect().also(it::getBoundsInScreen) == Rect(0, 0, size.x, size.y)
+                Rect().also(it::getBoundsInScreen) == Rect(0, 0, size.x, size.y) && popupsOver(it).isEmpty()
             }
             if (window != null) take { service.takeScreenshotOfWindow(window.id, service.mainExecutor, it) }?.let { return it }
         }
@@ -433,6 +525,8 @@ class ScreenReader(
         const val MAX_TEXT = 1200 // A long bank SMS fits.
         const val MAX_SCREENSHOT_SIDE = 1280
         const val LOOKS = 2
+        const val WRITING = 150L
+        const val WRITE_LOOKS = 6
         const val VEILED = 80L // Until the card and the ring are really off the screen.
     }
 }

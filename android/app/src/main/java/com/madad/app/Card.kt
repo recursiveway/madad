@@ -1,6 +1,7 @@
 package com.madad.app
 
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -10,6 +11,7 @@ import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
@@ -18,14 +20,15 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.compose.ui.unit.IntRect
+import kotlin.math.abs
 
 /**
  * Shows what Madad says, in large letters, with the few things they can press during a task. It keeps out
- * of the way of whatever they should press in the app.
+ * of the way of whatever they should press in the app, and they can drag it somewhere else.
  */
 class Card(private val context: Context) {
     /** Something to press. A [big] one has a line of its own. */
-    class Action(val text: String, val icon: Int, val big: Boolean = false, val onPress: () -> Unit)
+    class Action(val text: String, val icon: Int?, val big: Boolean = false, val onPress: () -> Unit)
 
     private val windows = context.getSystemService(WindowManager::class.java)
     private val density = context.resources.displayMetrics.density
@@ -47,20 +50,45 @@ class Card(private val context: Context) {
 
     private val buttons = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
+    /** The small bar at the top, as on other things that can be dragged. */
+    private val grip = View(context).apply {
+        background = GradientDrawable().apply {
+            cornerRadius = dp(3).toFloat()
+            setColor(Color.argb(0x99, 0xFF, 0xFF, 0xFF))
+        }
+    }
+
     private val panel = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(20), dp(18), dp(20), dp(16))
+        setPadding(dp(20), dp(10), dp(20), dp(16))
         background = GradientDrawable().apply {
             cornerRadius = dp(28).toFloat()
             setColor(context.getColor(R.color.madad_deep_blue))
             setStroke(dp(2), Color.WHITE) // Sets it apart from a dark app too.
         }
         elevation = dp(8).toFloat()
+        addView(grip, LinearLayout.LayoutParams(dp(44), dp(5)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = dp(8)
+        })
         addView(scroll)
         addView(buttons)
     }
 
-    private val root = LinearLayout(context).apply {
+    private val root = object : LinearLayout(context) {
+        override fun onInterceptTouchEvent(event: MotionEvent) = drag(event)
+
+        /** The scroll view asks for the finger even when there is nothing to scroll. */
+        override fun requestDisallowInterceptTouchEvent(disallow: Boolean) {
+            if (!canDrag) super.requestDisallowInterceptTouchEvent(disallow)
+        }
+
+        @SuppressLint("ClickableViewAccessibility") // The card itself has nothing to press.
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            drag(event)
+            return true
+        }
+    }.apply {
         clipToPadding = false
         setPadding(dp(MARGIN), dp(MARGIN), dp(MARGIN), dp(MARGIN))
         addView(panel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -69,6 +97,13 @@ class Card(private val context: Context) {
 
     private val place = overlay(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
     private var shown: List<Any> = emptyList()
+
+    /** Where they dragged it, from the top of the screen. It stays there until the card goes. */
+    private var byHand: Int? = null
+    private var dragging = false
+    private var canDrag = false
+    private var fingerFrom = 0f
+    private var cardFrom = 0
 
     fun attach() = windows.addView(root, place)
 
@@ -103,7 +138,7 @@ class Card(private val context: Context) {
         val stoodAtTop = !isNew && place.y == safe.top // A change of words does not make it jump.
         place.height = root.measuredHeight
         place.x = safe.left + (safe.width - place.width) / 2
-        place.y = if (atTop || stoodAtTop) safe.top else safe.bottom - place.height
+        place.y = byHand?.let { inside(it, safe) } ?: if (atTop || stoodAtTop) safe.top else safe.bottom - place.height
         root.visibility = View.VISIBLE
         windows.updateViewLayout(root, place)
         if (isNew) appear()
@@ -112,6 +147,44 @@ class Card(private val context: Context) {
     fun hide() {
         root.visibility = View.GONE
         shown = emptyList()
+        byHand = null
+        dragging = false
+    }
+
+    private fun inside(top: Int, safe: IntRect) = top.coerceIn(safe.top, maxOf(safe.top, safe.bottom - place.height))
+
+    /**
+     * Moves the card with the finger, and returns true from the moment that this is a drag and no press. It can be
+     * held anywhere. Only where a long text scrolls, the finger scrolls it.
+     */
+    private fun drag(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                fingerFrom = event.rawY
+                cardFrom = place.y
+                dragging = false
+                val scrolls = scroll.canScrollVertically(1) || scroll.canScrollVertically(-1)
+                canDrag = !scrolls || event.y !in panel.top + scroll.top.toFloat()..panel.top + scroll.bottom.toFloat()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val way = event.rawY - fingerFrom
+                // Shaky fingers slide while tapping, so only a clear movement counts.
+                if (canDrag && !dragging && abs(way) > dp(SLOP)) dragging = true
+                if (dragging) {
+                    val y = inside(cardFrom + way.toInt(), context.safeArea())
+                    byHand = y
+                    moveTo(y)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> dragging = false
+        }
+        return dragging
+    }
+
+    private fun moveTo(y: Int) {
+        if (y == place.y) return
+        place.y = y
+        windows.updateViewLayout(root, place)
     }
 
     /** Takes the card out of a picture of the screen, and puts it back. */
@@ -119,18 +192,25 @@ class Card(private val context: Context) {
         if (root.visibility != View.GONE) root.visibility = if (on) View.INVISIBLE else View.VISIBLE
     }
 
-    /** Stays where it is, unless it covers something in [taken]. Then it goes to the other end of the screen. */
+    /**
+     * Stays where it is, unless it covers something in [taken]. Then it goes to the other end of the screen. If they
+     * dragged it, it makes way only as far as it must, and comes back to their place as soon as that is free.
+     */
     fun keepClearOf(taken: List<IntRect>) {
         val now = area ?: return
+        if (dragging) return
+        byHand?.let { wanted ->
+            val safe = context.safeArea()
+            val y = inside(wanted, safe)
+            return moveTo(clearSpot(now.copy(top = y, bottom = y + place.height), safe, taken, gap = 0).y)
+        }
         if (taken.none(now::overlaps)) return
         val safe = context.safeArea()
         val y = listOf(safe.bottom - place.height, safe.top)
             .map { now.copy(top = it, bottom = it + place.height) }
             .firstOrNull { spot -> taken.none(spot::overlaps) }?.top
             ?: clearSpot(now, safe, taken, gap = 0).y
-        if (y == place.y) return
-        place.y = y
-        windows.updateViewLayout(root, place)
+        moveTo(y)
     }
 
     private fun fill(actions: List<Action>) {
@@ -159,7 +239,7 @@ class Card(private val context: Context) {
         background = RippleDrawable(ColorStateList.valueOf(Color.argb(0x55, 0x80, 0xA0, 0xE0)), shape, null)
         contentDescription = action.text
         setOnClickListener { action.onPress() }
-        addView(View(context).apply {
+        if (action.icon != null) addView(View(context).apply {
             background = context.getDrawable(action.icon)?.mutate()?.apply { setTint(front) }
         }, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(8) })
         addView(TextView(context).apply {
@@ -183,5 +263,6 @@ class Card(private val context: Context) {
         const val MARGIN = 10
         const val BUTTON = 56
         const val LONG = 90
+        const val SLOP = 16
     }
 }

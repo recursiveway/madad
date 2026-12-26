@@ -31,7 +31,24 @@ class Label(
     val state: String = "",
     /** For a slider, and for the row that holds one. */
     val range: ValueRange? = null,
+    /** True for a box in which Madad may write if they allow it. See [AppGuard.mayWriteIn]. */
+    val canWrite: Boolean = false,
 )
+
+/** Something they asked for before. Kept for a while, and only in memory, so that "वहाँ" or "थोड़ा और" makes sense. */
+class Earlier(val at: Long, val asked: String, val appName: String, var answer: String = "") {
+    companion object {
+        const val MOST = 20
+        const val KEEP_MS = 60 * 60_000L
+        const val LONGEST_ANSWER = 200
+
+        /** The ones that are not too old, and no more than [MOST]. */
+        fun recent(all: List<Earlier>, now: Long): List<Earlier> = all.filter { now - it.at <= KEEP_MS }.takeLast(MOST)
+    }
+}
+
+/** Madad asks whether it may do something itself. [write] has the exact words that it would write, or is empty. */
+class Offer(val yes: String, val write: String)
 
 /** Times of day and running timers, such as 01:23, 1:02:03 and 12:45 PM. */
 private val CLOCK = Regex("""\b\d{1,2}:\d{2}(:\d{2})?([\s\u00A0\u202F]?[ap]\.?m\b)?""", RegexOption.IGNORE_CASE)
@@ -118,6 +135,7 @@ data class Screen(
                 .put("tappable", it.tappable)
                 .apply {
                     if (it.state.isNotEmpty()) put("state", it.state)
+                    if (it.canWrite) put("canWrite", true)
                     it.range?.run { put("range", JSONArray(listOf(min.toDouble(), max.toDouble(), current.toDouble()))) }
                 }
         }))
@@ -129,7 +147,7 @@ data class Screen(
 }
 
 object Outgoing {
-    fun speak(wav: ByteArray, people: List<Person>, device: DeviceContext, screen: Screen): JSONObject = JSONObject()
+    fun speak(wav: ByteArray, people: List<Person>, device: DeviceContext, earlier: List<Earlier>, now: Long, screen: Screen): JSONObject = JSONObject()
         .put("type", "speak")
         .put("audio", Base64.encodeToString(wav, Base64.NO_WRAP))
         .put("names", JSONArray(people.map { it.name }))
@@ -143,14 +161,30 @@ object Outgoing {
                 .put("availableSettings", JSONArray(device.availableSettings))
                 .put("installedApps", device.installedApps.toJson()),
         )
+        .put("earlier", JSONArray(earlier.map {
+            JSONObject()
+                .put("secondsAgo", (now - it.at) / 1000)
+                .put("asked", it.asked)
+                .put("appName", it.appName)
+                .put("answer", it.answer.take(Earlier.LONGEST_ANSWER))
+        }))
         .put("screen", screen.toJson())
 
     /** Why a screen is sent during a task. See protocol.ts for what each one means. */
     enum class Why { CHANGED, INTERRUPTED, STUCK }
 
-    fun screen(screen: Screen, why: Why): JSONObject = JSONObject()
+    /** [written] is given after a [Incoming.Fill]: whether the words really are in the box. */
+    fun screen(screen: Screen, why: Why, written: Boolean? = null): JSONObject = JSONObject()
         .put("type", "screen")
         .put("why", why.name.lowercase())
+        .put("deviceState", screen.deviceState?.toJson())
+        .put("written", written)
+        .put("screen", screen.toJson())
+
+    /** They pressed one of the two buttons under an [Offer]. */
+    fun permission(allowed: Boolean, screen: Screen): JSONObject = JSONObject()
+        .put("type", "permission")
+        .put("allowed", allowed)
         .put("deviceState", screen.deviceState?.toJson())
         .put("screen", screen.toJson())
 
@@ -165,7 +199,8 @@ sealed interface Incoming {
     /** False when more replies to the same question follow. */
     val isLast: Boolean get() = true
 
-    data class Heard(val text: String) : Incoming {
+    /** [allows] is true if this was a clear yes to an [Offer]. */
+    data class Heard(val text: String, val allows: Boolean = false) : Incoming {
         override val isLast get() = false
     }
 
@@ -189,6 +224,7 @@ sealed interface Incoming {
      * [again] is true when it follows no progress, so it does not earn them new patience.
      * [listen] is true when it is a question, so the microphone opens after it.
      * [callHome] is true when only a person can help now.
+     * [offer] is there when Madad asks whether it may do something itself.
      */
     class Say(
         val text: String,
@@ -198,7 +234,11 @@ sealed interface Incoming {
         val done: Boolean,
         val listen: Boolean,
         val callHome: Boolean,
+        val offer: Offer? = null,
     ) : Incoming
+
+    /** Write [write] into the box with the number [target], if they allowed exactly these words. Then send the screen. */
+    class Fill(val text: String, val audio: ByteArray?, val target: Int, val write: String) : Incoming
 
     /** They asked about a paper. Say this, open the camera, or go back to it, and send the photo that they take. */
     class Photo(val text: String, val audio: ByteArray?) : Incoming
@@ -214,7 +254,7 @@ sealed interface Incoming {
     companion object {
         fun parse(json: JSONObject): Incoming {
             return when (val type = json.getString("type")) {
-                "heard" -> Heard(json.getString("text"))
+                "heard" -> Heard(json.getString("text"), allows = json.optBoolean("allows"))
                 "understood" -> Understood(
                     text = json.getString("say"),
                     audio = audio(json),
@@ -230,7 +270,9 @@ sealed interface Incoming {
                     done = json.getBoolean("done"),
                     listen = json.optBoolean("listen"),
                     callHome = json.optBoolean("callHome"),
+                    offer = json.optJSONObject("offer")?.let { Offer(it.getString("yes"), it.getString("write")) },
                 )
+                "fill" -> Fill(json.getString("say"), audio(json), json.getInt("target"), json.getString("text"))
                 "photo" -> Photo(json.getString("say"), audio(json))
                 "wait" -> Wait(json.getInt("target"))
                 "error" -> when (json.getString("reason")) {

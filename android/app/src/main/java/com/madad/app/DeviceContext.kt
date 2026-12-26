@@ -15,6 +15,8 @@ import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.WindowInsets
+import android.view.WindowManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -34,6 +36,8 @@ data class DeviceInfo(
     val locale: String,
     /** The brand's own version of Android, as good as it can be guessed. See [skinOf]. */
     val osSkin: String,
+    /** How they go back and home: "gestures" or "buttons". Null if the phone does not say. */
+    val navigation: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("manufacturer", manufacturer)
@@ -43,9 +47,10 @@ data class DeviceInfo(
         .put("androidVersion", androidVersion)
         .put("locale", locale)
         .put("osSkin", osSkin)
+        .put("navigation", navigation)
 
     companion object {
-        fun ofThisPhone() = DeviceInfo(
+        fun ofThisPhone(navigation: String? = null) = DeviceInfo(
             manufacturer = Build.MANUFACTURER.orEmpty(),
             brand = Build.BRAND.orEmpty(),
             model = Build.MODEL.orEmpty(),
@@ -53,7 +58,18 @@ data class DeviceInfo(
             androidVersion = Build.VERSION.RELEASE.orEmpty(),
             locale = Locale.getDefault().toLanguageTag(),
             osSkin = skinOf(Build.MANUFACTURER.orEmpty(), Build.BRAND.orEmpty()),
+            navigation = navigation,
         )
+
+        /**
+         * [mode] is Android's own setting: 0 is three buttons, 1 is two, and 2 is swiping. A brand may leave it out.
+         * Then it depends on whether the bar at the bottom has anything to press, see [DeviceReader.navigation].
+         */
+        fun navigationOf(mode: Int?, hasButtonsAtBottom: Boolean?): String? = when (mode) {
+            0, 1 -> "buttons"
+            2 -> "gestures"
+            else -> hasButtonsAtBottom?.let { if (it) "buttons" else "gestures" }
+        }
 
         /** Redmi and Poco are made by Xiaomi, iQOO by Vivo, and Realme and OnePlus share Oppo's system. */
         fun skinOf(manufacturer: String, brand: String): String {
@@ -218,9 +234,19 @@ class DeviceReader(private val context: Context) {
     private var ringtone: Pair<String, String?>? = null
 
     fun context() = DeviceContext(
-        info = DeviceInfo.ofThisPhone(),
+        info = DeviceInfo.ofThisPhone(navigation()),
         availableSettings = SettingDestination.availableSettingsIntents(context),
         installedApps = installedApps(),
+    )
+
+    private fun navigation(): String? = DeviceInfo.navigationOf(
+        mode = read { Settings.Secure.getInt(resolver, "navigation_mode") },
+        hasButtonsAtBottom = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) null else read {
+            val bars = context.getSystemService(WindowManager::class.java).maximumWindowMetrics.windowInsets
+            val pressable = bars.getInsetsIgnoringVisibility(WindowInsets.Type.tappableElement())
+            // On a phone that lies on its side, the buttons are left or right.
+            maxOf(pressable.bottom, pressable.left, pressable.right) > 0
+        },
     )
 
     fun state(mediaRaisedByMadad: Boolean): DeviceState {

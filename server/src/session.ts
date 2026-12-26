@@ -1,10 +1,12 @@
+import { whatItGoesOnWith } from "./earlier.ts";
+import { COPY_BUTTON, type Errand, errandFor, findWords, isMessaging, isWritable, mayNeedWords, type Plan, planErrand, yesOrNo } from "./errand.ts";
 import { type Named, withoutDots } from "./names.ts";
 import { explainPaper, readPaper } from "./paper.ts";
-import type { ClientMessage, DeviceContext, DeviceState, Label, Screen, ServerMessage } from "./protocol.ts";
+import type { ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage } from "./protocol.ts";
 import { record } from "./recordings.ts";
 import { type Request, understand } from "./request.ts";
 import { synthesize, transcribe } from "./sarvam.ts";
-import { explainMessage } from "./sms.ts";
+import { asksWhatItMeans, explainMessage, wantsLinkOpened } from "./sms.ts";
 import { type Decision, decide, isInCall, type Question, titlesOf, topOf, type Turn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
@@ -35,6 +37,17 @@ const ENOUGH = new RegExp(
     "\\b(?:stop|cancel|close)\\b",
   "iu",
 );
+
+const WHERE_IS_IT = "वह किसमें आया है, WhatsApp में या मैसेज में?";
+const ALL_RIGHT = "ठीक है, रहने देते हैं।";
+
+/** What Madad asked to do itself, until they answer. */
+interface Asked {
+  /** The box to write in, if it is on the screen. */
+  box?: Label;
+  /** True if the app that needs the words is opened after a yes. */
+  opensApp: boolean;
+}
 
 /** A step that was spoken, and the screen it was spoken for. */
 interface Step {
@@ -133,6 +146,12 @@ export class Session {
   /** The screen before the phone was told to open a page of the settings or an app. Until the new screen arrives. */
   private leaving: Screen | null = null;
   private didNotOpen = false;
+  /** Words that an app needs from them, and what they were asked about it. */
+  private errand: Errand | null = null;
+  private asked: Asked | null = null;
+  private wasAtMessages = false;
+  /** The "Copy" that they were told to press. Once it is gone, they did. */
+  private copyButton: Label | undefined;
   private lastStep: Step | null = null;
   private lastSaidAt = 0;
   /** True after the screen changed but the step did not, and Madad stayed quiet about it. */
@@ -165,13 +184,18 @@ export class Session {
         this.people = message.names.map((name) => ({ name, alsoCalled: message.alsoCalled?.[name] ?? [] }));
         this.device = message.device;
         this.latestState = message.device?.state;
-        await this.hear(message.audio, message.openable, message.screen, work.signal);
+        await this.hear(message.audio, message.openable, message.earlier ?? [], message.screen, work.signal);
       } else if (this.turns.length === 0) {
         this.send({ type: "error", reason: "forgotten" });
       } else if (message.type === "photo") {
         await this.readPhoto(message.photo, work.signal);
+      } else if (message.type === "permission") {
+        this.latestState = message.deviceState ?? this.latestState;
+        this.remember({ who: "user", text: message.allowed ? "हाँ" : "नहीं" });
+        await this.answered(message.allowed, message.screen, work.signal);
       } else {
         this.latestState = message.deviceState ?? this.latestState;
+        if (message.written !== undefined) this.wrote(message.written);
         await this.look(message.screen, message.why, work.signal);
       }
     } catch (error) {
@@ -193,21 +217,33 @@ export class Session {
     this.deliver(reply);
   }
 
-  private async hear(audio: string, openable: string[], screen: Screen, signal: AbortSignal) {
+  private async hear(audio: string, openable: string[], earlier: Earlier[], screen: Screen, signal: AbortSignal) {
     const words = this.people.flatMap(({ name, alsoCalled = [] }) => [name, ...alsoCalled]);
     const text = await transcribe(Uint8Array.fromBase64(audio), words, signal);
     signal.throwIfAborted();
     console.log(`heard: ${text || "(nothing)"}`);
     if (!text) return this.send({ type: "error", reason: "not_heard" });
 
-    this.send({ type: "heard", text });
+    const answer = this.asked ? yesOrNo(text) : undefined;
+    this.send({ type: "heard", text, ...(answer && { allows: true }) });
+    const isFirst = this.turns.length === 0;
     this.remember({ who: "user", text });
+    if (answer !== undefined) return this.answered(answer, screen, signal);
+    this.asked = null;
     this.opening = null;
     this.leaving = null;
     this.didNotOpen = false;
     this.lastStep = null; // They spoke, so they get an answer even if it is the same step again.
 
-    const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal, this.device);
+    // Prism takes about 0.1 seconds, and only if they asked for something in the last hour.
+    const before = isFirst ? await whatItGoesOnWith(text, earlier.filter(({ asked }) => yesOrNo(asked) === undefined), signal) : [];
+    // In a task, the conversation tells the rest. Only the words for the app must not stick to a new wish.
+    const keepsErrand = this.errand !== null && !isFirst && (await whatItGoesOnWith(text, [this.soFar(this.errand)], signal)).length > 0;
+    // Not left to the model that understands the request: while there is an errand, a message is not checked for fraud.
+    if (!keepsErrand || asksWhatItMeans(text) || wantsLinkOpened(text)) this.errand = null;
+    const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal, this.device, before);
+    signal.throwIfAborted();
+    const plan = await this.planFor(request, before.length > 0 || keepsErrand, before, text, screen, signal);
     signal.throwIfAborted();
     const { openSetting, openApp } = this.stillToOpen(request, screen);
     // If they want something else instead, such as a call, then this is no longer about the paper.
@@ -224,6 +260,10 @@ export class Session {
       if (setting !== this.setting) this.settingApp = ""; // That was the page of another setting.
       this.setting = setting;
       this.initialState = this.latestState;
+      this.wasAtMessages = isMessaging(screen.app);
+      this.copyButton = undefined;
+      this.errand = plan && errandFor(plan, text, screen.app, this.device);
+      if (this.errand && plan?.goal) this.goal = plan.goal; // It says for what the words are needed, and in which app.
     }
     // The camera closed when they pressed the button, so it opens again even if they only said "आगे".
     if (this.aboutPaper) return this.askForPhoto(TAKE_PHOTO, signal);
@@ -232,6 +272,16 @@ export class Session {
       return this.say(`${request.askWhich.join(" या ")}, इनमें से कौन?`, { listen: true }, signal);
     }
     if (!request.say) return this.act(await this.choose(screen, false, false, signal), screen, "changed", signal);
+
+    // The message with the words comes first, and the app that needs them later.
+    if (request.isNew && plan && (this.errand?.stage === "find" || this.errand?.stage === "copy") && !request.chatWith) {
+      if (!plan.source) return this.say(WHERE_IS_IT, { listen: true }, signal);
+      if (plan.source === screen.app && (await this.goOnWithErrand(screen, false, signal))) return;
+      if (plan.source === screen.app) return this.act(await this.choose(screen, false, false, signal), screen, "changed", signal);
+      const source = this.device?.installedApps.find(({ app }) => app === plan.source)?.name ?? "मैसेज";
+      this.leaving = screen;
+      return this.sayBack(`पहले ${source} में वह मैसेज देखते हैं।`, { openApp: plan.source }, signal);
+    }
 
     if (request.chatWith) {
       this.opening = { name: request.chatWith, before: topOf(screen) };
@@ -247,6 +297,63 @@ export class Session {
     next.catch(() => {}); // It is awaited below. This only stops a warning if the voice fails first.
     await this.sayBack(request.say, {}, signal);
     await this.act(await next, screen, "changed", signal);
+  }
+
+  /** What must be written somewhere for this, and what the wish is together with the earlier ones. Null if that is no question. */
+  private async planFor(request: Request, goesOn: boolean, before: Earlier[], text: string, screen: Screen, signal: AbortSignal): Promise<Plan | null> {
+    if (!request.isNew || !request.mayBeErrand || isInCall(screen)) return null;
+    const isNeeded = goesOn || request.openApp !== "" || mayNeedWords(text);
+    return isNeeded ? planErrand(this.turns, before, screen, this.device, signal) : null;
+  }
+
+  /** This task up to now, for Prism. */
+  private soFar({ appName }: Errand): Earlier {
+    const said = this.turns.slice(0, -1); // Without what they said right now.
+    const asked = said.filter(({ who }) => who === "user").map(({ text }) => text).join(" ");
+    return { secondsAgo: 0, asked, appName, answer: said.findLast(({ who }) => who === "madad")?.text ?? "" };
+  }
+
+  /** They said yes or no to what Madad asked to do itself. */
+  private async answered(allowed: boolean, screen: Screen, signal: AbortSignal) {
+    const { errand, asked } = this;
+    this.asked = null;
+    this.lastStep = null;
+    if (errand && asked) {
+      console.log(`  they said ${allowed ? "yes" : "no"}`);
+      if (errand.stage === "copy") {
+        if (!allowed) return this.say(ALL_RIGHT, { done: true }, signal);
+        errand.stage = "paste";
+      } else if (allowed) {
+        errand.stage = "use";
+        errand.mayWrite = "yes";
+      } else {
+        errand.mayWrite = "no";
+        // They are at the message, so they can copy it themselves.
+        if (errand.stage === "find") errand.stage = "copy";
+      }
+      if (allowed && asked.opensApp && screen.app !== errand.app && !isInCall(screen)) {
+        this.leaving = screen;
+        return this.sayBack(`${errand.appName} खोलते हैं।`, { openApp: errand.app }, signal);
+      }
+      const box = asked.box ? screen.labels.findIndex((label) => label.canWrite && sameItem(label, asked.box)) + 1 : 0;
+      if (allowed && box) return this.fill(box, errand.words, signal);
+    }
+    return this.act(await this.choose(screen, false, false, signal), screen, "changed", signal);
+  }
+
+  /** The phone says whether the words really are in the box. */
+  private wrote(isThere: boolean) {
+    console.log(`  ${isThere ? "written" : "could not be written"}`);
+    if (!this.errand) return;
+    this.errand.isWritten = isThere;
+    if (!isThere) this.errand.mayWrite = "no"; // Trying again would only fail again, so they say or paste it themselves.
+  }
+
+  private async fill(target: number, text: string, signal: AbortSignal) {
+    const say = "मैं लिख देता हूँ।";
+    const audio = await this.voice(say, signal);
+    this.stayedQuiet = false;
+    this.send({ type: "fill", say, audio, target, text });
   }
 
   /** What the phone should open for this, unless that is on the screen already or would take them out of a call. */
@@ -288,10 +395,67 @@ export class Session {
       this.settingApp = this.didNotOpen ? "" : screen.app;
       this.leaving = null;
     }
+    if (isMessaging(screen.app)) this.wasAtMessages = true;
     const goingNowhere = this.stayedQuiet && Date.now() - this.lastSaidAt > SAY_AGAIN_AFTER_MS;
     const stuck = why === "stuck" || (why === "changed" && goingNowhere);
+    if (await this.goOnWithErrand(screen, stuck, signal)) return;
     const decision = await this.choose(screen, true, stuck, signal);
     await this.act(decision, screen, stuck ? "stuck" : "changed", signal);
+  }
+
+  /** Goes from the message to the app that needs the words, once these are known or copied. True if that was the answer. */
+  private async goOnWithErrand(screen: Screen, stuck: boolean, signal: AbortSignal): Promise<boolean> {
+    const { errand } = this;
+    // They were asked already, and only have to answer.
+    const isWaiting = this.asked?.opensApp && !stuck;
+    if (errand?.stage === "find") {
+      if (isWaiting && screen.labels.some(({ text }) => text.replace(/\s+/g, " ").includes(errand.words))) {
+        this.send({ type: "wait", target: 0 });
+        return true;
+      }
+      const words = await findWords(this.goal, screen, signal);
+      signal.throwIfAborted(); // If they press "yes" meanwhile, it is still about the words that they were shown.
+      if (!words) {
+        this.asked = null;
+        return false;
+      }
+      errand.words = words;
+      this.asked = { opensApp: true };
+      const offer = { yes: "हाँ, लिख दो", write: words };
+      await this.say(`यह मिला: ${words}। ${errand.appName} खोलकर मैं यह लिख दूँ?`, { listen: true, again: stuck, offer }, signal);
+      return true;
+    }
+    if (errand?.stage === "copy") {
+      if (screen.app === errand.app && this.wasAtMessages) {
+        errand.stage = "paste"; // They went there by themselves.
+        this.asked = null;
+        return false;
+      }
+      if (isWaiting) {
+        this.send({ type: "wait", target: 0 });
+        return true;
+      }
+      const button = this.copyButton;
+      const isCopied = button !== undefined && !screen.labels.some((label) => sameItem(label, button));
+      if (!isCopied && !this.asked) return false;
+      this.asked = { opensApp: true };
+      await this.say(`कॉपी हो गया। अब ${errand.appName} खोलें?`, { listen: true, again: stuck, offer: { yes: "हाँ, खोलो", write: "" } }, signal);
+      return true;
+    }
+    return false;
+  }
+
+  /** The words that Madad may write into the box of this step, if there are any. */
+  private wordsFor(decision: Decision, screen: Screen): string {
+    if (decision.action !== "type") return "";
+    const { errand } = this;
+    if (!screen.labels[decision.target - 1]?.canWrite) {
+      if (errand) console.log(`  the phone allows no writing in item ${decision.target}, see mayWriteIn in AppGuard.kt`);
+      return "";
+    }
+    if (errand && (errand.stage !== "use" || errand.isWritten || errand.mayWrite === "no")) return "";
+    const words = errand?.words ?? decision.write ?? "";
+    return isWritable(words) && !isMessaging(screen.app) ? words : "";
   }
 
   /** The slider of the last step, if they have moved it since. */
@@ -307,6 +471,7 @@ export class Session {
     const question: Question = {
       turns: [...turns], screen, people, goal, callOnly, opened, mayWait, stuck,
       device, deviceState, initialState, setting, didNotOpen, moved: this.movedSlider(screen),
+      ...(this.errand && { errand: { ...this.errand } }),
     };
     const decision = await decide(question, signal);
     signal.throwIfAborted();
@@ -331,12 +496,24 @@ export class Session {
         // The picture is large and no longer needed.
         const step: Step = { decision, screen: { ...screen, screenshot: undefined } };
         const again = this.lastStep !== null && isRepeat(this.lastStep, step);
+        const item = itemOf(step);
+        if (this.errand?.stage === "copy" && item && COPY_BUTTON.test(item.text)) this.copyButton = item;
         if (again && why !== "stuck") {
           console.log("  same step as before, so staying quiet");
           this.stayedQuiet = true;
           // Quiet means the ring must not wander off to something else either.
           const target = sameItem(itemOf(this.lastStep!), itemOf(step)) ? decision.target : 0;
           return this.send({ type: "wait", target });
+        }
+        const words = this.wordsFor(decision, screen);
+        if (words && this.errand?.mayWrite === "yes") return this.fill(decision.target, words, signal);
+        if (words) {
+          this.errand ??= { stage: "use", words, app: screen.app, appName: screen.appName, mayWrite: "unasked", isWritten: false };
+          this.asked = { box: screen.labels[decision.target - 1]!, opensApp: false };
+          const offer = { yes: "हाँ, लिख दो", write: words };
+          await this.say(`यहाँ "${words}" लिखना है। मैं लिख दूँ?`, { target: decision.target, listen: true, again: again || why === "stuck", offer }, signal);
+          this.lastStep = step;
+          return;
         }
         // An answer to a screen where nothing happens never earns new patience. Otherwise a model that
         // words or picks the step differently each time would keep Madad talking to an empty room.
@@ -359,13 +536,14 @@ export class Session {
 
   private async say(
     text: string,
-    how: { target?: number; again?: boolean; done?: boolean; listen?: boolean; callHome?: boolean },
+    how: { target?: number; again?: boolean; done?: boolean; listen?: boolean; callHome?: boolean; offer?: Offer },
     signal: AbortSignal,
   ) {
-    const { target = 0, again = false, done = false, listen = false, callHome = false } = how;
+    const { target = 0, again = false, done = false, listen = false, callHome = false, offer } = how;
     const audio = await this.voice(text, signal);
+    if (!offer) this.asked = null; // The two buttons are gone, so a later "हाँ" is about something else.
     this.stayedQuiet = false;
-    this.send({ type: "say", say: text, audio, target, again, done, listen, callHome });
+    this.send({ type: "say", say: text, audio, target, again, done, listen, callHome, ...(offer && { offer }) });
     if (done) this.forget();
   }
 
@@ -396,6 +574,10 @@ export class Session {
     this.setting = this.settingApp = "";
     this.leaving = null;
     this.didNotOpen = false;
+    this.errand = null;
+    this.asked = null;
+    this.wasAtMessages = false;
+    this.copyButton = undefined;
     this.lastStep = null;
     this.stayedQuiet = false;
   }

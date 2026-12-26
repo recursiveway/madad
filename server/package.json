@@ -10,6 +10,7 @@
     "eval": "bun evals/run.ts",
     "eval:messages": "bun evals/messages.ts",
     "eval:papers": "bun evals/papers.ts",
+    "eval:earlier": "bun evals/earlier.ts",
     "crawl-settings": "bun scripts/crawl-settings.ts"
   },
   "devDependencies": {

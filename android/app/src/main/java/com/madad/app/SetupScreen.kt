@@ -115,7 +115,7 @@ fun SetupScreen(
             Text("Turn on Madad in Accessibility settings to show the button.")
             Text(
                 "During a task, Madad takes a picture of the screen at each step and reads its text and button " +
-                    "names. It sends them, with what was said, to your server and Sarvam AI to choose the next " +
+                    "names. It sends them, with what was said now and in the last hour, to your server and Sarvam AI to choose the next " +
                     "step. It also sends how the phone is set, such as the volume, and the names of the apps on it, " +
                     "without banking and UPI apps. It stops when the task is done, and it does not read banking or UPI apps.",
             )
@@ -123,6 +123,10 @@ fun SetupScreen(
                 "It never presses anything and never changes a setting. It can open the WhatsApp chat of a person from " +
                     "your family list, the calling app with that person's number, a page of the phone's settings, or an " +
                     "app. Only the person holding the phone can start the call or change something.",
+            )
+            Text(
+                "If a place or something to search for has to be written, it shows the words and asks first. It writes " +
+                    "them only after a yes, and asks again in the next task. It never writes passwords, codes, amounts or messages.",
             )
             Button(onClick = onOpenAccessibility) { Text(if (buttonOn) "Open settings" else "Turn on the button") }
         }

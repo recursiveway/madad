@@ -87,6 +87,13 @@ class MadadService : AccessibilityService() {
     /** True when Madad is done, and they use the app under the card again. Most buttons there are at the bottom. */
     private var cardAtTop = false
 
+    /** What they asked before, oldest first. It outlasts the task, so that the next request can go on with it. */
+    private var earlier: List<Earlier> = emptyList()
+
+    /** The box they are writing in. The card stays away from it. */
+    private var writingIn: Rect? = null
+    private var lookForBox: Job? = null
+
     // The task. All of this is cleared by endTask().
     private var link: ServerLink? = null
 
@@ -111,6 +118,12 @@ class MadadService : AccessibilityService() {
 
     /** The photo that the server still has to answer. It is only ever in memory. */
     private var photo: ByteArray? = null
+
+    /** What Madad asked to do itself, until they answer. The card has two buttons for it. */
+    private var offer: Offer? = null
+
+    /** The words that they allowed Madad to write in this task. Nothing else is written. */
+    private var allowed = ""
 
     /** How often in a row the server failed to answer. */
     private var misses = 0
@@ -155,6 +168,19 @@ class MadadService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         // Outside a task, screen changes are ignored without looking at them.
         if (isLooking()) lookSoon()
+        if (mode != Mode.IDLE && mode != Mode.PHOTO) lookForBox()
+    }
+
+    /** Asks the app where they write. That can take a moment, so it is not done in [arrange]. */
+    private fun lookForBox() {
+        if (lookForBox?.isActive == true) return
+        lookForBox = scope.launch {
+            delay(FOLLOW)
+            val box = if (inMoneyApp) null else reader.writingIn()
+            if (box == writingIn) return@launch
+            writingIn = box
+            arrange()
+        }
     }
 
     override fun onInterrupt() = Unit
@@ -198,7 +224,11 @@ class MadadService : AccessibilityService() {
         for (person in offered) {
             add(Card.Action("${person.name} को फ़ोन करें", R.drawable.ic_call, big = true) { call(person) })
         }
-        if (said != null && mode != Mode.LISTENING && mode != Mode.THINKING) {
+        val offer = offer?.takeIf { mode != Mode.THINKING }
+        if (offer != null) {
+            add(Card.Action(offer.yes, R.drawable.ic_check, big = true) { answer(true) })
+            add(Card.Action("नहीं", icon = null) { answer(false) })
+        } else if (said != null && mode != Mode.LISTENING && mode != Mode.THINKING) {
             add(Card.Action("फिर से सुनिए", R.drawable.ic_hear, onPress = ::repeat))
         }
         add(Card.Action("बंद करें", R.drawable.ic_close, onPress = ::onStop))
@@ -209,12 +239,13 @@ class MadadService : AccessibilityService() {
         val target = target?.toIntRect()
         val keyboard = if (mode == Mode.IDLE) null else reader.keyboard()?.toIntRect()
         val shutter = PaperCamera.shutter
-        card?.keepClearOf(listOfNotNull(target, shutter, keyboard))
+        val box = if (keyboard == null) null else writingIn?.toIntRect()
+        card?.keepClearOf(listOfNotNull(target, box, shutter, keyboard))
         // Never less than before, so that the picture does not jump when the words change.
         if (mode == Mode.PHOTO) card?.area?.let { PaperCamera.cardEnd = maxOf(PaperCamera.cardEnd, it.bottom) }
         // The text they write is right above the keyboard, with the send button at the end, under the help button.
         val writing = keyboard?.let { it.copy(top = it.top - (WRITING_LINE * resources.displayMetrics.density).toInt()) }
-        button?.keepClearOf(listOfNotNull(target, shutter, card?.area, writing, PaperCamera.preview))
+        button?.keepClearOf(listOfNotNull(target, box, shutter, card?.area, writing, PaperCamera.preview))
     }
 
     // --- Buttons ---
@@ -225,13 +256,28 @@ class MadadService : AccessibilityService() {
             // Before Madad says what it understood, a second press is only impatience. After that, it
             // means "no, not that".
             Mode.THINKING -> if (saidBack) listen()
-            else -> listen()
+            // They can also say yes or no, so the question stays on the card.
+            else -> listen(answering = offer != null)
         }
     }
 
     private fun onStop() {
         endTask()
         rest()
+    }
+
+    /** They pressed one of the two buttons under a question. */
+    private fun answer(yes: Boolean) {
+        val offer = offer ?: return
+        this.offer = null
+        allowed = if (yes) offer.write else ""
+        stopSpeech()
+        said = null
+        words = "ज़रा रुकिए…"
+        enter(Mode.THINKING) {
+            val screen = reader.read() ?: return@enter refuse()
+            ask(Mode.THINKING, screen) { Outgoing.permission(yes, it) }
+        }
     }
 
     /** Says the last words again, exactly as before. */
@@ -293,7 +339,8 @@ class MadadService : AccessibilityService() {
             saidBack = false
             words = "ज़रा रुकिए…"
             val about = phone.await()
-            ask(Mode.THINKING, screen) { Outgoing.speak(request, settings.people, about, it) }
+            earlier = Earlier.recent(earlier, now())
+            ask(Mode.THINKING, screen) { Outgoing.speak(request, settings.people, about, earlier, now(), it) }
         }
     }
 
@@ -522,6 +569,25 @@ class MadadService : AccessibilityService() {
         ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED) }
     }
 
+    // --- Writing ---
+
+    /**
+     * Writes into a search or place box, but only the words that they allowed. If it does not work, the server
+     * hears that, and guides them to say or paste it themselves.
+     */
+    private fun write(label: Label?, text: String) = enter(Mode.THINKING) {
+        val written = label != null && text.isNotEmpty() && text == allowed && reader.write(label, text)
+        Log.i(TAG, if (written) "Wrote what they allowed" else "Did not write")
+        if (written) delay(SUGGESTIONS)
+        val screen = reader.read() ?: return@enter refuse()
+        ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED, written) }
+    }
+
+    /** Keeps what they asked, and later what Madad answered. */
+    private fun rememberAnswer(text: String) {
+        earlier.lastOrNull()?.answer = text
+    }
+
     // --- Photo of a paper ---
 
     /** Opens the camera, or goes back to it after a photo that was not clear. They press the button there themselves. */
@@ -564,6 +630,8 @@ class MadadService : AccessibilityService() {
             while (true) {
                 // It moves with the button when the page scrolls, and goes when the button is gone.
                 val box = reader.locate(label)
+                // Not every app says so when something opens over the thing to press.
+                if (box == null && target != null && isLooking()) lookSoon()
                 target = box
                 if (box != null) ring?.show(box) else ring?.hide()
                 arrange()
@@ -589,6 +657,8 @@ class MadadService : AccessibilityService() {
         inMoneyApp = false
         howToTake = null
         photo = null
+        offer = null
+        allowed = ""
         PaperCamera.close()
     }
 
@@ -602,6 +672,9 @@ class MadadService : AccessibilityService() {
         when (message) {
             is Incoming.Heard -> {
                 understood = true
+                earlier = Earlier.recent(earlier + Earlier(now(), message.text, lastScreen?.appName.orEmpty()), now())
+                offer?.let { allowed = if (message.allows) it.write else "" }
+                offer = null
                 howToTake = null
                 said = null
                 pointAt(null) // They want something new, so the old step no longer counts.
@@ -612,6 +685,7 @@ class MadadService : AccessibilityService() {
                 nudgesLeft = NUDGES
                 saidBack = true
                 words = message.text
+                rememberAnswer(message.text)
                 speakAside(Speech(message.text) { speaker.say(message.text, message.audio) })
                 when {
                     message.open.isNotEmpty() -> openChat(message.open)
@@ -621,7 +695,12 @@ class MadadService : AccessibilityService() {
                 }
             }
             is Incoming.Say -> {
-                val speech = Speech(message.text) { speaker.say(message.text, message.audio) }
+                offer = message.offer.takeIf { !message.done }
+                rememberAnswer(message.text)
+                // They must see exactly what would be written before they allow it.
+                val write = offer?.write.orEmpty()
+                val shown = if (write in message.text) message.text else "${message.text}\n“$write”"
+                val speech = Speech(shown) { speaker.say(message.text, message.audio) }
                 when {
                     message.done -> finish(speech, message.callHome)
                     else -> {
@@ -630,6 +709,11 @@ class MadadService : AccessibilityService() {
                         say(speech) { if (message.listen) listen(answering = true) else afterSpeaking() }
                     }
                 }
+            }
+            is Incoming.Fill -> {
+                words = message.text
+                speakAside(Speech(message.text) { speaker.say(message.text, message.audio) })
+                write(labelNumber(message.target), message.write)
             }
             is Incoming.Photo -> {
                 saidBack = true
@@ -711,6 +795,7 @@ class MadadService : AccessibilityService() {
         const val ALREADY_OPEN = 3_000L
         const val CHECK_OPEN = 400L
         const val FOLLOW = 300L
+        const val SUGGESTIONS = 1_200L // Until the app shows what it found for the words.
         const val CARD_STAYS = 5_000L
 
         const val WRITING_LINE = 64 // dp
