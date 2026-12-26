@@ -97,6 +97,50 @@ test("explains the whole message, not only the link in it", async () => {
   expect(await decide({ ...about(screen), callOnly: "" }, signal)).toMatchObject({ kind: "explain_message", target: 2 });
 });
 
+const asks = (text: string): Partial<Question> => ({ callOnly: "", turns: [{ who: "user", text }] });
+/** A message with its link as an item of its own, as the Messages app shows it. */
+const withLink = (): Screen => {
+  const screen = message("com.google.android.apps.messaging", { text: "+91 90000 00000", box: [130, 64, 600, 110], role: "text", tappable: false });
+  screen.labels.push({ ...label(`Your KYC has expired. Update now: ${LINK}`, [30, 500, 880, 640]), role: "text", tappable: false });
+  screen.labels.push(label(LINK, [30, 600, 880, 640]));
+  return screen;
+};
+
+test.each([
+  ["press its link", 3], ["press its words, where nothing happens", 2],
+])("a message they ask about is checked for fraud, even if the model wants them to %s", async (_, target) => {
+  fake.replies = [step({ target, say: "मैसेज दबाइए।" })];
+  const decision = await decide(about(withLink(), asks("क्या यह मैसेज सच है")), signal);
+  expect(decision).toMatchObject({ kind: "explain_message", target: 2, say: "" });
+  expect(fake.asked[0]).toContain("Explaining a message does not open its link");
+});
+
+test("that leaves the title, a row in a list, and a link that stands alone as they are", async () => {
+  const ask = asks("यह मैसेज क्या कह रहा है");
+  fake.replies = [step({ target: 1, say: "ऊपर देखिए।" })];
+  expect(await decide(about(withLink(), ask), signal)).toMatchObject({ kind: "step", target: 0 });
+  fake.replies = [step({ target: 1, say: "बैंक वाला मैसेज खोलिए।" })];
+  const list = message("com.google.android.apps.messaging", { text: "VM-BANKIN", more: "Dear Customer, Rs 2,500..." });
+  expect(await decide(about(list, ask), signal)).toMatchObject({ kind: "step", target: 1 });
+  fake.replies = [step({ target: 1, say: "लिंक दबाइए।" })];
+  expect(await decide(about(message("com.whatsapp"), ask), signal)).toMatchObject({ kind: "cannot_help", target: 0 });
+});
+
+test.each([
+  "इस मैसेज का लिंक खोल दो", "क्या यह लिंक खोलूँ", "इस लिंक पर क्लिक कर दो", "open the link in this message", "बैंक वाला लिंक खोलना है",
+])("a link is still refused, and not explained: %s", async (said) => {
+  fake.replies = [step({ target: 3, say: "लिंक दबाइए।" })];
+  expect(await decide(about(withLink(), asks(said)), signal)).toMatchObject({ kind: "cannot_help", target: 0 });
+  expect(fake.asked[0]).not.toContain("Explaining a message");
+});
+
+test("nothing about messages is said for a call", async () => {
+  const turns: Question["turns"] = [{ who: "user", text: "यह मैसेज क्या कह रहा है" }, { who: "user", text: "आशु को वीडियो कॉल करना है" }];
+  fake.replies = [press("Ashu")];
+  await decide(about(chat("Ashu"), { turns }), signal);
+  expect(fake.asked[0]).not.toContain("Explaining a message");
+});
+
 test("never points to a link in a message", async () => {
   fake.replies = [step({ target: 1, say: "लिंक दबाइए।" })];
   const decision = await decide(about(message("com.whatsapp"), { callOnly: "" }), signal);

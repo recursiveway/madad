@@ -3,6 +3,7 @@ import { type Named, whoFits } from "./names.ts";
 import { describeState, describeStateChanges, diagnoseSetting, resolveSettingGuide } from "./playbooks.ts";
 import type { DeviceContext, DeviceState, Label, Screen } from "./protocol.ts";
 import { askTwice, BadReply, chatJson } from "./sarvam.ts";
+import { asksAboutMessage, wantsLinkOpened } from "./sms.ts";
 
 export interface Turn {
   who: "user" | "madad";
@@ -209,6 +210,12 @@ const STUCK = `Your last step has not led anywhere yet. Look at the screen again
 - They may have done it already. A tick, a selected name or a new button is a sign of that. Then give the step that comes after it.
 - Otherwise say the same step again, in other and simpler words than before. If it is about one item, tell them that an orange ring is drawn around it: "जहाँ नारंगी घेरा बना है, वहाँ एक बार उँगली से दबाइए।"`;
 
+/** Only said when they ask about a message, so that nothing changes for calls. */
+const ABOUT_MESSAGE = `If they want to know what a message says, or whether it is true, look first whether it is open:
+- In a list of chats or messages, each row has the name of a sender, and after "also shows" only the start of the last message. That is a preview, and the rest may be the dangerous part. The step is to press the row of that sender, to open it.
+- In an open chat, the words of the message are an item of their own. Then there is nothing to press: use "explain_message", with the number of the item that has all of them as "target".
+- A link in the message changes nothing about that. Explaining a message does not open its link, and the other part of you warns them about it. So do not use "cannot_help" because of the link.`;
+
 const notTheirChat = (name: string, title: string) =>
   `This screen belongs to ${clean(title)}. It is not ${clean(name)}'s own chat, so a call from here would be wrong.`;
 
@@ -309,6 +316,7 @@ function buildPrompt(question: Question, extra: string): string {
     scrolling(screen),
     screen.screenshot ? "The picture shows the same screen." : "There is no picture this time.",
     goal ? `What they want now: ${clean(goal)}` : "The last thing they said is what they want now.",
+    isAboutMessage(question) ? ABOUT_MESSAGE : "",
     aboutDevice(question),
     settingGuide(question),
     opened ? aboutOpened(opened) : "",
@@ -371,11 +379,24 @@ export function reachesSomebodyElse({ screen, people, callOnly, opened }: Questi
 
 /** A web address in a message may come from a cheat, so no step ever points to one. In a browser it is normal. */
 const LINK = /https?:\/\/|\bwww\.|\b[a-z0-9-]+\.[a-z]{2,}\/\S/i;
+const ONLY_A_LINK = /^\S+$/;
 const BROWSER = /chrome|browser|firefox|opera|\.emmx$/i;
 
 /** The number of the Back button at the top, or 0. "Go back" is easier to follow with a ring around it. */
 const backButton = ({ labels }: Screen) =>
   labels.findIndex(({ text, box, tappable }) => tappable && box[3] < 200 && /^(back|navigate up|वापस जाएं)$/i.test(text)) + 1;
+
+/** True while they want to know what a message says, or whether it is true. Not when they want its link opened. */
+function isAboutMessage({ turns, callOnly }: Question): boolean {
+  const said = turns.filter(({ who }) => who === "user").map(({ text }) => text);
+  return !callOnly && said.some(asksAboutMessage) && !said.some(wantsLinkOpened);
+}
+
+/** The number of the whole message that [item] is or belongs to, or 0. A link is often an item of its own. */
+function wholeMessage(item: Label, { labels }: Screen): number {
+  const whole = labels.findIndex(({ text }) => text.length > item.text.length && text.includes(item.text));
+  return (whole >= 0 ? whole : labels.indexOf(item)) + 1;
+}
 
 const opensLink = (item: Label | undefined, { app }: Screen) =>
   Boolean(item && item.role !== "input" && LINK.test(item.text) && !BROWSER.test(app));
@@ -438,17 +459,25 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
   if (decision.kind === "step" && decision.action === "back") decision.target ||= backButton(screen);
   if (item?.tappable && presses && CALL_BUTTON.test(item.text)) decision.startsCall = true;
 
+  // They ask about a message, and the model wants them to press its link, or words that nothing happens to when they are
+  // pressed. Then those words are the message, and the fraud check must see it.
+  const isWords = item?.role === "text" && !item.tappable && !topOf(screen).includes(item.text);
+  if (decision.kind === "step" && presses && item && isAboutMessage(question) && (isWords || opensLink(item, screen))) {
+    const target = wholeMessage(item, screen);
+    if (!ONLY_A_LINK.test(screen.labels[target - 1]!.text.trim())) {
+      console.log("  that is the message they ask about, so explaining it");
+      return { ...decision, kind: "explain_message", action: "other", target, startsCall: false, say: "" };
+    }
+  }
+
   if (decision.kind === "step" && presses && opensLink(item, screen)) {
     console.log("  that is a link, so refusing");
     const say = "मैसेज का लिंक मत खोलिए, यह धोखा हो सकता है। पहले घर में किसी से पूछिए।";
     return { ...decision, kind: "cannot_help", action: "other", target: 0, startsCall: false, say };
   }
 
-  // A link in a message is often an item of its own. The whole message is what must be explained and checked.
-  if (decision.kind === "explain_message" && item && LINK.test(item.text)) {
-    const whole = screen.labels.findIndex(({ text }) => text.length > item.text.length && text.includes(item.text));
-    if (whole >= 0) decision.target = whole + 1;
-  }
+  // The whole message is what must be explained and checked, and not only its link.
+  if (decision.kind === "explain_message" && item && LINK.test(item.text)) decision.target = wholeMessage(item, screen);
 
   // A message can only be explained if we know which one it is.
   if (decision.kind === "explain_message" && !decision.target) {

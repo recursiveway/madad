@@ -3,6 +3,7 @@ import { type Named, whoFits, withoutDots } from "./names.ts";
 import { isSettingTopic, matchInstalledApp, resolveSettingGuide, SETTING_TOPICS, type SettingTopic } from "./playbooks.ts";
 import type { DeviceContext } from "./protocol.ts";
 import { askTwice, BadReply, chatJson } from "./sarvam.ts";
+import { asksAboutMessage } from "./sms.ts";
 import type { Turn } from "./steps.ts";
 
 export interface Request {
@@ -82,22 +83,8 @@ const PAPER_WORD = new RegExp(
 );
 const saysPaper = (text: string) => PAPER_WORD.test(withoutDots(text));
 
-const word = (words: string) => new RegExp(`(?<![\\p{L}\\p{M}])(?:${words})(?![\\p{L}\\p{M}])`, "iu");
-/**
- * "इस मैसेज में लिखा है स्टोरेज भर गया, सच है?" is about the message, and not about the storage. Opening anything would take
- * the message away, and with it the fraud check. Written without the dots under letters.
- */
-const MESSAGE = word("मैसेज|मेसेज|मैसेजेस|संदेश|एसएमएस|लिंक|messages?|sms|link");
-const ASKS_ABOUT_IT = word(
-  "यह|ये|यहां|इस|इसे|इसका|इसकी|इसके|इसमें|क्या|मतलब|सच|सच्चा|असली|नकली|सही|धोखा|फ्रॉड|फर्जी|पढ|पढो|पढना|पढकर|समझ|समझा|समझाओ|समझना|this|what|true|real|fake|fraud|scam|read|mean|means",
-);
 /** "कैमरा उल्टा हो गया" is said in a video call. The model took it for a wish to open the camera, which would leave the call. */
 const FLIPPED = /उल्ट|उलट|पलट|घूम|घुम|सीधा|सीधी|\b(?:flip|revers|upside|switch|turn(?:ed)? around)/iu;
-
-function asksAboutMessage(text: string): boolean {
-  const bare = withoutDots(text).normalize("NFC");
-  return MESSAGE.test(bare) && ASKS_ABOUT_IT.test(bare);
-}
 
 interface Reply {
   only_going_on: boolean;
@@ -156,7 +143,8 @@ export async function understand(turns: Turn[], people: Named[], signal: AbortSi
   const who = saved || raw.who.trim();
   const isCall = raw.call !== "none" && who !== "";
   const aboutPaper = raw.is_about_paper === true && !isCall && turns.some(({ who, text }) => who === "user" && saysPaper(text));
-  // Calls, chats, papers and messages come first, and work as if there were no settings.
+  // Calls, chats, papers and messages come first, and work as if there were no settings. "इस मैसेज में लिखा है स्टोरेज भर गया,
+  // सच है?" is about the message: opening the storage would take it away, and with it the fraud check.
   const lastWords = turns.findLast(({ who }) => who === "user")?.text ?? "";
   const isOther = raw.call !== "none" || raw.is_about_person || aboutPaper || asksAboutMessage(lastWords);
   const setting = !isOther && isSettingTopic(raw.setting) ? raw.setting : "";
