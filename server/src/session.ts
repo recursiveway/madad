@@ -1,11 +1,11 @@
 import { type Named, withoutDots } from "./names.ts";
 import { explainPaper, readPaper } from "./paper.ts";
-import type { ClientMessage, Label, Screen, ServerMessage } from "./protocol.ts";
+import type { ClientMessage, DeviceContext, DeviceState, Label, Screen, ServerMessage } from "./protocol.ts";
 import { record } from "./recordings.ts";
-import { understand } from "./request.ts";
+import { type Request, understand } from "./request.ts";
 import { synthesize, transcribe } from "./sarvam.ts";
 import { explainMessage } from "./sms.ts";
-import { type Decision, decide, type Question, titlesOf, topOf, type Turn } from "./steps.ts";
+import { type Decision, decide, isInCall, type Question, titlesOf, topOf, type Turn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
 const MAX_TURNS = 24;
@@ -72,9 +72,35 @@ function sameItem(a: Label | undefined, b: Label | undefined): boolean {
   return a.text !== "" || a.box.every((edge, i) => Math.abs(edge - b.box[i]!) < 40);
 }
 
+/** Some sliders have their value in their name, such as "Brightness, 50%". See isSameName in ScreenReader.kt. */
+const withoutValue = (text: string) => text.replace(/[\d.,%\s]+/g, "");
+
+const distance = (a: Label, b: Label) => Math.max(...a.box.map((edge, i) => Math.abs(edge - b.box[i]!)));
+
+/** The same slider on another screen, also when its name has changed with its value. */
+function sameSlider(slider: Label, { labels }: Screen): Label | undefined {
+  const same = labels.find((label) => sameItem(label, slider));
+  if (same) return same;
+  const name = withoutValue(slider.text);
+  return labels
+    .filter((label) => label.role === "slider" && slider.role === "slider" && withoutValue(label.text) === name)
+    // "SIM 1, 50%" and "SIM 2, 50%" differ only in numbers too, so the place decides. With no name left, it must fit well.
+    .sort((a, b) => distance(a, slider) - distance(b, slider))
+    .find((label) => name !== "" || distance(label, slider) < 40);
+}
+
+/** How [slider] was set on another screen, if that was different: then they dragged it. */
+function otherwise(slider: Label | undefined, screen: Screen): Label | undefined {
+  const other = slider && sameSlider(slider, screen);
+  const isMoved = other && (other.range?.[2] !== slider.range?.[2] || (other.state ?? "") !== (slider.state ?? "") || other.text !== slider.text);
+  return isMoved ? other : undefined;
+}
+
 /** The model words one step differently each time, so a new sentence does not mean a new step. */
 function isRepeat(last: Step, next: Step): boolean {
   if (!samePage(last.screen, next.screen)) return false;
+  // "A little more" is news after they moved it a bit, even in the same words.
+  if (next.decision.action === "slide" && otherwise(itemOf(next), last.screen)) return false;
   if (last.decision.say === next.decision.say) return true;
   if (last.decision.kind !== next.decision.kind || last.decision.action !== next.decision.action) return false;
   // One swipe is often followed by another, so after a real one the next is spoken again.
@@ -97,6 +123,16 @@ export class Session {
   /** Whose chat the phone was told to open, and the top of the screen before that. Until the new screen arrives. */
   private opening: { name: string; before: string[] } | null = null;
   private opened: Question["opened"];
+  /** Which phone it is, how it was set when they asked, and how it is now. */
+  private device: DeviceContext | undefined;
+  private initialState: DeviceState | undefined;
+  private latestState: DeviceState | undefined;
+  /** Which setting this is about, or "", and the app that showed its page after the phone opened it. */
+  private setting = "";
+  private settingApp = "";
+  /** The screen before the phone was told to open a page of the settings or an app. Until the new screen arrives. */
+  private leaving: Screen | null = null;
+  private didNotOpen = false;
   private lastStep: Step | null = null;
   private lastSaidAt = 0;
   /** True after the screen changed but the step did not, and Madad stayed quiet about it. */
@@ -127,12 +163,15 @@ export class Session {
     try {
       if (message.type === "speak") {
         this.people = message.names.map((name) => ({ name, alsoCalled: message.alsoCalled?.[name] ?? [] }));
+        this.device = message.device;
+        this.latestState = message.device?.state;
         await this.hear(message.audio, message.openable, message.screen, work.signal);
       } else if (this.turns.length === 0) {
         this.send({ type: "error", reason: "forgotten" });
       } else if (message.type === "photo") {
         await this.readPhoto(message.photo, work.signal);
       } else {
+        this.latestState = message.deviceState ?? this.latestState;
         await this.look(message.screen, message.why, work.signal);
       }
     } catch (error) {
@@ -164,10 +203,13 @@ export class Session {
     this.send({ type: "heard", text });
     this.remember({ who: "user", text });
     this.opening = null;
+    this.leaving = null;
+    this.didNotOpen = false;
     this.lastStep = null; // They spoke, so they get an answer even if it is the same step again.
 
-    const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal);
+    const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal, this.device);
     signal.throwIfAborted();
+    const { openSetting, openApp } = this.stillToOpen(request, screen);
     // If they want something else instead, such as a call, then this is no longer about the paper.
     const stillPaper = this.aboutPaper && (request.aboutPaper || !request.isNew);
     if (stillPaper && ENOUGH.test(withoutDots(text))) return this.say(PAPER_LEFT, { done: true }, signal);
@@ -177,6 +219,11 @@ export class Session {
       this.opened = undefined;
       this.aboutPaper = request.aboutPaper;
       this.badPhotos = 0;
+      // In a call, "the sound is too low" is about the call. The way through the settings would lead out of it.
+      const setting = isInCall(screen) ? "" : request.setting;
+      if (setting !== this.setting) this.settingApp = ""; // That was the page of another setting.
+      this.setting = setting;
+      this.initialState = this.latestState;
     }
     // The camera closed when they pressed the button, so it opens again even if they only said "आगे".
     if (this.aboutPaper) return this.askForPhoto(TAKE_PHOTO, signal);
@@ -189,13 +236,25 @@ export class Session {
     if (request.chatWith) {
       this.opening = { name: request.chatWith, before: topOf(screen) };
       // The phone opens the chat and then sends it, so there is nothing to choose on this screen.
-      return this.sayBack(request.say, request.chatWith, signal);
+      return this.sayBack(request.say, { open: request.chatWith }, signal);
+    }
+    if (openSetting || openApp) {
+      this.leaving = screen;
+      return this.sayBack(request.say, { openSetting, openApp }, signal);
     }
     // The first step is chosen while they hear what was understood, so there is no silence in between.
     const next = this.choose(screen, false, false, signal);
     next.catch(() => {}); // It is awaited below. This only stops a warning if the voice fails first.
-    await this.sayBack(request.say, "", signal);
+    await this.sayBack(request.say, {}, signal);
     await this.act(await next, screen, "changed", signal);
+  }
+
+  /** What the phone should open for this, unless that is on the screen already or would take them out of a call. */
+  private stillToOpen({ setting, openSetting, openApp }: Request, screen: Screen): Pick<Request, "openSetting" | "openApp"> {
+    // "और बड़ा" on the page with the slider must not lead them away from it.
+    const isThere = setting !== "" && setting === this.setting && screen.app === this.settingApp;
+    if (isThere || isInCall(screen) || openApp === screen.app) return { openSetting: "", openApp: "" };
+    return { openSetting, openApp };
   }
 
   private async askForPhoto(say: string, signal: AbortSignal) {
@@ -224,15 +283,31 @@ export class Session {
       this.opened = { name, appeared: topOf(screen).filter((text) => !before.includes(text)) };
       this.opening = null;
     }
+    this.didNotOpen = this.leaving !== null && sameView(this.leaving, screen);
+    if (this.leaving) {
+      this.settingApp = this.didNotOpen ? "" : screen.app;
+      this.leaving = null;
+    }
     const goingNowhere = this.stayedQuiet && Date.now() - this.lastSaidAt > SAY_AGAIN_AFTER_MS;
     const stuck = why === "stuck" || (why === "changed" && goingNowhere);
     const decision = await this.choose(screen, true, stuck, signal);
     await this.act(decision, screen, stuck ? "stuck" : "changed", signal);
   }
 
+  /** The slider of the last step, if they have moved it since. */
+  private movedSlider(screen: Screen): Question["moved"] {
+    const last = this.lastStep;
+    const before = last?.decision.action === "slide" ? itemOf(last) : undefined;
+    const slider = otherwise(before, screen);
+    return before && slider && { slider, before };
+  }
+
   private async choose(screen: Screen, mayWait: boolean, stuck: boolean, signal: AbortSignal) {
-    const { turns, people, goal, callOnly, opened } = this;
-    const question: Question = { turns: [...turns], screen, people, goal, callOnly, opened, mayWait, stuck };
+    const { turns, people, goal, callOnly, opened, device, initialState, latestState: deviceState, setting, didNotOpen } = this;
+    const question: Question = {
+      turns: [...turns], screen, people, goal, callOnly, opened, mayWait, stuck,
+      device, deviceState, initialState, setting, didNotOpen, moved: this.movedSlider(screen),
+    };
     const decision = await decide(question, signal);
     signal.throwIfAborted();
     record(question, decision);
@@ -276,9 +351,10 @@ export class Session {
     }
   }
 
-  private async sayBack(text: string, open: string, signal: AbortSignal) {
+  /** At most one of the three is set. See ServerMessage. */
+  private async sayBack(text: string, { open = "", openSetting = "", openApp = "" }, signal: AbortSignal) {
     const audio = await this.voice(text, signal);
-    this.send({ type: "understood", say: text, audio, open });
+    this.send({ type: "understood", say: text, audio, open, ...(openSetting && { openSetting }), ...(openApp && { openApp }) });
   }
 
   private async say(
@@ -316,6 +392,10 @@ export class Session {
     this.badPhotos = 0;
     this.opening = null;
     this.opened = undefined;
+    this.device = this.initialState = this.latestState = undefined;
+    this.setting = this.settingApp = "";
+    this.leaving = null;
+    this.didNotOpen = false;
     this.lastStep = null;
     this.stayedQuiet = false;
   }

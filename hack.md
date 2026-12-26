@@ -28,6 +28,7 @@ They don't need to type, use menus or read English. A family member sets it up o
 - **English bank messages:** Madad explains the SMS in simple Hindi.
 - **Fraud messages:** Madad warns them and offers to phone the family.
 - **Papers:** they take a photo of a bill or a letter, and Madad says what it is about.
+- **The phone itself:** "akshar bade karo" or "ghanti nahi bajti". Madad opens the right page of the settings, says which slider or switch to move, and sees when it has changed. If Do Not Disturb is why the phone does not ring, it says so.
 
 ## The fraud check with Sarvam Prism
 
@@ -63,10 +64,11 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 
 - Madad never presses anything itself. The grandparent always does the tapping, and the ring lets the tap through.
 - It never changes a setting of the phone. It only reads them, and the grandparent moves the switch or the slider.
-- It opens only three kinds of things by itself:
+- It opens only three kinds of things by itself, and only one of them for each request:
   - The WhatsApp chat of a person whose number the family saved. Plain code matches the spoken name to the saved one, not a model. If two people fit, it asks which one. It cannot call or send anything there.
   - A page of the phone's settings, such as "Display". The phone has a fixed list of these pages, and the server can only name one of them. Pages for the screen lock, passwords or erasing the phone are not in it.
   - An app that is on the phone, but not a banking or UPI app. The phone checks this itself, by a list of names, so a new or unusual one can be missed.
+- It opens no settings and no app while the screen shows a hang-up button, or when they ask what a message says. That would lead them out of the call, or take the message away before the fraud check. Plain code checks both.
 - If they press "Ashu ko phone karen" on the card, it opens the phone's calling app with the number filled in. They press the call button there themselves.
 - It listens only after a press, and after a question that it asked itself. A beep and a red button show it.
 - It makes the phone louder for a task if it is too quiet, and puts the volume back afterwards.
@@ -122,8 +124,8 @@ Bun backend      holds the Sarvam API key
       |
 Sarvam           hears, understands, decides the next step, speaks it
       |
-Android app      opens the person's chat if their number is saved, plays the step,
-                 draws the ring, then waits for the screen to change
+Android app      opens the person's chat, the page of the settings or the app, plays the
+                 step, draws the ring, then waits for the screen or a setting to change
 ```
 
 ## Before production

@@ -3,6 +3,7 @@ FROM oven/bun:1-alpine
 WORKDIR /app
 COPY package.json ./
 COPY src ./src
+COPY playbooks ./playbooks
 ENV NODE_ENV=production
 USER bun
 EXPOSE 3000

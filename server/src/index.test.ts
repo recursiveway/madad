@@ -112,3 +112,17 @@ test("goes on with the task when the phone comes back", async () => {
   await third.until("error");
   expect(third.got[0]).toMatchObject({ reason: "forgotten" });
 });
+
+test("takes a phone and its state for trying with curl, and any part of them can be missing", async () => {
+  const post = (path: string, body: object) => fetch(`http://${address}/api/${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+  fake.replies = [request({ call: "none", who: "", is_about_person: false, setting: "font_size" })];
+  const understood = await post("understand", { request: "अक्षर बड़े करो", device: { availableSettings: ["display"] } });
+  expect(await understood.json()).toMatchObject({ setting: "font_size", openSetting: "display", openApp: "" });
+
+  fake.replies = [step({ target: 1 })];
+  const about = { setting: "font_size", device: { info: { osSkin: "oneui" } }, initialState: { fontScale: 1 }, deviceState: { fontScale: 1.3 } };
+  expect((await post("step", { request: "अक्षर बड़े करो", screen, ...about })).status).toBe(200);
+  for (const text of ["Font size and style", "fontScale changed from 1.0 to 1.3"]) expect(fake.asked.at(-1)).toContain(text);
+  expect(fake.asked.at(-1)).not.toMatch(/undefined|NaN/);
+  expect((await post("step", { request: "अक्षर बड़े करो", screen, setting: "screen_lock" })).status).toBe(400);
+});

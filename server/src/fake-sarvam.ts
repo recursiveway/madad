@@ -69,7 +69,8 @@ export function resetFake(): void {
 
 /** What the model says about a request. */
 export const request = (changes: object = {}) => ({
-  only_going_on: false, goal: "Video call Ashu", call: "video", who: "आशु", is_group: false, is_about_person: true, is_about_paper: false, say: "ठीक है।",
+  only_going_on: false, goal: "Video call Ashu", call: "video", who: "आशु", is_group: false, is_about_person: true, is_about_paper: false,
+  setting: "", app_name: "", say: "ठीक है।",
   ...changes,
 });
 

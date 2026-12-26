@@ -1,5 +1,7 @@
 import { config } from "./config.ts";
 import { type Named, whoFits, withoutDots } from "./names.ts";
+import { isSettingTopic, matchInstalledApp, resolveSettingGuide, SETTING_TOPICS, type SettingTopic } from "./playbooks.ts";
+import type { DeviceContext } from "./protocol.ts";
 import { askTwice, BadReply, chatJson } from "./sarvam.ts";
 import type { Turn } from "./steps.ts";
 
@@ -16,6 +18,12 @@ export interface Request {
   askWhich: string[];
   /** True if this is about a paper in their hand. Then a photo of it is needed, and no step on the screen. */
   aboutPaper: boolean;
+  /** Which setting of the phone this is about, or "". */
+  setting: SettingTopic | "";
+  /** The page of the settings that the phone can open for it, or "". At most one of chatWith, openSetting and openApp is set. */
+  openSetting: string;
+  /** The package name of an app on the phone that they want, or "". */
+  openApp: string;
   /** Says back what was understood, in Hindi. Empty when there is nothing new. */
   say: string;
 }
@@ -30,6 +38,12 @@ Reply with JSON:
 - "is_group": true only if they clearly want a whole group, such as "पूरी फ़ैमिली को" or "ग्रुप में".
 - "is_about_person": true if the task is to call, message, or read the messages of "who". False for a group and for everything else.
 - "is_about_paper": true if they want to know what a real paper says, one that they hold or that came to their home, such as "यह कागज़ क्या कह रहा है", "चिट्ठी पढ़ दो", "पर्ची में क्या लिखा है" or "बिजली का बिल आया है, कितना है". A bill, a letter, a notice, a card, a form or a prescription is a paper, unless they say that it is on the phone. False for a message, an SMS, WhatsApp, a photo or anything else on the phone's screen. False too if they want to send or pay something, and not to know what it says.
+- "setting": the setting of the phone that this is about. Always choose one when they want something of the phone switched on or off, or made bigger, smaller, louder, quieter, brighter or darker: "ब्लूटूथ बंद कर दो" is "bluetooth", "हॉटस्पॉट चालू करो" is "hotspot", "टॉर्च जला दो" is "torch", "काली स्क्रीन कर दो" is "dark_mode". Often they only tell you the trouble:
+  - The phone does not ring, or too quietly: "ring_volume". It only shakes: "silent_or_vibrate". Another tune: "ringtone". Videos, songs or YouTube are too quiet or too loud: "media_volume".
+  - The text is too small: "font_size". Everything on the screen is too small: "display_size". The screen is too dark or too bright: "brightness". It turns off too soon: "screen_timeout".
+  - The battery empties quickly: "battery_saver". The phone is full: "storage". To be woken or reminded at a time: "alarms". Do not ring at night: "dnd". No internet: "wifi", or "mobile_data" if they say so. The phone in another language: "language". The clock is wrong: "date_time".
+  - It is "none" for calling or messaging somebody, for a message or a paper, and for trouble in a call that is running, such as "कैमरा उल्टा हो गया" or "उनकी आवाज़ नहीं आ रही".
+- "app_name": the app that they clearly want to open or use, in English as it is called on the phone, such as "YouTube", "Camera" or "Clock". It is "Gallery" if they want to look at their photos. It is "" if they mean no certain app, if something in an app went wrong, such as "कैमरा उल्टा हो गया", if they want to call or message a person, and if they ask about something that is on the screen already, such as "यह मैसेज क्या है".
 - "say": one short Hindi sentence in Devanagari script, at most 8 words, that says back what you will now do together, such as "कैमरा सीधा करते हैं।" or "यह मैसेज समझते हैं।". No question, and no instructions.`;
 
 const SCHEMA = {
@@ -44,9 +58,12 @@ const SCHEMA = {
       is_group: { type: "boolean" },
       is_about_person: { type: "boolean" },
       is_about_paper: { type: "boolean" },
+      // With "" in place of "none", the model left it empty for some wishes that name the setting, such as "टॉर्च जला दो".
+      setting: { type: "string", enum: [...SETTING_TOPICS, "none"] },
+      app_name: { type: "string" },
       say: { type: "string" },
     },
-    required: ["only_going_on", "goal", "call", "who", "is_group", "is_about_person", "is_about_paper", "say"],
+    required: ["only_going_on", "goal", "call", "who", "is_group", "is_about_person", "is_about_paper", "setting", "app_name", "say"],
     additionalProperties: false,
   },
 };
@@ -65,6 +82,23 @@ const PAPER_WORD = new RegExp(
 );
 const saysPaper = (text: string) => PAPER_WORD.test(withoutDots(text));
 
+const word = (words: string) => new RegExp(`(?<![\\p{L}\\p{M}])(?:${words})(?![\\p{L}\\p{M}])`, "iu");
+/**
+ * "इस मैसेज में लिखा है स्टोरेज भर गया, सच है?" is about the message, and not about the storage. Opening anything would take
+ * the message away, and with it the fraud check. Written without the dots under letters.
+ */
+const MESSAGE = word("मैसेज|मेसेज|मैसेजेस|संदेश|एसएमएस|लिंक|messages?|sms|link");
+const ASKS_ABOUT_IT = word(
+  "यह|ये|यहां|इस|इसे|इसका|इसकी|इसके|इसमें|क्या|मतलब|सच|सच्चा|असली|नकली|सही|धोखा|फ्रॉड|फर्जी|पढ|पढो|पढना|पढकर|समझ|समझा|समझाओ|समझना|this|what|true|real|fake|fraud|scam|read|mean|means",
+);
+/** "कैमरा उल्टा हो गया" is said in a video call. The model took it for a wish to open the camera, which would leave the call. */
+const FLIPPED = /उल्ट|उलट|पलट|घूम|घुम|सीधा|सीधी|\b(?:flip|revers|upside|switch|turn(?:ed)? around)/iu;
+
+function asksAboutMessage(text: string): boolean {
+  const bare = withoutDots(text).normalize("NFC");
+  return MESSAGE.test(bare) && ASKS_ABOUT_IT.test(bare);
+}
+
 interface Reply {
   only_going_on: boolean;
   goal: string;
@@ -73,11 +107,29 @@ interface Reply {
   is_group: boolean;
   is_about_person: boolean;
   is_about_paper: boolean;
+  setting?: string;
+  app_name?: string;
   say: string;
 }
 
+/**
+ * What the phone can open by itself for this: one page of its settings, or one app. The model says only what they
+ * want, and plain code finds it among what this phone has.
+ */
+function whatToOpen(setting: SettingTopic | "", appName: string, device: DeviceContext | undefined): { openSetting: string; openApp: string } {
+  if (!device) return { openSetting: "", openApp: "" };
+  if (!setting) return { openSetting: "", openApp: matchInstalledApp(appName, device.installedApps) };
+  // While Do Not Disturb is on, the sliders for the ringing are grey. It is turned off in the quick settings, which are
+  // there on every screen. The volume cannot tell whether that is the only cause: until then the phone reports 0.
+  if (device.state?.dndOn && (setting === "ring_volume" || setting === "silent_or_vibrate")) return { openSetting: "", openApp: "" };
+  const openSetting = resolveSettingGuide(setting, device)?.openSetting ?? "";
+  // Some clock apps do not let others open their list of alarms, but the app itself can be opened.
+  const openApp = setting === "alarms" && !openSetting ? matchInstalledApp("Clock", device.installedApps) : "";
+  return { openSetting, openApp };
+}
+
 /** Runs once after they speak. It needs only their words, so it is quick and does not wait for the screen. */
-export async function understand(turns: Turn[], people: Named[], signal: AbortSignal): Promise<Request> {
+export async function understand(turns: Turn[], people: Named[], signal: AbortSignal, device?: DeviceContext): Promise<Request> {
   const talk = turns.map((t) => `${t.who === "user" ? "Them" : "Helper"}: ${t.text}`).join("\n");
   const raw = await askTwice(async () => {
     const reply = (await chatJson({
@@ -103,16 +155,27 @@ export async function understand(turns: Turn[], people: Named[], signal: AbortSi
   const different = [...new Set(fitting)];
   const who = saved || raw.who.trim();
   const isCall = raw.call !== "none" && who !== "";
+  const aboutPaper = raw.is_about_paper === true && !isCall && turns.some(({ who, text }) => who === "user" && saysPaper(text));
+  // Calls, chats, papers and messages come first, and work as if there were no settings.
+  const lastWords = turns.findLast(({ who }) => who === "user")?.text ?? "";
+  const isOther = raw.call !== "none" || raw.is_about_person || aboutPaper || asksAboutMessage(lastWords);
+  const setting = !isOther && isSettingTopic(raw.setting) ? raw.setting : "";
+  const wanted = !isOther && typeof raw.app_name === "string" ? raw.app_name : "";
+  const appName = /camera|कैमरा/i.test(wanted) && FLIPPED.test(lastWords) ? "" : wanted;
+  const { openSetting, openApp } = isNew ? whatToOpen(setting, appName, device) : { openSetting: "", openApp: "" };
   const request: Request = {
     isNew,
     goal: raw.goal.trim(),
     callOnly: isCall && !raw.is_group ? who : "",
     chatWith: isNew ? saved : "",
     askWhich: isNew && different.length > 1 ? different : [],
-    aboutPaper: raw.is_about_paper === true && !isCall && turns.some(({ who, text }) => who === "user" && saysPaper(text)),
+    aboutPaper,
+    setting,
+    openSetting,
+    openApp,
     // Calls are worded here, so that the name and the kind of call are always both in it.
-    say: !isNew ? "" : isCall ? `${who} को ${raw.call === "video" ? "वीडियो" : "वॉइस"} कॉल करते हैं।` : raw.say.trim(),
+    say: !isNew ? "" : isCall ? `${who} को ${raw.call === "video" ? "वीडियो" : "वॉइस"} कॉल करते हैं।` : raw.say.trim() || (openSetting || openApp ? "ठीक है, खोलते हैं।" : ""),
   };
-  console.log(`  understood: ${request.isNew ? "" : "(same task) "}${request.goal}${request.chatWith ? " [open chat]" : ""}${request.aboutPaper ? " [paper]" : ""}${request.askWhich.length ? " [ask which]" : ""}`);
+  console.log(`  understood: ${request.isNew ? "" : "(same task) "}${request.goal}${request.chatWith ? " [open chat]" : ""}${request.aboutPaper ? " [paper]" : ""}${setting ? ` [${setting}]` : ""}${openSetting || openApp ? ` [open ${openSetting || openApp}]` : ""}${request.askWhich.length ? " [ask which]" : ""}`);
   return request;
 }

@@ -70,6 +70,12 @@ async function send<T>(
   }
 }
 
+/** What people say about their phone. The words on screen are English, and the rest is easily misheard. */
+const PHONE_WORDS = [
+  "Settings", "Brightness", "Font", "Text size", "Ringtone", "Volume", "Silent", "Wi-Fi", "Hotspot", "Bluetooth",
+  "Alarm", "YouTube", "Camera", "Gallery", "अक्षर", "आवाज़", "घंटी", "रोशनी", "सेटिंग्स",
+];
+
 /** Speech to text. The REST endpoint takes up to 30 seconds of audio. */
 export async function transcribe(wav: Uint8Array<ArrayBuffer>, names: string[], signal: AbortSignal): Promise<string> {
   const form = new FormData();
@@ -78,10 +84,10 @@ export async function transcribe(wav: Uint8Array<ArrayBuffer>, names: string[], 
   // codemix keeps English words such as "video call" in English, matching the labels on screen.
   form.set("mode", "codemix");
   form.set("language_code", "hi-IN");
-  // Family names are what the model is most likely to mishear.
+  // Family names are what the model is most likely to mishear, so they come first. There is room for 50.
   // Names come from the phone's contacts. Sarvam rejects the whole request for a comma in one, or if one comes twice.
   const plain = (name: string) => name.replace(/[^\p{L}\p{M}\p{N}.'-]+/gu, " ").trim();
-  const terms = ["WhatsApp", ...names].map(plain).filter((term) => term && term.length <= 64);
+  const terms = ["WhatsApp", ...names, ...PHONE_WORDS].map(plain).filter((term) => term && term.length <= 64);
   const keyterms = [...new Map(terms.map((term) => [term.toLowerCase(), term])).values()];
   form.set("keyterms", JSON.stringify(keyterms.slice(0, 50)));
 

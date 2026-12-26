@@ -36,6 +36,10 @@ curl 'localhost:3000/api/stt?names=Ashu,Priya' --data-binary @voice.wav
 curl localhost:3000/api/understand -H 'Content-Type: application/json' \
   -d '{"request":"पोते को कॉल करना है","openable":["Priya","Ashu"],"alsoCalled":{"Ashu":["पोता"]}}'
 
+# Something about the phone itself. "device" says which phone it is, what it can open, and how it is set.
+curl localhost:3000/api/understand -H 'Content-Type: application/json' \
+  -d '{"request":"फ़ोन की घंटी नहीं बजती","device":{"info":{"osSkin":"oneui"},"availableSettings":["sound","display"]}}'
+
 # Next step, from labels alone (Sarvam 105B on Token Factory).
 # "box" is left, top, right, bottom, from 0 to 1000 across and down the screen.
 curl localhost:3000/api/step -H 'Content-Type: application/json' -d '{
@@ -65,9 +69,17 @@ curl localhost:3000/api/explain-sms -H 'Content-Type: application/json' \
 curl localhost:3000/api/read-paper --data-binary @evals/papers/electricity-bill.jpg
 ```
 
-In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. Plain code checks the button's name and the chat's title for this too, whatever the model says. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list. The app sends more than this example, such as the place of a slider and how the phone is set. All of it is in [protocol.ts](server/src/protocol.ts).
+In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. Plain code checks the button's name and the chat's title for this too, whatever the model says. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list. The app sends more than this example, such as the place of a slider and how the phone is set. All of it is in [protocol.ts](server/src/protocol.ts). `/api/step` takes `device`, `deviceState`, `initialState` and `setting` too.
 
 With a `"screenshot": "<base64 JPEG>"` inside `screen`, Gemma 4 decides instead, which is what the app does at every step. The app draws a box and a number on each tappable label in that picture first (see `numbered` in `ScreenReader.kt`).
+
+## Where the settings are on each phone
+
+`server/playbooks/base.json` says where Samsung, Xiaomi, Oppo, Vivo, Nothing and all other phones keep each setting. The format is in `server/src/playbooks.ts`. The model gets it as a hint, together with how the phone is really set, and still goes by the screen.
+
+**Most of these paths were never tried on a real phone.** The stock Android ones were compared with an Android 17 emulator. The others come from support pages and general knowledge, and names change between versions. If Madad sends somebody the wrong way in the settings, correct the path there.
+
+To add the exact menu of one phone, put a file in `server/playbooks/crawled/` in the same format, with its `manufacturer`, `model`, `sdkInt` and `locale`. It is used before `base.json` for that phone. Restart the server after a change.
 
 ## Tests
 
