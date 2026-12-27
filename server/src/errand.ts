@@ -50,7 +50,7 @@ Reply with JSON:
 - "app_name": the app in which the words are needed, in English as it is called on the phone, such as "Rapido", "Google Maps" or "YouTube". It is never the app with the message. "" if they mean no certain app.
 - "words": the words to enter there, as they said them, without the rest of the sentence. A place is written in English letters, as on a map, such as "Lal Qila". "" if they did not say them, or if there is nothing to enter. Never make anything up.
   "वहाँ", "उसी पते पर" or "that address" are no words to enter: take the place itself from the earlier requests, or if it came in a message, "words" is "" and "in_message" is true.
-- "in_message": true only if what must be entered, such as an address, is in a message that they got, and they did not say it themselves: "जो address आया है", "Neha ने जो पता भेजा है".
+- "in_message": true ONLY if what must be entered into ANOTHER app (such as an address for Rapido or Maps) is in a message that they got, and they did not say it themselves: "जो address आया है", "Neha ने जो पता भेजा है". ALWAYS false if they simply want to open, view, read, or reply to someone's messages in an app (such as "Instagram पे शुभम ने जो messages भेजे थे वो खोलो" or "WhatsApp पे नेहा के मैसेज दिखाओ") — opening messages is NOT an errand to enter words into another app.
 - "message_app": the app with that message, such as "WhatsApp" or "Messages", if they said it or if the earlier requests show it. Otherwise "".
 - "wants_to_copy": true if they want to copy and paste it, or ask how to do that.`;
 
@@ -110,8 +110,14 @@ export async function planErrand(
     const installed = device?.installedApps ?? [];
     // Banking and UPI apps are not in that list, so Madad never writes there.
     const app = matchInstalledApp(raw.app_name, installed);
+    const lastWords = turns.findLast(({ who }) => who === "user")?.text ?? "";
     const points = onlyPoints(raw.words);
-    const inMessage = raw.in_message === true || (points && earlier.some(({ appName }) => isMessaging(matchInstalledApp(appName, installed))));
+    const sameAppMessage = raw.message_app !== "" && matchInstalledApp(raw.message_app, installed) === app;
+    const justOpenMessages = opensMessagesDirectly(lastWords);
+    const inMessage =
+      !justOpenMessages &&
+      !sameAppMessage &&
+      (raw.in_message === true || (points && earlier.some(({ appName }) => isMessaging(matchInstalledApp(appName, installed)))));
     const messaging = [...new Set(installed.map((one) => one.app).filter(isMessaging))];
     const known = [
       matchInstalledApp(raw.message_app, installed), screen.app,
@@ -139,6 +145,12 @@ export async function planErrand(
 /** "वो पता", "copy कैसे करूँ". Without one of these, and without an app to open, there is nothing to work out. */
 const NEEDS_WORDS = /पता(?!\s+(?:नहीं|नही|चल|कर|लग))|पते|एड्रेस|अड्रेस|लोकेशन|कॉपी|कापी|पेस्ट|चिपका|\b(?:address|location|copy|paste)/iu;
 export const mayNeedWords = (text: string) => NEEDS_WORDS.test(text);
+
+/** "Instagram पे शुभम ने जो messages भेजे हैं वो खोलो" is opening messages directly, not fetching an address for another app. */
+const MESSAGE_WORD = /(?<![\p{L}\p{M}])(?:मैसेज|मेसेज|मैसेजेस|संदेश|चैट|messages?|chats?|dms?)(?![\p{L}\p{M}])/iu;
+const OPEN_OR_SHOW = /खोल|दिखा|देख|बता|\b(?:open|show|check|see|read)\b/iu;
+export const opensMessagesDirectly = (text: string) =>
+  MESSAGE_WORD.test(withoutDots(text)) && OPEN_OR_SHOW.test(withoutDots(text)) && !mayNeedWords(text);
 
 const PASTE = /पेस्ट|चिपका|\bpaste/iu;
 const COPY = /कॉपी|कापी|\bcopy/iu;

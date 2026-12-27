@@ -31,9 +31,9 @@ export const config = {
   ttsPace: Number(env.TTS_PACE || 0.85),
 
   stepModel: env.STEP_MODEL || "sarvam-105b",
-  visionModel: env.VISION_MODEL || "gemma4",
+  visionModel: env.VISION_MODEL || "deepseekv4.1-flash-1214",
   /** Checks what the step model says about a paper. Sarvam 105B itself is no use for that: it objected to right answers. */
-  checkModel: "gemma4",
+  checkModel: env.CHECK_MODEL || "deepseekv4.1-flash-1214",
   /** Decides whether a message looks like a fraud. */
   decisionModel: "sarvam-prism",
   /** For the whole fraud check. It usually takes 0.1 seconds, and about 1 for a message in Hindi. */

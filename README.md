@@ -64,14 +64,14 @@ curl localhost:3000/api/step -H 'Content-Type: application/json' -d '{
 curl localhost:3000/api/explain-sms -H 'Content-Type: application/json' \
   -d '{"sender":"VM-BANKIN","text":"Dear Customer, Rs 2,500.00 debited from A/c XX1234 on 24-Dec for electricity bill. Not you? Call your bank."}'
 
-# A photo of a paper (Document AI, the fraud check, Sarvam 105B, and Gemma 4 to check the explanation).
+# A photo of a paper (Document AI, the fraud check, Sarvam 105B, and deepseekv4.1-flash-1214 to check the explanation).
 # "verdict" can also be blurred, cut off, medicine, or not understood. This costs ₹1.00.
 curl localhost:3000/api/read-paper --data-binary @evals/papers/electricity-bill.jpg
 ```
 
 In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. Plain code checks the button's name and the chat's title for this too, whatever the model says. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list. The app sends more than this example, such as the place of a slider and how the phone is set. All of it is in [protocol.ts](server/src/protocol.ts). `/api/step` takes `device`, `deviceState`, `initialState` and `setting` too.
 
-With a `"screenshot": "<base64 JPEG>"` inside `screen`, Gemma 4 decides instead, which is what the app does at every step. The app draws a box and a number on each tappable label in that picture first (see `numbered` in `ScreenReader.kt`).
+With a `"screenshot": "<base64 JPEG>"` inside `screen`, `deepseekv4.1-flash-1214` decides instead, which is what the app does at every step. The app draws a box and a number on each tappable label in that picture first (see `numbered` in `ScreenReader.kt`).
 
 ## Where the settings are on each phone
 

@@ -1,16 +1,28 @@
 import { whatItGoesOnWith } from "./earlier.ts";
-import { COPY_BUTTON, type Errand, errandFor, findWords, isMessaging, isWritable, mayNeedWords, type Plan, planErrand, yesOrNo } from "./errand.ts";
+import { COPY_BUTTON, type Errand, errandFor, findWords, isMessaging, isWritable, mayNeedWords, opensMessagesDirectly, type Plan, planErrand, yesOrNo } from "./errand.ts";
 import { type Named, withoutDots } from "./names.ts";
 import { explainPaper, readPaper } from "./paper.ts";
-import type { ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage } from "./protocol.ts";
+import type { AutoAction, ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage, SwipeDirection } from "./protocol.ts";
 import { record } from "./recordings.ts";
 import { type Request, understand } from "./request.ts";
 import { synthesize, transcribe } from "./sarvam.ts";
 import { asksWhatItMeans, explainMessage, wantsLinkOpened } from "./sms.ts";
-import { type Decision, decide, isInCall, type Question, titlesOf, topOf, type Turn } from "./steps.ts";
+import { type Decision, decide, isChatComposeLabel, isInCall, type Question, titlesOf, topOf, type Turn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
 const MAX_TURNS = 24;
+
+/** Maximum autonomous actions in one task before pausing to ask the user. */
+const MAX_AUTO_STEPS = 12;
+
+/** Maximum consecutive swipes before stopping to avoid endless chat/list scrolling. */
+const MAX_CONSECUTIVE_SWIPES = 2;
+
+/** Words indicating the user explicitly asked to scroll or look at older items. */
+const WANTS_SCROLL = /स्क्रॉल|scroll|पुराने|पुरानी|older|earlier|नीचे जाओ|ऊपर जाओ/iu;
+
+/** Music apps that support direct MEDIA_PLAY_FROM_SEARCH intents. */
+const isMusicApp = (pkg: string) => /spotify|youtube\.music/i.test(pkg);
 
 /** The same step is given again, more simply, if the screen keeps changing for this long without progress. */
 const SAY_AGAIN_AFTER_MS = 8_000;
@@ -43,10 +55,27 @@ const ALL_RIGHT = "ठीक है, रहने देते हैं।";
 
 /** What Madad asked to do itself, until they answer. */
 interface Asked {
+  kind: "task" | "risky" | "errand";
   /** The box to write in, if it is on the screen. */
   box?: Label;
   /** True if the app that needs the words is opened after a yes. */
   opensApp: boolean;
+}
+
+/** First entry action waiting for task-level permission in autonomous mode. */
+interface PendingTask {
+  openChat: string;
+  openSetting: string;
+  openApp: string;
+  openAppName: string;
+  playMedia?: { app: string; query: string; appName: string };
+}
+
+/** Risky action bound to the exact app and UI item shown under the orange ring when asking permission. */
+interface PendingRisky {
+  decision: Decision;
+  app: string;
+  item?: Label;
 }
 
 /** A step that was spoken, and the screen it was spoken for. */
@@ -156,6 +185,25 @@ export class Session {
   private lastSaidAt = 0;
   /** True after the screen changed but the step did not, and Madad stayed quiet about it. */
   private stayedQuiet = false;
+  /** Autonomous mode (ask once per task + risky gates). */
+  private autonomous = false;
+  private taskApproved = false;
+  private awaitingClarification = false;
+  private targetApp = "";
+  private taskOpensMessages = false;
+  private taskWantsScroll = false;
+  private pendingTask: PendingTask | null = null;
+  private pendingRisky: PendingRisky | null = null;
+  private searchQuery = "";
+  private messageText = "";
+  private asksMessageMeaning = false;
+  private history: string[] = [];
+  private autoSteps = 0;
+  private consecutiveSwipes = 0;
+  private lastSwipeDir: SwipeDirection | "" = "";
+  private lastAutoKey = "";
+  private lastAutoScreen: Screen | null = null;
+  private repeatedAuto = 0;
   private work: AbortController | null = null;
   /** The question being answered, and the replies to it so far. */
   private question: number | undefined;
@@ -184,6 +232,7 @@ export class Session {
         this.people = message.names.map((name) => ({ name, alsoCalled: message.alsoCalled?.[name] ?? [] }));
         this.device = message.device;
         this.latestState = message.device?.state;
+        this.autonomous = message.autonomous === true;
         await this.hear(message.audio, message.openable, message.earlier ?? [], message.screen, work.signal);
       } else if (this.turns.length === 0) {
         this.send({ type: "error", reason: "forgotten" });
@@ -196,6 +245,10 @@ export class Session {
       } else {
         this.latestState = message.deviceState ?? this.latestState;
         if (message.written !== undefined) this.wrote(message.written);
+        if (message.acted !== undefined) console.log(`  acted: ${message.acted ? "ok" : "failed"}`);
+        if (message.acted === false && this.history.length) {
+          this.history[this.history.length - 1] += " (failed on device — try another way)";
+        }
         await this.look(message.screen, message.why, work.signal);
       }
     } catch (error) {
@@ -230,6 +283,8 @@ export class Session {
     this.remember({ who: "user", text });
     if (answer !== undefined) return this.answered(answer, screen, signal);
     this.asked = null;
+    this.pendingTask = null;
+    this.pendingRisky = null;
     this.opening = null;
     this.leaving = null;
     this.didNotOpen = false;
@@ -241,7 +296,7 @@ export class Session {
     const keepsErrand = this.errand !== null && !isFirst && (await whatItGoesOnWith(text, [this.soFar(this.errand)], signal)).length > 0;
     // Not left to the model that understands the request: while there is an errand, a message is not checked for fraud.
     if (!keepsErrand || asksWhatItMeans(text) || wantsLinkOpened(text)) this.errand = null;
-    const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal, this.device, before);
+    const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal, this.device, before, screen);
     signal.throwIfAborted();
     const plan = await this.planFor(request, before.length > 0 || keepsErrand, before, text, screen, signal);
     signal.throwIfAborted();
@@ -249,12 +304,43 @@ export class Session {
     // If they want something else instead, such as a call, then this is no longer about the paper.
     const stillPaper = this.aboutPaper && (request.aboutPaper || !request.isNew);
     if (stillPaper && ENOUGH.test(withoutDots(text))) return this.say(PAPER_LEFT, { done: true }, signal);
+
+    // If Madad just asked a clarifying question (e.g. "which Shubham?") during an already-approved autonomous task,
+    // keep the task approval when the user's answer stays in the same app/task instead of asking permission twice.
+    const answersClarification =
+      this.autonomous &&
+      this.taskApproved &&
+      this.awaitingClarification &&
+      !request.aboutPaper &&
+      !request.setting &&
+      !request.asksMessageMeaning &&
+      (!request.openApp || request.openApp === this.targetApp || request.openApp === screen.app);
+    this.awaitingClarification = false;
+
     if (request.isNew || !this.goal) {
       this.goal = request.goal;
       this.callOnly = request.callOnly;
       this.opened = undefined;
       this.aboutPaper = request.aboutPaper;
       this.badPhotos = 0;
+      this.searchQuery = request.searchQuery || (answersClarification ? this.searchQuery : "");
+      this.messageText = request.messageText || (answersClarification ? this.messageText : "");
+      this.asksMessageMeaning = request.asksMessageMeaning;
+      if (!answersClarification) {
+        this.targetApp = request.targetApp;
+        this.taskOpensMessages = opensMessagesDirectly(text);
+        this.taskWantsScroll = WANTS_SCROLL.test(text);
+        this.taskApproved = false;
+        this.history = [];
+        this.autoSteps = 0;
+        this.consecutiveSwipes = 0;
+        this.lastSwipeDir = "";
+        this.lastAutoKey = "";
+        this.lastAutoScreen = null;
+        this.repeatedAuto = 0;
+      } else {
+        this.taskWantsScroll = this.taskWantsScroll || WANTS_SCROLL.test(text);
+      }
       // In a call, "the sound is too low" is about the call. The way through the settings would lead out of it.
       const setting = isInCall(screen) ? "" : request.setting;
       if (setting !== this.setting) this.settingApp = ""; // That was the page of another setting.
@@ -271,7 +357,38 @@ export class Session {
     if (request.askWhich.length) {
       return this.say(`${request.askWhich.join(" या ")}, इनमें से कौन?`, { listen: true }, signal);
     }
-    if (!request.say) return this.act(await this.choose(screen, false, false, signal), screen, "changed", signal);
+    if (!request.say || answersClarification) {
+      const decision = await this.choose(screen, false, false, signal);
+      return this.autonomous && this.taskApproved
+        ? this.actAutonomous(decision, screen, signal)
+        : this.act(decision, screen, "changed", signal);
+    }
+
+    // Autonomous mode: ask permission once before doing anything on the phone (except pure read-only message explanations).
+    if (this.autonomous && request.isNew && !request.asksMessageMeaning) {
+      const isErrandFind = Boolean(plan && (this.errand?.stage === "find" || this.errand?.stage === "copy") && !request.chatWith);
+      if (isErrandFind && !plan!.source) return this.say(WHERE_IS_IT, { listen: true }, signal);
+      const errandSource = isErrandFind ? plan!.source : "";
+      const playMedia =
+        request.playMedia && request.searchQuery && isMusicApp(request.targetApp)
+          ? { app: request.targetApp, query: request.searchQuery, appName: request.targetAppName || "Music" }
+          : undefined;
+      this.pendingTask = {
+        openChat: request.chatWith,
+        openSetting,
+        openApp: errandSource || openApp,
+        openAppName: errandSource
+          ? this.device?.installedApps.find(({ app }) => app === errandSource)?.name ?? "मैसेज"
+          : request.targetAppName,
+        playMedia,
+      };
+      this.asked = {
+        kind: "task",
+        opensApp: Boolean(this.pendingTask.openChat || this.pendingTask.openSetting || this.pendingTask.openApp || playMedia),
+      };
+      const question = request.confirmSay || `${request.say.replace(/[।.?]+$/u, "")} — कर दूँ?`;
+      return this.say(question, { listen: true, offer: { yes: "हाँ, कर दो", write: "", kind: "task" } }, signal);
+    }
 
     // The message with the words comes first, and the app that needs them later.
     if (request.isNew && plan && (this.errand?.stage === "find" || this.errand?.stage === "copy") && !request.chatWith) {
@@ -302,7 +419,9 @@ export class Session {
   /** What must be written somewhere for this, and what the wish is together with the earlier ones. Null if that is no question. */
   private async planFor(request: Request, goesOn: boolean, before: Earlier[], text: string, screen: Screen, signal: AbortSignal): Promise<Plan | null> {
     if (!request.isNew || !request.mayBeErrand || isInCall(screen)) return null;
-    const isNeeded = goesOn || request.openApp !== "" || mayNeedWords(text);
+    // In autonomous mode, only plan a cross-app errand when info actually comes from another app (or explicit address/copy/paste).
+    if (this.autonomous && !request.needsOtherApp && !mayNeedWords(text)) return null;
+    const isNeeded = goesOn || request.openApp !== "" || request.searchQuery !== "" || mayNeedWords(text);
     return isNeeded ? planErrand(this.turns, before, screen, this.device, signal) : null;
   }
 
@@ -318,6 +437,64 @@ export class Session {
     const { errand, asked } = this;
     this.asked = null;
     this.lastStep = null;
+
+    if (asked?.kind === "task") {
+      const pending = this.pendingTask;
+      this.pendingTask = null;
+      console.log(`  task permission: ${allowed ? "yes" : "no"}`);
+      if (!allowed) return this.say(ALL_RIGHT, { done: true }, signal);
+      this.taskApproved = true;
+      if (pending?.playMedia && !isInCall(screen)) {
+        const { app, query, appName } = pending.playMedia;
+        this.leaving = screen;
+        this.history.push(`Launched ${appName} to play "${query}"`);
+        this.autoSteps++;
+        return this.sendAct("play_media", `${appName} पर ${query} चला रहा हूँ।`, { app, text: query }, signal);
+      }
+      if (pending?.openChat && !isInCall(screen)) {
+        this.opening = { name: pending.openChat, before: topOf(screen) };
+        this.history.push(`Opened WhatsApp chat with ${pending.openChat}`);
+        this.autoSteps++;
+        return this.sendAct("open_chat", `${pending.openChat} की चैट खोल रहा हूँ।`, { app: pending.openChat }, signal);
+      }
+      if (pending?.openSetting && !isInCall(screen)) {
+        this.leaving = screen;
+        this.history.push(`Opened ${pending.openSetting} settings`);
+        this.autoSteps++;
+        return this.sendAct("open_setting", "सेटिंग्स खोल रहा हूँ।", { app: pending.openSetting }, signal);
+      }
+      if (pending?.openApp && pending.openApp !== screen.app && !isInCall(screen)) {
+        this.leaving = screen;
+        const name = pending.openAppName || "ऐप";
+        this.history.push(`Opened ${name}`);
+        this.autoSteps++;
+        return this.sendAct("open_app", `${name} खोल रहा हूँ।`, { app: pending.openApp }, signal);
+      }
+      const decision = await this.choose(screen, false, false, signal);
+      return this.actAutonomous(decision, screen, signal);
+    }
+
+    if (asked?.kind === "risky") {
+      const pending = this.pendingRisky;
+      this.pendingRisky = null;
+      console.log(`  risky action permission: ${allowed ? "yes" : "no"}`);
+      if (!allowed || !pending) return this.say(ALL_RIGHT, { done: true }, signal);
+      if (screen.app !== pending.app) {
+        console.log(`  screen switched from ${pending.app} to ${screen.app} before risky confirmation, refusing`);
+        return this.say("स्क्रीन बदल गई है, इसलिए मैंने वह बटन नहीं दबाया।", { done: true }, signal);
+      }
+      let decision = pending.decision;
+      if (pending.item) {
+        const index = screen.labels.findIndex((label) => sameItem(label, pending.item));
+        if (index < 0) {
+          console.log(`  approved risky target "${pending.item.text || pending.item.role}" is no longer on screen, refusing`);
+          return this.say("स्क्रीन बदल गई है, इसलिए मैंने वह बटन नहीं दबाया।", { done: true }, signal);
+        }
+        decision = { ...decision, target: index + 1 };
+      }
+      return this.executeDecision(decision, screen, true, signal);
+    }
+
     if (errand && asked) {
       console.log(`  they said ${allowed ? "yes" : "no"}`);
       if (errand.stage === "copy") {
@@ -400,7 +577,11 @@ export class Session {
     const stuck = why === "stuck" || (why === "changed" && goingNowhere);
     if (await this.goOnWithErrand(screen, stuck, signal)) return;
     const decision = await this.choose(screen, true, stuck, signal);
-    await this.act(decision, screen, stuck ? "stuck" : "changed", signal);
+    if (this.autonomous && this.taskApproved) {
+      await this.actAutonomous(decision, screen, signal);
+    } else {
+      await this.act(decision, screen, stuck ? "stuck" : "changed", signal);
+    }
   }
 
   /** Goes from the message to the app that needs the words, once these are known or copied. True if that was the answer. */
@@ -420,7 +601,7 @@ export class Session {
         return false;
       }
       errand.words = words;
-      this.asked = { opensApp: true };
+      this.asked = { kind: "errand", opensApp: true };
       const offer = { yes: "हाँ, लिख दो", write: words };
       await this.say(`यह मिला: ${words}। ${errand.appName} खोलकर मैं यह लिख दूँ?`, { listen: true, again: stuck, offer }, signal);
       return true;
@@ -438,7 +619,7 @@ export class Session {
       const button = this.copyButton;
       const isCopied = button !== undefined && !screen.labels.some((label) => sameItem(label, button));
       if (!isCopied && !this.asked) return false;
-      this.asked = { opensApp: true };
+      this.asked = { kind: "errand", opensApp: true };
       await this.say(`कॉपी हो गया। अब ${errand.appName} खोलें?`, { listen: true, again: stuck, offer: { yes: "हाँ, खोलो", write: "" } }, signal);
       return true;
     }
@@ -467,16 +648,169 @@ export class Session {
   }
 
   private async choose(screen: Screen, mayWait: boolean, stuck: boolean, signal: AbortSignal) {
-    const { turns, people, goal, callOnly, opened, device, initialState, latestState: deviceState, setting, didNotOpen } = this;
+    const { turns, people, goal, callOnly, opened, device, initialState, latestState: deviceState, setting, didNotOpen, autonomous, taskApproved, searchQuery, messageText, asksMessageMeaning, history } = this;
+    const isAutoActive = autonomous && taskApproved;
     const question: Question = {
       turns: [...turns], screen, people, goal, callOnly, opened, mayWait, stuck,
       device, deviceState, initialState, setting, didNotOpen, moved: this.movedSlider(screen),
       ...(this.errand && { errand: { ...this.errand } }),
+      ...(isAutoActive && { autonomous: true }),
+      explainMessageIntent: asksMessageMeaning,
+      ...(searchQuery && { searchQuery }),
+      ...(messageText && { messageText }),
+      ...(history.length && { history: [...history] }),
     };
     const decision = await decide(question, signal);
     signal.throwIfAborted();
     record(question, decision);
     return decision;
+  }
+
+  /** Executes an approved autonomous decision, pausing for confirmation on risky actions or loops. */
+  private async actAutonomous(decision: Decision, screen: Screen, signal: AbortSignal) {
+    switch (decision.kind) {
+      case "wait":
+        this.stayedQuiet = true;
+        return this.send({ type: "wait", target: 0 });
+      case "explain_message": {
+        const { text, more = "" } = screen.labels[decision.target - 1]!;
+        const sender = titlesOf(screen).filter((title) => title !== screen.appName).join(", ");
+        const { say, verdict } = await explainMessage(`${text} ${more}`.trim(), sender, signal);
+        return this.say(say, { done: true, callHome: verdict === "fraud" }, signal);
+      }
+      case "ask":
+        this.awaitingClarification = true;
+        return this.say(decision.say, { target: decision.target, listen: true }, signal);
+      case "done":
+      case "cannot_help":
+        return this.say(decision.say, { done: true, callHome: decision.kind === "cannot_help" }, signal);
+      case "step": {
+        const item = screen.labels[decision.target - 1];
+        const needsTarget = decision.action === "tap" || decision.action === "hold" || decision.action === "type";
+        const actionable = decision.action !== "other" && decision.action !== "slide" && (!needsTarget || decision.target > 0);
+        if (!actionable) {
+          // Never speak the model's "दबा रहा हूँ" status when we aren't actually executing a tap.
+          const fallback =
+            decision.action === "slide" || decision.action === "other"
+              ? decision.say
+              : "यह विकल्प अपने आप नहीं दब पा रहा। आप एक बार देखकर दबा दीजिए।";
+          return this.say(fallback, { target: decision.target }, signal);
+        }
+        if (decision.action === "type") {
+          const words = decision.write ?? "";
+          if (!isWritable(words)) {
+            console.log("  refusing to type unsafe or empty words autonomously");
+            return this.say("मैं यह सुरक्षित रूप से नहीं लिख सकता। कृपया ख़ुद देख लीजिए।", { target: decision.target }, signal);
+          }
+        }
+        if (decision.action === "swipe") {
+          const dir = decision.direction ?? "up";
+          const hasBottomCompose = screen.labels.some(
+            (label) => label.role === "input" && label.box[1] > 650 && isChatComposeLabel(label),
+          );
+          // Plain-code stop: if the user asked to open messages and a chat is already open, don't endlessly scroll history.
+          if (this.taskOpensMessages && !this.taskWantsScroll && hasBottomCompose) {
+            console.log("  open chat is already visible, stopping instead of scrolling chat history");
+            return this.say("मैसेज खुल गए हैं। आप ऊपर-नीचे स्क्रॉल करके देख सकते हैं। हो गया।", { done: true }, signal);
+          }
+          const isOpposite =
+            (this.lastSwipeDir === "up" && dir === "down") ||
+            (this.lastSwipeDir === "down" && dir === "up") ||
+            (this.lastSwipeDir === "left" && dir === "right") ||
+            (this.lastSwipeDir === "right" && dir === "left");
+          if (isOpposite || this.consecutiveSwipes >= MAX_CONSECUTIVE_SWIPES) {
+            console.log(`  stopping autonomous swipe loop (consecutive=${this.consecutiveSwipes}, dir=${dir}, last=${this.lastSwipeDir})`);
+            const say = this.taskOpensMessages
+              ? "मैसेज खुल गए हैं। आप ऊपर-नीचे स्क्रॉल करके देख सकते हैं। हो गया।"
+              : "मैंने स्क्रॉल कर दिया है। आगे आप देखकर चुन लीजिए।";
+            return this.say(say, { done: true }, signal);
+          }
+        }
+        if (this.autoSteps >= MAX_AUTO_STEPS) {
+          console.log("  reached autonomous step limit, handing back to user");
+          return this.say("आगे अपने आप नहीं हो पा रहा। आप एक बार देखकर दबा दीजिए।", { target: decision.target }, signal);
+        }
+        const key = `${decision.action}:${item ? nameOf(item) : 0}:${decision.write ?? ""}:${decision.direction ?? ""}`;
+        if (key === this.lastAutoKey && this.lastAutoScreen && sameView(this.lastAutoScreen, screen)) {
+          if (++this.repeatedAuto >= 2) {
+            console.log("  autonomous action repeated without screen change, asking user");
+            return this.say("यह बटन अपने आप काम नहीं कर रहा। आप एक बार दबा दीजिए।", { target: decision.target }, signal);
+          }
+        } else {
+          this.repeatedAuto = 0;
+        }
+        if (decision.risky) {
+          this.pendingRisky = { decision, app: screen.app, item };
+          this.asked = { kind: "risky", opensApp: false };
+          const yes = decision.startsCall
+            ? "हाँ, कॉल लगाओ"
+            : item && /unsend|अनसेंड/i.test(item.text)
+            ? "हाँ, अनसेंड करो"
+            : item && /\bsend\b|भेज/i.test(item.text)
+            ? "हाँ, भेज दो"
+            : item && /book|बुक/i.test(item.text)
+            ? "हाँ, बुक करो"
+            : "हाँ, कर दो";
+          const question = decision.confirmSay || (item?.text ? `क्या "${item.text}" पर दबा दूँ?` : "क्या यह बटन दबा दूँ?");
+          return this.say(question, { target: decision.target, listen: true, offer: { yes, write: "", kind: "risky" } }, signal);
+        }
+        return this.executeDecision(decision, screen, false, signal);
+      }
+    }
+  }
+
+  private async executeDecision(decision: Decision, screen: Screen, risky: boolean, signal: AbortSignal) {
+    const item = screen.labels[decision.target - 1];
+    const labelName = item?.text || `item ${decision.target}`;
+    const note =
+      decision.action === "tap" ? `Tapped "${labelName}"`
+      : decision.action === "hold" ? `Held "${labelName}"`
+      : decision.action === "type" ? `Typed "${decision.write}" into "${labelName}"${decision.submit ? " and submitted" : ""}`
+      : decision.action === "swipe" ? `Swiped ${decision.direction ?? "up"}`
+      : decision.action === "back" ? "Went back"
+      : "Went to home screen";
+    this.history.push(note);
+    this.autoSteps++;
+    if (decision.action === "swipe") {
+      this.consecutiveSwipes++;
+      this.lastSwipeDir = decision.direction ?? "up";
+    } else {
+      this.consecutiveSwipes = 0;
+      this.lastSwipeDir = "";
+    }
+    this.lastAutoKey = `${decision.action}:${item ? nameOf(item) : 0}:${decision.write ?? ""}:${decision.direction ?? ""}`;
+    this.lastAutoScreen = { ...screen, screenshot: undefined };
+    return this.sendAct(
+      decision.action as AutoAction,
+      decision.say,
+      {
+        ...(decision.target > 0 && { target: decision.target }),
+        ...(decision.write && { text: decision.write }),
+        ...(decision.submit && { submit: true }),
+        ...(decision.action === "swipe" && { direction: decision.direction ?? "up" }),
+        ...(risky && { risky: true }),
+      },
+      signal,
+    );
+  }
+
+  private async sendAct(
+    action: AutoAction,
+    say: string,
+    more: { target?: number; text?: string; submit?: boolean; app?: string; direction?: "up" | "down" | "left" | "right"; risky?: boolean },
+    signal: AbortSignal,
+  ) {
+    const speak = action === "open_app" || action === "play_media" || action === "open_chat" || action === "open_setting" || more.risky === true;
+    const audio = say && speak ? await this.voice(say, signal) : "";
+    if (say && !speak) {
+      this.remember({ who: "madad", text: say });
+      this.lastSaidAt = Date.now();
+    }
+    console.log(
+      `  act: ${action}${more.target ? ` #${more.target}` : ""}${more.app ? ` ${more.app}` : ""}${more.text ? ` "${more.text}"` : ""}${more.submit ? " [submit]" : ""}${more.direction ? ` ${more.direction}` : ""}${more.risky ? " [risky]" : ""}`,
+    );
+    this.stayedQuiet = false;
+    this.send({ type: "act", say, audio, action, ...more });
   }
 
   private async act(decision: Decision, screen: Screen, why: "changed" | "stuck", signal: AbortSignal) {
@@ -509,7 +843,7 @@ export class Session {
         if (words && this.errand?.mayWrite === "yes") return this.fill(decision.target, words, signal);
         if (words) {
           this.errand ??= { stage: "use", words, app: screen.app, appName: screen.appName, mayWrite: "unasked", isWritten: false };
-          this.asked = { box: screen.labels[decision.target - 1]!, opensApp: false };
+          this.asked = { kind: "errand", box: screen.labels[decision.target - 1]!, opensApp: false };
           const offer = { yes: "हाँ, लिख दो", write: words };
           await this.say(`यहाँ "${words}" लिखना है। मैं लिख दूँ?`, { target: decision.target, listen: true, again: again || why === "stuck", offer }, signal);
           this.lastStep = step;
@@ -580,6 +914,24 @@ export class Session {
     this.copyButton = undefined;
     this.lastStep = null;
     this.stayedQuiet = false;
+    this.autonomous = false;
+    this.taskApproved = false;
+    this.awaitingClarification = false;
+    this.targetApp = "";
+    this.taskOpensMessages = false;
+    this.taskWantsScroll = false;
+    this.pendingTask = null;
+    this.pendingRisky = null;
+    this.searchQuery = "";
+    this.messageText = "";
+    this.asksMessageMeaning = false;
+    this.history = [];
+    this.autoSteps = 0;
+    this.consecutiveSwipes = 0;
+    this.lastSwipeDir = "";
+    this.lastAutoKey = "";
+    this.lastAutoScreen = null;
+    this.repeatedAuto = 0;
   }
 
   private remember(turn: Turn) {

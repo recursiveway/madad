@@ -128,6 +128,111 @@ object AppGuard {
         return words.any { WRITABLE_BOX.containsMatchIn(it) } && words.none { PRIVATE_BOX.containsMatchIn(it) }
     }
 
+    /** Hard-blocked fields even in approved autonomous mode: secrets, money, credentials, personal identifiers. */
+    private val SECRET_FIELD = Regex(
+        """otp|\bpin\b|passw|passcode|passkey|cvv|\bcode\b|captcha|amount|rupee|price|₹|\brs\b|\bupi\b|account|\bcard\b|ifsc|aadhaa?r|\bpan\b|""" +
+            """e-?mail|phone|mobile|\bnumber\b|user ?name|log ?in|sign ?in|coupon|promo|""" +
+            "ओटीपी|पिन|पासवर्ड|कोड|राशि|रकम|रुपए|रुपये|खाता|कार्ड|आधार|ईमेल|मोबाइल|फोन|फ़ोन|नंबर",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Search/query boxes across Spotify, YouTube Music, WhatsApp, Instagram, Maps, and taxi apps. */
+    private val AUTONOMOUS_SEARCH_BOX = Regex(
+        """search|find|look ?up|listen|song|music|artist|album|playlist|query|ask|where|destination|pick ?up|drop|location|address|place|landmark|locality|\b(city|area|street)\b|""" +
+            "खोज|सर्च|ढूंढ|ढूँढ|गाना|सुन|कहां|कहाँ|पता|जगह|स्थान|गंतव्य|लोकेशन|एड्रेस",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Chat/message compose fields: only writable in approved autonomous mode (sending still requires a separate risky confirmation). */
+    private val CHAT_COMPOSE_BOX = Regex(
+        """message|\bchat|reply|comment|caption|type here|मैसेज|संदेश|चैट|जवाब|टिप्पणी""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Explicit search keyword (lets "Search messages" / "Search chats" submit via Enter, unlike compose boxes). */
+    private val EXPLICIT_SEARCH = Regex("""search|find|खोज|सर्च|ढूंढ""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Autonomous typing guard: allows search boxes in any non-money, non-settings app (including WhatsApp,
+     * Instagram, Spotify, YouTube Music) and chat compose boxes when [allowChat] is true. Never allows secrets,
+     * passwords, money apps, or settings.
+     */
+    fun mayWriteAutonomous(
+        packageName: String,
+        appName: String,
+        names: List<String>,
+        isPlainText: Boolean,
+        onThisPhone: Set<String> = emptySet(),
+        allowChat: Boolean = false,
+        isSearchAction: Boolean = false,
+    ): Boolean {
+        if (!isPlainText || isMoneyApp(packageName, appName) || isSettingsApp(packageName, onThisPhone)) return false
+        val words = names.filter { it.isNotBlank() }.map(::inWords)
+        if (words.any { SECRET_FIELD.containsMatchIn(it) }) return false
+        if (isSearchAction || words.any { AUTONOMOUS_SEARCH_BOX.containsMatchIn(it) }) return true
+        return allowChat && words.any { CHAT_COMPOSE_BOX.containsMatchIn(it) }
+    }
+
+    /**
+     * True ONLY for search/query boxes where triggering IME Enter cannot send a chat message or comment.
+     * Always false for chat compose boxes so pressing Enter never silently sends without confirmation.
+     */
+    fun maySubmitBox(
+        packageName: String,
+        appName: String,
+        names: List<String>,
+        isPlainText: Boolean,
+        onThisPhone: Set<String> = emptySet(),
+    ): Boolean {
+        if (!isPlainText || isMoneyApp(packageName, appName) || isSettingsApp(packageName, onThisPhone)) return false
+        val words = names.filter { it.isNotBlank() }.map(::inWords)
+        if (words.any { SECRET_FIELD.containsMatchIn(it) }) return false
+        val isChat = words.any { CHAT_COMPOSE_BOX.containsMatchIn(it) } && words.none { EXPLICIT_SEARCH.containsMatchIn(it) }
+        return !isChat && words.any { AUTONOMOUS_SEARCH_BOX.containsMatchIn(it) }
+    }
+
+    /** Buttons that send, book, call, post, follow, like, delete, pay, or take another external/irreversible action. */
+    private val RISKY_BUTTON = Regex(
+        """^(start )?((video|voice|audio|phone|whatsapp) )?call( (?!info|links?|logs?|history|settings|details|ended|duration|recording|forwarding|waiting|barring)\S.*)?$|""" +
+            """^((वीडियो|वॉइस|वॉयस|ऑडियो|विडियो) )?कॉल( (करें|कीजिए|लगाएं))?$|""" +
+            """^(send|भेजें|भेजो|post|पोस्ट|share|शेयर|forward|फ़ॉरवर्ड|comment|कमेंट|टिप्पणी|reply|जवाब|""" +
+            """follow|फ़ॉलो|unfollow|like|लाइक|subscribe|सब्सक्राइब|submit|सबमिट|""" +
+            """book|बुक|confirm|पुष्टि|buy|खरीदें|pay|भुगतान|checkout|order|place order|schedule|""" +
+            """unsend|अनसेंड|delete|मिटाएं|मिटाओ|remove|हटाएं|block|ब्लॉक|report|रिपोर्ट|uninstall|log ?out|sign ?out|leave group|exit group|cancel (ride|order|booking))(\b|\s|$)|""" +
+            """\bsend\s+(message|now|photo|video|voice)|\b(book|confirm|request)\s+(auto|bike|cab|ride|car|now|order|pickup)|\b(unsend|delete|remove)\s+(for|chat|message|post)|\b(proceed|continue)\s+to\s+pay""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** True if tapping this label (or any text in [more]) requires a fresh explicit risky-action confirmation. */
+    fun isRiskyTarget(text: String, more: List<String> = emptyList()): Boolean =
+        RISKY_BUTTON.containsMatchIn(text.trim()) || more.any { RISKY_BUTTON.containsMatchIn(it.trim()) }
+
+    /**
+     * True for an unnamed icon positioned beside a bottom chat/compose bar (e.g. an icon-only Send/Voice/Heart
+     * button), so plain code still gates it behind confirmation instead of relying only on the model.
+     */
+    fun isUnnamedRiskyIcon(
+        text: String,
+        more: List<String>,
+        boxTopPerMille: Int,
+        boxLeftPerMille: Int,
+        hasBottomCompose: Boolean,
+    ): Boolean {
+        if (text.isNotBlank()) return false
+        if (more.any { RISKY_BUTTON.containsMatchIn(it.trim()) }) return true
+        return hasBottomCompose && boxTopPerMille > 650 && boxLeftPerMille > 550
+    }
+
+    private val BROWSER_APP = Regex("""chrome|browser|firefox|opera|\.emmx$""", RegexOption.IGNORE_CASE)
+
+    /** True when tapping [text] would open a link outside a browser — permanently refused. */
+    fun isLinkTarget(text: String, packageName: String): Boolean =
+        !BROWSER_APP.containsMatchIn(packageName) && A_LINK.containsMatchIn(text)
+
+    /** Never toggle Madad itself inside Accessibility settings. */
+    fun isMadadInSettings(packageName: String, text: String, onThisPhone: Set<String> = emptySet()): Boolean =
+        isSettingsApp(packageName, onThisPhone) && Regex("""\bmadad\b|मदद""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+
     private const val LONGEST_WRITING = 200 // Longer than any address. The server has the same limit, in errand.ts.
     private val A_LINK = Regex("""https?:|\bwww\.|\b[a-z0-9-]+\.[a-z]{2,}/""", RegexOption.IGNORE_CASE)
     private val SECRET_IN_WRITING = Regex("""\b(otp|cvv|pin|password)\b|ओटीपी|पासवर्ड""", RegexOption.IGNORE_CASE)

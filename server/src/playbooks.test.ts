@@ -224,6 +224,32 @@ test("finds an app under the name that this brand gives it, in the language of t
   expect(matchInstalledApp("Clock", apps("घड़ी"))).toBe("app.घड़ी");
 });
 
+test("matches Spotify, YouTube Music (including YT Music), Instagram, and WhatsApp in English and Hindi", () => {
+  const four = [
+    { app: "com.spotify.music", name: "Spotify" },
+    { app: "com.google.android.apps.youtube.music", name: "YT Music" },
+    { app: "com.google.android.youtube", name: "YouTube" },
+    { app: "com.instagram.android", name: "Instagram" },
+    { app: "com.whatsapp", name: "WhatsApp" },
+  ];
+  for (const [said, expected] of [
+    ["Spotify", "com.spotify.music"],
+    ["स्पॉटिफ़ाई", "com.spotify.music"],
+    ["स्पॉटिफाई", "com.spotify.music"],
+    ["YouTube Music", "com.google.android.apps.youtube.music"],
+    ["YT Music", "com.google.android.apps.youtube.music"],
+    ["यूट्यूब म्यूज़िक", "com.google.android.apps.youtube.music"],
+    ["YouTube", "com.google.android.youtube"],
+    ["Instagram", "com.instagram.android"],
+    ["Insta", "com.instagram.android"],
+    ["इंस्टाग्राम", "com.instagram.android"],
+    ["इंस्टा", "com.instagram.android"],
+    ["WhatsApp", "com.whatsapp"],
+  ] as const) {
+    expect(matchInstalledApp(said, four)).toBe(expected);
+  }
+});
+
 test.each([
   ["an app that is not there", "Spotify", APPS],
   ["a part of a name", "Music", APPS],

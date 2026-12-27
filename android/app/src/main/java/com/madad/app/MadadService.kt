@@ -113,6 +113,9 @@ class MadadService : AccessibilityService() {
     /** True at a banking or UPI app, and at the other pages that Madad must not look at. */
     private var inMoneyApp = false
 
+    /** True once Madad has announced that the phone is locked, so it doesn't repeat while waiting for unlock. */
+    private var deviceLocked = false
+
     /** How to take the photo, while the task is about a paper. */
     private var howToTake: Speech? = null
 
@@ -124,6 +127,11 @@ class MadadService : AccessibilityService() {
 
     /** The words that they allowed Madad to write in this task. Nothing else is written. */
     private var allowed = ""
+
+    /** Client-enforced autonomous permissions: taskApproved for safe navigation, approvedRisky bound to one exact UI item. */
+    private var taskApproved = false
+    private var pendingRiskyTarget: ApprovedRisky? = null
+    private var approvedRisky: ApprovedRisky? = null
 
     /** How often in a row the server failed to answer. */
     private var misses = 0
@@ -143,10 +151,18 @@ class MadadService : AccessibilityService() {
         settings = Settings(this)
         speaker = Speaker(this)
         device = DeviceReader(this)
-        reader = ScreenReader(this, deviceState = { device.state(speaker.hasRaisedVolume) }) { on ->
-            ring?.veil(on)
-            card?.veil(on)
-        }
+        reader = ScreenReader(
+            this,
+            deviceState = { device.state(speaker.hasRaisedVolume) },
+            veil = { on ->
+                ring?.veil(on)
+                card?.veil(on)
+            },
+            passTouches = { on ->
+                card?.passTouches(on)
+                button?.passTouches(on)
+            },
+        )
         detach()
         // Each later window is above the earlier ones, and the button must stay on top.
         ring = Ring(this).also { it.attach() }
@@ -231,7 +247,7 @@ class MadadService : AccessibilityService() {
         } else if (said != null && mode != Mode.LISTENING && mode != Mode.THINKING) {
             add(Card.Action("फिर से सुनिए", R.drawable.ic_hear, onPress = ::repeat))
         }
-        add(Card.Action("बंद करें", R.drawable.ic_close, onPress = ::onStop))
+        add(Card.Action(if (taskApproved) "रोकें" else "बंद करें", R.drawable.ic_close, onPress = ::onStop))
     }
 
     /** Moves the card and the button away from the thing to press, and from the keyboard. */
@@ -270,13 +286,25 @@ class MadadService : AccessibilityService() {
     private fun answer(yes: Boolean) {
         val offer = offer ?: return
         this.offer = null
-        allowed = if (yes) offer.write else ""
+        applyApproval(offer, yes)
         stopSpeech()
         said = null
         words = "ज़रा रुकिए…"
         enter(Mode.THINKING) {
             val screen = reader.read() ?: return@enter refuse()
             ask(Mode.THINKING, screen) { Outgoing.permission(yes, it) }
+        }
+    }
+
+    /** Records client-side approval from either a card tap or a spoken "हाँ". */
+    private fun applyApproval(offer: Offer, yes: Boolean) {
+        when (offer.kind) {
+            "task" -> taskApproved = yes
+            "risky" -> {
+                approvedRisky = if (yes) pendingRiskyTarget else null
+                pendingRiskyTarget = null
+            }
+            else -> allowed = if (yes) offer.write else ""
         }
     }
 
@@ -340,7 +368,7 @@ class MadadService : AccessibilityService() {
             words = "ज़रा रुकिए…"
             val about = phone.await()
             earlier = Earlier.recent(earlier, now())
-            ask(Mode.THINKING, screen) { Outgoing.speak(request, settings.people, about, earlier, now(), it) }
+            ask(Mode.THINKING, screen) { Outgoing.speak(request, settings.people, about, earlier, now(), it, settings.autonomousMode) }
         }
     }
 
@@ -394,8 +422,16 @@ class MadadService : AccessibilityService() {
         }
     }
 
-    /** Something is open that Madad must not look at, such as a banking app. Says so once, and stays quiet until the person leaves it. */
+    /** Something is open that Madad must not look at (banking/UPI, sensitive settings), or the phone is locked. */
     private fun refuse() {
+        if (reader.isLocked()) {
+            if (deviceLocked) return
+            deviceLocked = true
+            nudgesLeft = 0
+            pointAt(null)
+            announce(Phrase.LOCKED)
+            return
+        }
         inMoneyApp = true
         nudgesLeft = 0
         announce(Phrase.BLOCKED)
@@ -435,7 +471,7 @@ class MadadService : AccessibilityService() {
         when {
             howToTake != null -> takePhoto(howToTake) // The camera closed when they pressed the button.
             understood -> watch()
-            inMoneyApp -> onStop()
+            inMoneyApp || deviceLocked -> onStop()
             else -> {
                 endTask()
                 enter(Mode.CLOSING) {
@@ -466,7 +502,7 @@ class MadadService : AccessibilityService() {
             return@enter ask(Mode.CHECKING, screen) { Outgoing.screen(it, Why.STUCK) }
         }
         delay(lastSpokeAt + GIVE_UP_AFTER - now())
-        if (inMoneyApp) onStop() else giveUp(Phrase.RESTING)
+        if (inMoneyApp || deviceLocked) onStop() else giveUp(Phrase.RESTING)
     }
 
     /** While Madad speaks during a task too, because they may press before the sentence ends. */
@@ -487,10 +523,15 @@ class MadadService : AccessibilityService() {
                 val screen = reader.read()
                 if (!isLooking()) return@launch
                 if (screen == null) {
-                    if (!inMoneyApp) refuse()
+                    if (reader.isLocked()) {
+                        if (!deviceLocked) refuse()
+                    } else if (!inMoneyApp) {
+                        refuse()
+                    }
                     continue
                 }
                 inMoneyApp = false
+                deviceLocked = false
                 val last = lastScreen
                 if (mode == Mode.SPEAKING) {
                     // Only a new page is worth cutting the sentence off. Smaller changes wait until it ends.
@@ -505,26 +546,32 @@ class MadadService : AccessibilityService() {
     // --- Opening a chat, a page of the settings or an app ---
 
     /** Opens [name]'s chat. */
-    private fun openChat(name: String) {
+    private fun openChat(name: String, reportActed: Boolean = false) {
         wanted = name
         var app: String? = null
         // WhatsApp can take long to start, and the server takes the next screen for the chat.
-        open("the chat", isThere = { now, _ -> now.app == app }, blockedAfter = OPEN_TIMEOUT) {
+        open("the chat", isThere = { now, _ -> now.app == app }, blockedAfter = OPEN_TIMEOUT, reportActed = reportActed) {
             app = settings.people.firstOrNull { it.name == name && it.canOpen }?.openChat(this)
             app != null
         }
     }
 
     /** Opens the page of the settings that belongs to [key]. Only the ones in [SettingDestination] can be opened. */
-    private fun openSetting(key: String) {
+    private fun openSetting(key: String, reportActed: Boolean = false) {
         val page = SettingDestination.fromKey(key)?.intent(this)
         val app = page?.resolveActivity(packageManager)?.packageName
-        open("the setting", isThere = { now, before -> now.isSettings || now.app == app || isAnotherApp(now, before) }) { start(page) }
+        open("the setting", isThere = { now, before -> now.isSettings || now.app == app || isAnotherApp(now, before) }, reportActed = reportActed) { start(page) }
     }
 
     /** Opens an app that is on this phone, but never a banking or UPI app. */
-    private fun openApp(packageName: String) =
-        open("the app", isThere = { now, before -> now.app == packageName || isAnotherApp(now, before) }) { start(device.appToOpen(packageName)) }
+    private fun openApp(packageName: String, reportActed: Boolean = false) =
+        open("the app", isThere = { now, before -> now.app == packageName || isAnotherApp(now, before) }, reportActed = reportActed) { start(device.appToOpen(packageName)) }
+
+    /** Launches a music app (Spotify, YouTube Music) with MEDIA_PLAY_FROM_SEARCH, or opens the app directly. */
+    private fun playMedia(packageName: String, query: String) =
+        open("media playback", isThere = { now, before -> now.app == packageName || isAnotherApp(now, before) }, reportActed = true) {
+            start(device.playMediaIntent(packageName, query))
+        }
 
     /** Some apps show one of another app first, for example to sign in. While something loads, there is no app at all. */
     private fun isAnotherApp(now: Screen, before: Screen) = now.app.isNotEmpty() && now.app != before.app
@@ -545,6 +592,7 @@ class MadadService : AccessibilityService() {
         what: String,
         isThere: (now: Screen, before: Screen) -> Boolean,
         blockedAfter: Long = ALREADY_OPEN,
+        reportActed: Boolean = false,
         start: () -> Boolean,
     ) = enter(Mode.THINKING) {
         val before = reader.read() ?: return@enter refuse()
@@ -566,7 +614,91 @@ class MadadService : AccessibilityService() {
             if (!changed && now() - since > blockedAfter) break
         }
         if (started && screen.digest == before.digest) Log.w(TAG, "The screen is the same as before opening $what")
-        ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED) }
+        val acted = if (reportActed) started && (screen.digest != before.digest || isThere(screen, before)) else null
+        ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED, acted = acted) }
+    }
+
+    // --- Autonomous execution ---
+
+    /**
+     * Executes one server-requested autonomous action, ONLY after the user approved the task (and for risky
+     * actions, granted a fresh single-use approval bound to that exact UI control). Lock screen, banking/UPI
+     * apps, and message links stay strictly blocked.
+     */
+    private fun execute(act: Incoming.Act) {
+        val approved = approvedRisky
+        if (act.risky) approvedRisky = null
+        if ((!taskApproved && approved == null) || (act.risky && approved == null)) {
+            Log.w(TAG, "Refused unapproved autonomous action: ${act.action} (risky=${act.risky})")
+            enter(Mode.THINKING) {
+                val screen = reader.read() ?: return@enter refuse()
+                ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED, acted = false) }
+            }
+            return
+        }
+
+        if (act.text.isNotEmpty()) {
+            words = act.text
+            rememberAnswer(act.text)
+            if (act.audio != null) speakAside(Speech(act.text) { speaker.say(act.text, act.audio) })
+        }
+
+        when (act.action) {
+            "open_app" -> openApp(act.app, reportActed = true)
+            "play_media" -> playMedia(act.app, act.write)
+            "open_chat" -> openChat(act.app, reportActed = true)
+            "open_setting" -> openSetting(act.app, reportActed = true)
+            else -> enter(Mode.THINKING) {
+                val label = labelNumber(act.target)
+                val ok = when (act.action) {
+                    "tap" -> {
+                        if (label != null) {
+                            pointAt(label)
+                            delay(RING_PREVIEW)
+                        }
+                        val tapped = label != null && reader.tap(label, approvedRisky = approved, expectRiskyMatch = act.risky)
+                        pointAt(null)
+                        if (tapped) delay(ACT_SETTLE)
+                        tapped
+                    }
+                    "hold" -> {
+                        if (label != null) {
+                            pointAt(label)
+                            delay(RING_PREVIEW)
+                        }
+                        val held = label != null && reader.hold(label, approvedRisky = approved, expectRiskyMatch = act.risky)
+                        pointAt(null)
+                        if (held) delay(ACT_SETTLE)
+                        held
+                    }
+                    "type" -> {
+                        val wrote = label != null && reader.writeAutonomous(label, act.write, act.submit, allowChat = taskApproved)
+                        if (wrote) delay(SUGGESTIONS)
+                        wrote
+                    }
+                    "swipe" -> {
+                        val swiped = reader.swipe(act.direction.ifEmpty { "up" })
+                        if (swiped) delay(ACT_SETTLE)
+                        swiped
+                    }
+                    "back" -> {
+                        val backed = reader.goBack()
+                        if (backed) delay(ACT_SETTLE)
+                        backed
+                    }
+                    "home" -> {
+                        val homed = reader.goHome()
+                        if (homed) delay(ACT_SETTLE)
+                        homed
+                    }
+                    else -> false
+                }
+                Log.i(TAG, "Autonomous ${act.action}: ${if (ok) "ok" else "failed"}")
+                val screen = reader.read() ?: return@enter refuse()
+                val written = if (act.action == "type") ok else null
+                ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED, written = written, acted = ok) }
+            }
+        }
     }
 
     // --- Writing ---
@@ -655,10 +787,14 @@ class MadadService : AccessibilityService() {
         nudgesLeft = 0
         misses = 0
         inMoneyApp = false
+        deviceLocked = false
         howToTake = null
         photo = null
         offer = null
         allowed = ""
+        taskApproved = false
+        pendingRiskyTarget = null
+        approvedRisky = null
         PaperCamera.close()
     }
 
@@ -673,8 +809,15 @@ class MadadService : AccessibilityService() {
             is Incoming.Heard -> {
                 understood = true
                 earlier = Earlier.recent(earlier + Earlier(now(), message.text, lastScreen?.appName.orEmpty()), now())
-                offer?.let { allowed = if (message.allows) it.write else "" }
+                val pendingOffer = offer
                 offer = null
+                if (pendingOffer != null) {
+                    applyApproval(pendingOffer, message.allows)
+                } else {
+                    // Single-use risky approval never survives a new spoken utterance.
+                    approvedRisky = null
+                    pendingRiskyTarget = null
+                }
                 howToTake = null
                 said = null
                 pointAt(null) // They want something new, so the old step no longer counts.
@@ -696,6 +839,23 @@ class MadadService : AccessibilityService() {
             }
             is Incoming.Say -> {
                 offer = message.offer.takeIf { !message.done }
+                when (offer?.kind) {
+                    "task" -> {
+                        taskApproved = false
+                        pendingRiskyTarget = null
+                        approvedRisky = null
+                    }
+                    "risky" -> {
+                        approvedRisky = null
+                        val lbl = labelNumber(message.target)
+                        val screen = lastScreen
+                        pendingRiskyTarget = if (screen != null && lbl != null) {
+                            ApprovedRisky(screen.app, lbl.text, lbl.role, Rect(lbl.box))
+                        } else {
+                            null
+                        }
+                    }
+                }
                 rememberAnswer(message.text)
                 // They must see exactly what would be written before they allow it.
                 val write = offer?.write.orEmpty()
@@ -715,6 +875,7 @@ class MadadService : AccessibilityService() {
                 speakAside(Speech(message.text) { speaker.say(message.text, message.audio) })
                 write(labelNumber(message.target), message.write)
             }
+            is Incoming.Act -> execute(message)
             is Incoming.Photo -> {
                 saidBack = true
                 takePhoto(Speech(message.text) { speaker.say(message.text, message.audio) })
@@ -795,6 +956,8 @@ class MadadService : AccessibilityService() {
         const val ALREADY_OPEN = 3_000L
         const val CHECK_OPEN = 400L
         const val FOLLOW = 300L
+        const val RING_PREVIEW = 300L // Brief ring highlight so the user sees what Madad is tapping.
+        const val ACT_SETTLE = 1_100L // Wait for UI transition after an autonomous tap/swipe/back.
         const val SUGGESTIONS = 1_200L // Until the app shows what it found for the words.
         const val CARD_STAYS = 5_000L
 

@@ -73,6 +73,14 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("keepsRunning", false)
         set(value) = prefs.edit { putBoolean("keepsRunning", value) }
 
+    /**
+     * True when Madad asks permission once per task (and again before sending/calling/posting) and then operates
+     * apps autonomously. False falls back to ring-only voice guidance.
+     */
+    var autonomousMode: Boolean
+        get() = prefs.getBoolean("autonomousMode", true)
+        set(value) = prefs.edit { putBoolean("autonomousMode", value) }
+
     /** Android keeps only a weak hold on this, so it must stay in a field. */
     private var watcher: SharedPreferences.OnSharedPreferenceChangeListener? = null
 

@@ -127,6 +127,8 @@ export type ClientMessage =
       device?: DeviceContext;
       /** What they asked before, oldest first. */
       earlier?: Earlier[];
+      /** True when the phone can execute approved actions autonomously (ask once per task + risky gates). */
+      autonomous?: boolean;
       screen: Screen;
     })
   /**
@@ -142,6 +144,8 @@ export type ClientMessage =
       why: "changed" | "interrupted" | "stuck";
       deviceState?: DeviceState;
       written?: boolean;
+      /** After an autonomous `act`, whether the phone carried out the action. */
+      acted?: boolean;
       screen: Screen;
     })
   /** They pressed one of the two buttons under an `offer`. */
@@ -153,7 +157,23 @@ export type ClientMessage =
 export interface Offer {
   yes: string;
   write: string;
+  /** "task" approves autonomous execution for this task; "risky" approves one sensitive action. */
+  kind?: "task" | "risky";
 }
+
+export type AutoAction =
+  | "open_app"
+  | "open_chat"
+  | "open_setting"
+  | "play_media"
+  | "tap"
+  | "hold"
+  | "type"
+  | "swipe"
+  | "back"
+  | "home";
+
+export type SwipeDirection = "up" | "down" | "left" | "right";
 
 export type ServerMessage = { id?: number } & (
   /** `allows` is true if this was a clear yes to an `offer`. */
@@ -190,6 +210,22 @@ export type ServerMessage = { id?: number } & (
    * checks the box and the words itself. Then it sends the new screen, with `written`.
    */
   | { type: "fill"; say: string; audio: string; target: number; text: string }
+  /**
+   * Executes one approved autonomous action on the phone, then sends the resulting screen with `acted`.
+   * The phone itself verifies that the user approved the task (and for `risky` actions, that exact action).
+   */
+  | {
+      type: "act";
+      say: string;
+      audio: string;
+      action: AutoAction;
+      target?: number;
+      text?: string;
+      submit?: boolean;
+      app?: string;
+      direction?: SwipeDirection;
+      risky?: boolean;
+    }
   /**
    * They asked about a paper. The phone says this and opens the camera, or goes back to it if the last photo was
    * not clear. Then it sends the photo that they take.

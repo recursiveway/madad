@@ -1,12 +1,16 @@
 package com.madad.app
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityService.GestureResultCallback
 import android.accessibilityservice.AccessibilityService.ScreenshotResult
 import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
+import android.accessibilityservice.GestureDescription
+import android.app.KeyguardManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
@@ -67,15 +71,34 @@ internal fun isDraggable(type: String, hasRange: Boolean, canSet: Boolean, canSt
  * [deviceState] says how the phone is set at that moment.
  * [veil] takes Madad's own card and ring off the screen for a moment, and puts them back.
  */
+/** Exact identity of a risky UI element the user approved under the orange ring. */
+data class ApprovedRisky(val app: String, val text: String, val role: String, val box: Rect) {
+    /** True when the candidate on screen is still the exact same app and control that was approved. */
+    fun matches(app: String, text: String, role: String, box: Rect): Boolean {
+        if (this.app != app || this.text != text || this.role != role) return false
+        if (this.text.isNotEmpty()) return true
+        return kotlin.math.abs(this.box.left - box.left) < 60 &&
+            kotlin.math.abs(this.box.top - box.top) < 60 &&
+            kotlin.math.abs(this.box.right - box.right) < 60 &&
+            kotlin.math.abs(this.box.bottom - box.bottom) < 60
+    }
+}
+
 class ScreenReader(
     private val service: AccessibilityService,
     private val deviceState: () -> DeviceState,
     private val veil: (on: Boolean) -> Unit,
+    private val passTouches: (on: Boolean) -> Unit = {},
 ) {
     private val settingsApps by lazy { SettingDestination.settingsApps(service) }
+    private val keyguard by lazy { service.getSystemService(KeyguardManager::class.java) }
 
-    /** The screen, or null when we must not look: at a banking or UPI app, or at a page about the phone's lock. */
+    /** True while the lock screen / PIN keypad is active. Madad never reads, screenshots, or swipes it. */
+    fun isLocked(): Boolean = keyguard?.isKeyguardLocked == true
+
+    /** The screen, or null when we must not look: while locked, at a banking/UPI app, or at a sensitive settings page. */
     suspend fun read(): Screen? = withContext(Dispatchers.Default) {
+        if (isLocked()) return@withContext null
         // Check every window, because in split screen a banking app can sit beside the one in use.
         for (window in appWindows()) {
             val app = window.root?.packageName?.toString().orEmpty()
@@ -166,12 +189,181 @@ class ScreenReader(
         false
     }
 
-    private fun mayWriteIn(node: AccessibilityNodeInfo, app: String): Boolean {
-        if (!node.isEditable || node.isPassword || !node.isEnabled) return false
+    private fun boxNames(node: AccessibilityNodeInfo): List<String> {
         // Without a hint of its own, an app may put the hint in as a text.
         val hint = if (node.isShowingHintText) node.text else node.hintText
-        val names = listOfNotNull(hint, node.contentDescription, node.viewIdResourceName).map { it.toString() }
-        return AppGuard.mayWriteIn(app, appName(app), names, isPlainText(node.inputType), settingsApps)
+        return listOfNotNull(hint, node.contentDescription, node.viewIdResourceName).map { it.toString() }
+    }
+
+    private fun mayWriteIn(node: AccessibilityNodeInfo, app: String): Boolean {
+        if (!node.isEditable || node.isPassword || !node.isEnabled) return false
+        return AppGuard.mayWriteIn(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps)
+    }
+
+    private fun mayWriteAutonomous(node: AccessibilityNodeInfo, app: String, allowChat: Boolean): Boolean {
+        if (!node.isEditable || node.isPassword || !node.isEnabled) return false
+        return AppGuard.mayWriteAutonomous(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps, allowChat)
+    }
+
+    private fun maySubmitAutonomous(node: AccessibilityNodeInfo, app: String): Boolean {
+        if (!node.isEditable || node.isPassword || !node.isEnabled) return false
+        return AppGuard.maySubmitBox(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps)
+    }
+
+    /**
+     * Taps [label] autonomously (using ACTION_CLICK when clickable, or a synthetic gesture at its bounding box).
+     * Enforces all client-side safety checks: never acts while locked, in money/sensitive apps, on message links,
+     * on Madad's accessibility toggle, or on risky buttons unless [approvedRisky] matches this exact element.
+     */
+    suspend fun tap(label: Label, approvedRisky: ApprovedRisky? = null, expectRiskyMatch: Boolean = false): Boolean =
+        press(label, longPress = false, approvedRisky = approvedRisky, expectRiskyMatch = expectRiskyMatch)
+
+    /** Long-presses [label] autonomously, with the same client-side safety checks as [tap]. */
+    suspend fun hold(label: Label, approvedRisky: ApprovedRisky? = null, expectRiskyMatch: Boolean = false): Boolean =
+        press(label, longPress = true, approvedRisky = approvedRisky, expectRiskyMatch = expectRiskyMatch)
+
+    private suspend fun press(
+        label: Label,
+        longPress: Boolean,
+        approvedRisky: ApprovedRisky?,
+        expectRiskyMatch: Boolean,
+    ): Boolean = withContext(Dispatchers.Default) {
+        if (isLocked()) return@withContext false
+        val current = read() ?: return@withContext false
+        val target = label.press
+        if (!target.refresh() || !target.isVisibleToUser) return@withContext false
+        val window = windowInUse() ?: return@withContext false
+        if (target.windowId != window.id && popupsOver(window).none { it.id == target.windowId }) return@withContext false
+
+        val app = target.packageName?.toString().orEmpty()
+        val liveText = textOf(target)
+        val labelText = label.text.ifBlank { liveText }
+        val box = Rect().also(target::getBoundsInScreen)
+        if (box.isEmpty) return@withContext false
+
+        if (AppGuard.isLinkTarget(labelText, app) || AppGuard.isMadadInSettings(app, labelText, settingsApps)) {
+            Log.w(TAG, "Refused unsafe target: $labelText")
+            return@withContext false
+        }
+
+        val hasBottomCompose = current.labels.any { other ->
+            other.role == "input" && other.box.top * 1000 / current.height.coerceAtLeast(1) > 650 &&
+                !Regex("search|find|खोज|सर्च|ढूंढ", RegexOption.IGNORE_CASE).containsMatchIn(other.text)
+        }
+        val topPm = box.top * 1000 / current.height.coerceAtLeast(1)
+        val leftPm = box.left * 1000 / current.width.coerceAtLeast(1)
+        val isRisky = AppGuard.isRiskyTarget(labelText, label.more) ||
+            AppGuard.isUnnamedRiskyIcon(labelText, label.more, topPm, leftPm, hasBottomCompose)
+        // If this tap is risky OR uses a risky approval, verify the live refreshed node still matches what was approved.
+        if (isRisky || expectRiskyMatch) {
+            val verifiedText = if (label.text.isNotEmpty() && liveText.isNotEmpty()) liveText else labelText
+            val matched = approvedRisky != null && approvedRisky.matches(app, verifiedText, label.role, box)
+            if (!matched) {
+                Log.w(TAG, "Refused risky target without matching approval: app=$app text=$verifiedText")
+                return@withContext false
+            }
+        }
+
+        val action = if (longPress) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+        val nativeOk = if (longPress) target.isLongClickable && target.performAction(action)
+        else target.isClickable && target.performAction(action)
+        if (nativeOk) return@withContext true
+
+        dispatchTap(box.centerX().toFloat(), box.centerY().toFloat(), durationMs = if (longPress) 650L else 70L)
+    }
+
+    /**
+     * Writes [text] into [label] during an approved autonomous task, optionally submitting via IME Enter
+     * ONLY in search boxes (never in chat compose boxes).
+     */
+    suspend fun writeAutonomous(label: Label, text: String, submit: Boolean, allowChat: Boolean): Boolean = withContext(Dispatchers.Default) {
+        if (isLocked() || !AppGuard.isWritable(text) || read() == null) return@withContext false
+        val box = label.press
+        if (!box.refresh() || !box.isVisibleToUser || windowInUse()?.id != box.windowId) return@withContext false
+        val app = box.packageName?.toString().orEmpty()
+        if (!mayWriteAutonomous(box, app, allowChat)) {
+            Log.w(TAG, "Refused autonomous write in box: ${box.viewIdResourceName}")
+            return@withContext false
+        }
+
+        if (!box.isFocused) {
+            box.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            box.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            delay(80)
+        }
+        val words = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+        if (!box.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, words)) return@withContext false
+        var verified = false
+        repeat(WRITE_LOOKS) {
+            delay(WRITING)
+            if (box.refresh() && box.text?.contains(text) == true) {
+                verified = true
+                return@repeat
+            }
+        }
+        val allowSubmit = submit && maySubmitAutonomous(box, app)
+        if (submit && !allowSubmit) Log.w(TAG, "Blocked IME Enter in non-search box: ${box.viewIdResourceName}")
+        if (verified && allowSubmit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            delay(150)
+            box.performAction(AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        verified
+    }
+
+    /** Swipes in [direction] ("up", "down", "left", "right") via accessibility gesture. Never swipes the lock screen. */
+    suspend fun swipe(direction: String): Boolean {
+        if (isLocked() || read() == null) return false
+        val size = service.displaySize()
+        val cx = size.x / 2f
+        val cy = size.y / 2f
+        val (x1, y1, x2, y2) = when (direction) {
+            "down" -> listOf(cx, size.y * 0.25f, cx, size.y * 0.75f)
+            "left" -> listOf(size.x * 0.80f, cy, size.x * 0.20f, cy)
+            "right" -> listOf(size.x * 0.20f, cy, size.x * 0.80f, cy)
+            else -> listOf(cx, size.y * 0.75f, cx, size.y * 0.25f) // "up" scrolls down
+        }
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        return dispatchStroke(path, durationMs = 350L)
+    }
+
+    fun goBack(): Boolean = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+
+    fun goHome(): Boolean = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+
+    private suspend fun dispatchTap(x: Float, y: Float, durationMs: Long): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        return dispatchStroke(path, durationMs)
+    }
+
+    private suspend fun dispatchStroke(path: Path, durationMs: Long): Boolean = withContext(Dispatchers.Main) {
+        passTouches(true)
+        try {
+            delay(40)
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+                .build()
+            suspendCancellableCoroutine { cont ->
+                val dispatched = service.dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    null,
+                )
+                if (!dispatched && cont.isActive) cont.resume(false)
+            }
+        } finally {
+            passTouches(false)
+        }
     }
 
     /** The box that they are writing in, or null. It must stay free. */
@@ -497,7 +689,7 @@ class ScreenReader(
         repeat(3) {
             val (picture, error) = takeOnce(ask)
             if (error != AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) return picture
-            delay(400) // Android allows only so many pictures per second.
+            delay(500) // Android allows only so many pictures per second.
         }
         return null
     }

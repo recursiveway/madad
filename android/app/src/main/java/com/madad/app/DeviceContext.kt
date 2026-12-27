@@ -1,6 +1,7 @@
 package com.madad.app
 
 import android.app.NotificationManager
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -13,6 +14,7 @@ import android.os.Environment
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.AlarmClock
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.WindowInsets
@@ -303,6 +305,25 @@ class DeviceReader(private val context: Context) {
     fun appToOpen(packageName: String): Intent? {
         if (packageName.isEmpty() || installedApps(only = packageName).isEmpty()) return null
         return read { context.packageManager.getLaunchIntentForPackage(packageName) }
+    }
+
+    /**
+     * Asks a music app (Spotify, YouTube Music) to play or search for [query] directly, falling back to
+     * opening the app normally if it does not expose MEDIA_PLAY_FROM_SEARCH.
+     */
+    fun playMediaIntent(packageName: String, query: String): Intent? {
+        if (packageName.isEmpty() || installedApps(only = packageName).isEmpty()) return null
+        if (query.isNotBlank()) {
+            val play = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                setPackage(packageName)
+                putExtra(SearchManager.QUERY, query)
+                putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+            }
+            if (read { context.packageManager.resolveActivity(play, PackageManager.MATCH_DEFAULT_ONLY) } != null) {
+                return play
+            }
+        }
+        return appToOpen(packageName)
     }
 
     private fun ringtoneTitle(): String? = read {

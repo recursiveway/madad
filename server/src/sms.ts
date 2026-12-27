@@ -10,17 +10,31 @@ export const ASK_FAMILY = "कुछ भी करने से पहले घ
 // Written without the dots under letters.
 const word = (words: string) => new RegExp(`(?<![\\p{L}\\p{M}])(?:${words})(?![\\p{L}\\p{M}])`, "iu");
 const MESSAGE = word("मैसेज|मेसेज|मैसेजेस|संदेश|एसएमएस|लिंक|messages?|sms|link");
-const ASKS_ABOUT_IT = word(
-  "यह|ये|यहां|इस|इसे|इसका|इसकी|इसके|इसमें|क्या|मतलब|सच|सच्चा|असली|नकली|सही|धोखा|फ्रॉड|फर्जी|पढ|पढो|पढना|पढकर|समझ|समझा|समझाओ|समझना|this|what|true|real|fake|fraud|scam|read|mean|means",
-);
 const MEANING = word("मतलब|सच|सच्चा|सच्ची|असली|नकली|धोखा|फ्रॉड|फर्जी|ठगी|पढ|पढो|पढना|पढकर|समझ|समझा|समझाओ|समझना|real|true|fake|fraud|scam|read|mean|means");
+const WHAT_SAYS = word("क्या|लिखा|कह|बता|मतलब|सच|सच्चा|सच्ची|असली|नकली|सही|धोखा|फ्रॉड|फर्जी|ठगी|पढ|पढो|पढना|पढकर|समझ|समझा|समझाओ|समझना|what|say|says|written|true|real|fake|fraud|scam|read|mean|means");
+/** Actions done ON a message (send, unsend, delete, open, reply, forward, copy) — not asking what it means. */
+const MESSAGE_ACTION = word(
+  "भेज|भेजो|भेजें|भेजना|भेजनी|लिख|लिखो|लिखना|अनसेंड|डिलीट|मिटा|मिटाओ|मिटाएं|हटा|हटाओ|हटाएं|फॉरवर्ड|फ़ॉरवर्ड|रिप्लाई|जवाब|कॉपी|कापी|खोल|खोलो|खोलना|खोलें|" +
+    "send|sending|sent|unsend|delete|remove|erase|forward|reply|copy|open|click|tap|press",
+);
+/** Polite Hindi request opener "क्या आप / क्या तुम" ("Can you...?") — not asking what a message says. */
+const POLITE_CAN_YOU = /(?<![\p{L}\p{M}])क्या\s+(?:आप|तुम)(?![\p{L}\p{M}])/iu;
 const LINK = /लिंक|\blink/iu;
 const OPEN = /खोल|खुल|दबा|क्लिक|\b(?:open|click|press|tap)/iu;
 
 const plain = (text: string) => withoutDots(text).normalize("NFC");
 
-/** "यह मैसेज क्या कह रहा है", "इस मैसेज में लिखा है स्टोरेज भर गया, सच है?" */
-export const asksAboutMessage = (text: string) => MESSAGE.test(plain(text)) && ASKS_ABOUT_IT.test(plain(text));
+/**
+ * "यह मैसेज क्या कह रहा है", "इस मैसेज में लिखा है स्टोरेज भर गया, सच है?"
+ * False for actions on a message such as "क्या आप इन्हें message भेज सकते हो?", "इस message को unsend कर दो", or "Instagram पे शुभम के messages खोलो".
+ */
+export const asksAboutMessage = (text: string) => {
+  const clean = plain(text);
+  if (!MESSAGE.test(clean)) return false;
+  if (MEANING.test(clean)) return true;
+  if (MESSAGE_ACTION.test(clean)) return false;
+  return WHAT_SAYS.test(clean.replace(POLITE_CAN_YOU, " "));
+};
 
 /** "इस मैसेज का मतलब क्या है". Then it is read and checked, and nothing in it is used for something else. */
 export const asksWhatItMeans = (text: string) => MEANING.test(plain(text));

@@ -73,7 +73,8 @@ async function send<T>(
 /** What people say about their phone. The words on screen are English, and the rest is easily misheard. */
 const PHONE_WORDS = [
   "Settings", "Brightness", "Font", "Text size", "Ringtone", "Volume", "Silent", "Wi-Fi", "Hotspot", "Bluetooth",
-  "Alarm", "YouTube", "Camera", "Gallery", "अक्षर", "आवाज़", "घंटी", "रोशनी", "सेटिंग्स",
+  "Alarm", "YouTube", "YouTube Music", "YT Music", "Spotify", "Instagram", "Reels", "Playlist", "Camera", "Gallery",
+  "अक्षर", "आवाज़", "घंटी", "रोशनी", "सेटिंग्स",
 ];
 
 /** Speech to text. The REST endpoint takes up to 30 seconds of audio. */

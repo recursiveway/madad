@@ -95,6 +95,65 @@ class WritingTest {
     }
 
     @Test
+    fun `autonomous mode allows search in Spotify, YT Music, WhatsApp, and Instagram, and chat compose only when allowed`() {
+        assertTrue(AppGuard.mayWriteAutonomous("com.spotify.music", "Spotify", listOf("What do you want to listen to?"), true))
+        assertTrue(AppGuard.mayWriteAutonomous("com.google.android.apps.youtube.music", "YT Music", listOf("Search songs, albums, artists"), true))
+        assertTrue(AppGuard.mayWriteAutonomous("com.whatsapp", "WhatsApp", listOf("Ask Meta AI or Search"), true))
+        assertTrue(AppGuard.mayWriteAutonomous("com.instagram.android", "Instagram", listOf("Search messages"), true))
+
+        // Chat compose box requires allowChat = true.
+        assertFalse(AppGuard.mayWriteAutonomous("com.whatsapp", "WhatsApp", listOf("Message"), true, allowChat = false))
+        assertTrue(AppGuard.mayWriteAutonomous("com.whatsapp", "WhatsApp", listOf("Message"), true, allowChat = true))
+        assertTrue(AppGuard.mayWriteAutonomous("com.instagram.android", "Instagram", listOf("Message..."), true, allowChat = true))
+
+        // Secrets, money apps, and settings remain strictly blocked even with allowChat = true.
+        assertFalse(AppGuard.mayWriteAutonomous("com.phonepe.app", "PhonePe", listOf("Search"), true, allowChat = true))
+        assertFalse(AppGuard.mayWriteAutonomous("com.android.settings", "Settings", listOf("Search settings"), true, allowChat = true))
+        assertFalse(AppGuard.mayWriteAutonomous("com.instagram.android", "Instagram", listOf("Enter OTP"), true, allowChat = true))
+        assertFalse(AppGuard.mayWriteAutonomous("com.instagram.android", "Instagram", listOf("Password"), true, allowChat = true))
+        assertFalse(AppGuard.mayWriteAutonomous("com.whatsapp", "WhatsApp", listOf("Enter amount"), true, allowChat = true))
+        assertFalse(AppGuard.mayWriteAutonomous("com.whatsapp", "WhatsApp", listOf("Search"), isPlainText = false, allowChat = true))
+    }
+
+    @Test
+    fun `maySubmitBox allows Enter only in search boxes and never in chat compose boxes`() {
+        assertTrue(AppGuard.maySubmitBox("com.spotify.music", "Spotify", listOf("What do you want to listen to?"), true))
+        assertTrue(AppGuard.maySubmitBox("com.google.android.apps.youtube.music", "YT Music", listOf("Search songs, albums, artists"), true))
+        assertTrue(AppGuard.maySubmitBox("com.whatsapp", "WhatsApp", listOf("Ask Meta AI or Search"), true))
+        assertTrue(AppGuard.maySubmitBox("com.instagram.android", "Instagram", listOf("Search messages"), true))
+
+        // Chat / comment / reply compose boxes MUST NEVER submit on Enter!
+        assertFalse(AppGuard.maySubmitBox("com.whatsapp", "WhatsApp", listOf("Message"), true))
+        assertFalse(AppGuard.maySubmitBox("com.whatsapp", "WhatsApp", listOf("Type a message"), true))
+        assertFalse(AppGuard.maySubmitBox("com.instagram.android", "Instagram", listOf("Message..."), true))
+        assertFalse(AppGuard.maySubmitBox("com.instagram.android", "Instagram", listOf("Add a comment"), true))
+        assertFalse(AppGuard.maySubmitBox("com.instagram.android", "Instagram", listOf("Reply"), true))
+        assertFalse(AppGuard.maySubmitBox("com.phonepe.app", "PhonePe", listOf("Search"), true))
+    }
+
+    @Test
+    fun `detects risky targets, unnamed send icons, links, and Madad settings toggle`() {
+        for (risky in listOf(
+            "Send", "Send message", "भेजें", "Video call", "Voice call", "Call Ashu", "वीडियो कॉल",
+            "Book Auto", "Book Bike", "Confirm pickup", "Follow", "Like", "Subscribe", "Comment", "Reply", "Submit", "Proceed to pay", "Cancel ride",
+            "Unsend", "अनसेंड", "Unsend message", "Delete", "Delete message", "Post", "Share", "Forward", "Buy", "Pay", "Order", "Block", "Report", "Uninstall", "Log out",
+        )) assertTrue(risky, AppGuard.isRiskyTarget(risky))
+
+        assertTrue(AppGuard.isRiskyTarget("", listOf("Book Auto")))
+        assertTrue(AppGuard.isUnnamedRiskyIcon("", emptyList(), boxTopPerMille = 900, boxLeftPerMille = 860, hasBottomCompose = true))
+        assertFalse(AppGuard.isUnnamedRiskyIcon("", emptyList(), boxTopPerMille = 900, boxLeftPerMille = 860, hasBottomCompose = false))
+
+        for (safe in listOf(
+            "Messages", "Direct", "Search", "Shubham", "Play", "Pause", "Next", "Home", "Back", "Calls", "Call info", "End call", "Auto ₹59",
+        )) assertFalse(safe, AppGuard.isRiskyTarget(safe))
+
+        assertTrue(AppGuard.isLinkTarget("https://example.com/x", "com.whatsapp"))
+        assertFalse(AppGuard.isLinkTarget("https://example.com/x", "com.android.chrome"))
+        assertTrue(AppGuard.isMadadInSettings("com.android.settings", "Madad"))
+        assertFalse(AppGuard.isMadadInSettings("com.instagram.android", "Madad"))
+    }
+
+    @Test
     fun `keeps the last twenty requests of one hour`() {
         val now = 10 * Earlier.KEEP_MS
         val old = Earlier(now - Earlier.KEEP_MS - 1, "old", "")

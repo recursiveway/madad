@@ -96,6 +96,7 @@ fun SetupScreen(
         }
 
         if (buttonOn) ShowButtonSwitch(settings)
+        AutonomousModeSwitch(settings)
         ServerStep(settings, serverWorks) { serverWorks = it }
         PeopleStep(settings, people, hasPeople, onPickContact) { people = it }
 
@@ -120,9 +121,9 @@ fun SetupScreen(
                     "without banking and UPI apps. It stops when the task is done, and it does not read banking or UPI apps.",
             )
             Text(
-                "It never presses anything and never changes a setting. It can open the WhatsApp chat of a person from " +
-                    "your family list, the calling app with that person's number, a page of the phone's settings, or an " +
-                    "app. Only the person holding the phone can start the call or change something.",
+                "When automatic mode is on, Madad asks your permission once before starting a task, then taps and " +
+                    "searches for you. It always asks again before sending a message, calling, posting, or deleting, " +
+                    "and never reads or touches banking/UPI apps, passwords, or links in messages.",
             )
             Text(
                 "If a place or something to search for has to be written, it shows the words and asks first. It writes " +
@@ -170,6 +171,34 @@ private fun stepsToKeepRunning(osSkin: String): List<String> = when (osSkin) {
         "Permissions: allow Background pop-ups. Without it, Madad may not open a chat by itself.",
     )
     else -> listOf("Battery: Unrestricted")
+}
+
+/** Lets the user choose between ask-first autonomous execution and ring-only voice guidance. */
+@Composable
+private fun AutonomousModeSwitch(settings: Settings) {
+    var autonomous by remember { mutableStateOf(settings.autonomousMode) }
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+        Row(
+            Modifier
+                .toggleable(value = autonomous, role = Role.Switch) {
+                    autonomous = it
+                    settings.autonomousMode = it
+                }
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Operate apps automatically (ask first)", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    if (autonomous) "Asks once before starting, then operates the app. Asks again before sending or calling."
+                    else "Guide-only mode: shows the orange ring and lets you tap every button.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Switch(checked = autonomous, onCheckedChange = null)
+        }
+    }
 }
 
 /** The same choice as "छिपाएँ" under the button itself. */

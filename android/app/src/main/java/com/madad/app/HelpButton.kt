@@ -154,6 +154,14 @@ class HelpButton(
     /** Puts the button back at its place after the phone is turned. */
     fun keepOnScreen() = settle(glide = false)
 
+    /** Lets synthetic accessibility gestures pass straight through the button. */
+    fun passTouches(on: Boolean) {
+        val next = if (on) place.flags or LayoutParams.FLAG_NOT_TOUCHABLE else place.flags and LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        if (next == place.flags) return
+        place.flags = next
+        if (root.isAttachedToWindow) windows.updateViewLayout(root, place)
+    }
+
     private fun settle(glide: Boolean) {
         if (dragging) return
         val safe = context.safeArea()

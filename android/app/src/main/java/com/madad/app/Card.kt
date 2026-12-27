@@ -139,6 +139,8 @@ class Card(private val context: Context) {
         place.height = root.measuredHeight
         place.x = safe.left + (safe.width - place.width) / 2
         place.y = byHand?.let { inside(it, safe) } ?: if (atTop || stoodAtTop) safe.top else safe.bottom - place.height
+        // Keep the display awake while a task card is visible so the phone doesn't lock mid-task.
+        place.flags = place.flags or LayoutParams.FLAG_KEEP_SCREEN_ON
         root.visibility = View.VISIBLE
         windows.updateViewLayout(root, place)
         if (isNew) appear()
@@ -149,6 +151,11 @@ class Card(private val context: Context) {
         shown = emptyList()
         byHand = null
         dragging = false
+        val cleared = place.flags and LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+        if (cleared != place.flags) {
+            place.flags = cleared
+            if (root.isAttachedToWindow) windows.updateViewLayout(root, place)
+        }
     }
 
     private fun inside(top: Int, safe: IntRect) = top.coerceIn(safe.top, maxOf(safe.top, safe.bottom - place.height))
@@ -190,6 +197,14 @@ class Card(private val context: Context) {
     /** Takes the card out of a picture of the screen, and puts it back. */
     fun veil(on: Boolean) {
         if (root.visibility != View.GONE) root.visibility = if (on) View.INVISIBLE else View.VISIBLE
+    }
+
+    /** Lets synthetic accessibility gestures pass straight through the card without flickering it. */
+    fun passTouches(on: Boolean) {
+        val next = if (on) place.flags or LayoutParams.FLAG_NOT_TOUCHABLE else place.flags and LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        if (next == place.flags) return
+        place.flags = next
+        if (root.isAttachedToWindow) windows.updateViewLayout(root, place)
     }
 
     /**

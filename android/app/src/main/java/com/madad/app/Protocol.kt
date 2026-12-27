@@ -48,7 +48,7 @@ class Earlier(val at: Long, val asked: String, val appName: String, var answer: 
 }
 
 /** Madad asks whether it may do something itself. [write] has the exact words that it would write, or is empty. */
-class Offer(val yes: String, val write: String)
+class Offer(val yes: String, val write: String, val kind: String = "")
 
 /** Times of day and running timers, such as 01:23, 1:02:03 and 12:45 PM. */
 private val CLOCK = Regex("""\b\d{1,2}:\d{2}(:\d{2})?([\s\u00A0\u202F]?[ap]\.?m\b)?""", RegexOption.IGNORE_CASE)
@@ -147,7 +147,15 @@ data class Screen(
 }
 
 object Outgoing {
-    fun speak(wav: ByteArray, people: List<Person>, device: DeviceContext, earlier: List<Earlier>, now: Long, screen: Screen): JSONObject = JSONObject()
+    fun speak(
+        wav: ByteArray,
+        people: List<Person>,
+        device: DeviceContext,
+        earlier: List<Earlier>,
+        now: Long,
+        screen: Screen,
+        autonomous: Boolean = false,
+    ): JSONObject = JSONObject()
         .put("type", "speak")
         .put("audio", Base64.encodeToString(wav, Base64.NO_WRAP))
         .put("names", JSONArray(people.map { it.name }))
@@ -168,17 +176,19 @@ object Outgoing {
                 .put("appName", it.appName)
                 .put("answer", it.answer.take(Earlier.LONGEST_ANSWER))
         }))
+        .apply { if (autonomous) put("autonomous", true) }
         .put("screen", screen.toJson())
 
     /** Why a screen is sent during a task. See protocol.ts for what each one means. */
     enum class Why { CHANGED, INTERRUPTED, STUCK }
 
-    /** [written] is given after a [Incoming.Fill]: whether the words really are in the box. */
-    fun screen(screen: Screen, why: Why, written: Boolean? = null): JSONObject = JSONObject()
+    /** [written] is given after a [Incoming.Fill]; [acted] is given after an autonomous [Incoming.Act]. */
+    fun screen(screen: Screen, why: Why, written: Boolean? = null, acted: Boolean? = null): JSONObject = JSONObject()
         .put("type", "screen")
         .put("why", why.name.lowercase())
         .put("deviceState", screen.deviceState?.toJson())
         .put("written", written)
+        .put("acted", acted)
         .put("screen", screen.toJson())
 
     /** They pressed one of the two buttons under an [Offer]. */
@@ -240,6 +250,19 @@ sealed interface Incoming {
     /** Write [write] into the box with the number [target], if they allowed exactly these words. Then send the screen. */
     class Fill(val text: String, val audio: ByteArray?, val target: Int, val write: String) : Incoming
 
+    /** Execute one approved autonomous action on the phone, then send the resulting screen. */
+    class Act(
+        val text: String,
+        val audio: ByteArray?,
+        val action: String,
+        val target: Int = 0,
+        val write: String = "",
+        val submit: Boolean = false,
+        val app: String = "",
+        val direction: String = "",
+        val risky: Boolean = false,
+    ) : Incoming
+
     /** They asked about a paper. Say this, open the camera, or go back to it, and send the photo that they take. */
     class Photo(val text: String, val audio: ByteArray?) : Incoming
 
@@ -270,9 +293,20 @@ sealed interface Incoming {
                     done = json.getBoolean("done"),
                     listen = json.optBoolean("listen"),
                     callHome = json.optBoolean("callHome"),
-                    offer = json.optJSONObject("offer")?.let { Offer(it.getString("yes"), it.getString("write")) },
+                    offer = json.optJSONObject("offer")?.let { Offer(it.getString("yes"), it.getString("write"), optional(it, "kind")) },
                 )
                 "fill" -> Fill(json.getString("say"), audio(json), json.getInt("target"), json.getString("text"))
+                "act" -> Act(
+                    text = json.getString("say"),
+                    audio = audio(json),
+                    action = json.getString("action"),
+                    target = json.optInt("target", 0),
+                    write = optional(json, "text"),
+                    submit = json.optBoolean("submit", false),
+                    app = optional(json, "app"),
+                    direction = optional(json, "direction"),
+                    risky = json.optBoolean("risky", false),
+                )
                 "photo" -> Photo(json.getString("say"), audio(json))
                 "wait" -> Wait(json.getInt("target"))
                 "error" -> when (json.getString("reason")) {

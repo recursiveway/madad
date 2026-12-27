@@ -75,24 +75,24 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 
 ## Safety limits
 
-- Madad never presses anything itself. The grandparent always does the tapping, and the ring lets the tap through.
-- It writes only into a box for searching or for a place, and only words that it showed them and that they said yes to. That yes counts for these words in this task. The phone checks both itself, and refuses passwords, codes, amounts, e-mail, phone numbers, chats, the settings, banking apps, and every box that does not say what it is for. It writes no links and nothing that speaks of an OTP or a PIN. It never presses "search" or "send".
-- It never changes a setting of the phone. It only reads them, and the grandparent moves the switch or the slider.
-- It opens only three kinds of things by itself, and only one of them each time they ask for something or say yes:
-  - The WhatsApp chat of a person whose number the family saved. Plain code matches the spoken name to the saved one, not a model. If two people fit, it asks which one. It cannot call or send anything there.
-  - A page of the phone's settings, such as "Display". The phone has a fixed list of these pages, and the server can only name one of them. Pages for the screen lock, passwords or erasing the phone are not in it.
-  - An app that is on the phone, but not a banking or UPI app. The phone checks this itself, by a list of names, so a new or unusual one can be missed.
-- It opens no settings and no app while the screen shows a hang-up button, or when they ask what a message says. That would lead them out of the call, or take the message away before the fraud check. Plain code checks both.
-- If they press "Ashu ko phone karen" on the card, it opens the phone's calling app with the number filled in. They press the call button there themselves.
-- It listens only after a press, and after a question that it asked itself. A beep and a red button show it.
-- It makes the phone louder for a task if it is too quiet, and puts the volume back afterwards.
-- When they want to call one person, it is built not to point to a call button that would ring a group or somebody else. Before each call step the model lists who would be called, and the server refuses the step if that is not the right person. Plain code also checks the name of the button and the title of the chat, so a group is refused even if the model is sure. The model can still misread a screen, so they should look at the name before they press.
-- It never points to a link in a message. Plain code refuses that too.
-- It opens the camera only when they ask about a paper, and closes it when the photo is read or they leave. Plain code checks that they really said a word for a paper.
-- It looks at the screen only during a task, and stops when the task is done. If the connection drops, the server keeps the task for two minutes, so that it can go on.
-- It does not read the screen when a banking or UPI app is open. It says, "Yahan main madad nahi kar sakta." It does the same on the settings pages for the screen lock, passwords, fingerprint and face, and for erasing the phone. Those are known by their headings, in English and Hindi only.
-- With each request the server gets the kind of phone, how it is set (volume, text size, Wi-Fi and so on), whether it is moved through with buttons or by swiping, what they asked in the last hour, and the names of the apps on it. Banking and UPI apps are left out. The name of the ringtone goes with it, but not the name of a Wi-Fi network or an account.
-- With every bank message it adds, "OTP kisi ko mat bataiye."
+Madad supports two modes (switchable in Setup):
+
+- **Ask-First Autonomous Mode (default):**
+  - Before starting any task, Madad asks your permission once (with card buttons and voice listening) and never touches the screen until you say or tap yes. A **रोकें** (Stop) button stays on screen while it runs.
+  - Once approved, it executes safe navigation, search, and media playback steps itself (tapping, scrolling, typing in search boxes, opening apps). Pressing Enter (`ACTION_IME_ENTER`) is enforced in plain code to work **only** in search boxes — never in chat or comment compose boxes.
+  - Before any external, social, booking, or irreversible action — **sending a message, starting a call, booking a ride/order, paying, posting, sharing, following, liking, commenting, deleting, blocking, reporting, or tapping an unnamed send/action icon beside a compose bar** — Madad pauses with the orange ring around that exact button and asks again.
+  - Both the server and the phone bind that second approval to the exact app, button text, role, and bounds that were under the orange ring. If the screen changes before you say yes, the phone refuses to press anything.
+  - Plain code blocks reading, screenshotting, or swiping the **lock screen / PIN keypad** (`KeyguardManager.isKeyguardLocked`), caps autonomous steps and consecutive swipes to stop endless loops, and keeps the screen awake while a task card is open.
+- **Guide-Only Mode (when automatic mode is toggled off in Setup):**
+  - Madad never presses anything itself. The user does every tap, and the ring lets the tap through.
+  - It writes only into a box for searching or for a place, and only words that it showed them and that they said yes to. It never writes passwords, codes, amounts, e-mail, phone numbers, chats, or settings, and never presses "search" or "send".
+- **Hard limits that apply in BOTH modes:**
+  - It never reads or acts in banking or UPI apps (`AppGuard.isMoneyApp`), UPI PIN pages, or sensitive settings pages for screen lock, passwords, biometrics, and factory reset. It never toggles Madad itself in Accessibility settings.
+  - It never enters passwords, OTPs, PINs, CVVs, card numbers, amounts, or links, and never clicks a link in a message.
+  - It never changes a phone setting without user confirmation, and never opens a new app or settings page while a call is running.
+  - When calling one person, plain code verifies the open chat title and button so a group or wrong person is never called.
+  - It opens the camera only when asked about a paper, listens only after a button press or its own question, and looks at the screen only during an active task.
+  - With every bank message it adds, "OTP kisi ko mat bataiye."
 
 ## Tech stack
 
@@ -110,7 +110,7 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 |---|---|
 | Hear the Hindi request | Saaras v4 |
 | Understand whom and what they want | Sarvam 105B |
-| Decide the next step from a picture of the screen and its labels | Gemma 4, on Token Factory |
+| Decide the next step from a picture of the screen and its labels | deepseekv4.1-flash-1214, on Token Factory |
 | Decide the next step when no picture is possible | Sarvam 105B |
 | Speak the step | Bulbul v4 Flash, with a warm Hindi voice |
 | Check a message for fraud | Sarvam Prism |
@@ -118,7 +118,7 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 | Find out which words an app needs, and find them in a message | Sarvam 105B |
 | Explain an English bank SMS | Mayura translates it, then Sarvam 105B makes it simple |
 | Read a photo of a paper | Sarvam Document AI, twice |
-| Explain a paper | Sarvam 105B, and Gemma 4 checks the explanation |
+| Explain a paper | Sarvam 105B, and deepseekv4.1-flash-1214 checks the explanation |
 
 ### How Madad sees the screen
 
