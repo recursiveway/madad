@@ -28,6 +28,9 @@ export const fake = {
   beforePrism: async () => {},
   /** What Document AI reads on a photo, in each of its two modes. */
   page: { printed: [{ text: "Bill 1,240.00" }], mixed: [{ text: "Bill 1240" }] } as Record<string, object[]>,
+  /** How many times /text-to-speech and /translate were called. */
+  ttsCalls: 0,
+  translateCalls: 0,
   /** Called before each chat reply, for example to be slow. */
   before: async () => {},
 };
@@ -38,8 +41,12 @@ const server = Bun.serve({
   port: 0,
   routes: {
     "/speech-to-text": () => Response.json({ transcript: fake.heard }),
-    "/text-to-speech": () => Response.json({ audios: ["QUJD"] }),
+    "/text-to-speech": () => {
+      fake.ttsCalls++;
+      return Response.json({ audios: ["QUJD"] });
+    },
     "/translate": async (req) => {
+      fake.translateCalls++;
       const { input, target_language_code } = (await req.json()) as { input: string; target_language_code: string };
       return Response.json({ translated_text: target_language_code === "en-IN" ? `In English: ${input}` : input });
     },
@@ -101,6 +108,8 @@ export function resetFake(): void {
   fake.planned = [];
   fake.beforePrism = async () => {};
   fake.page = { printed: [{ text: "Bill 1,240.00" }], mixed: [{ text: "Bill 1240" }] };
+  fake.ttsCalls = 0;
+  fake.translateCalls = 0;
 }
 
 /** What the model says about a request. */

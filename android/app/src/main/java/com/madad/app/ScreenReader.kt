@@ -19,6 +19,7 @@ import android.graphics.RegionIterator
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputType
 import android.util.Base64
 import android.util.Log
@@ -35,6 +36,23 @@ import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 
 private val VALUE = Regex("[\\d.,%\\s]+")
+private val PERCENT_TEXT = Regex("""(\d{1,3})\s*%""")
+
+/** Parses a percentage (0..100) from slider state/label strings such as "46%" or "Brightness, 75%". */
+internal fun parseSliderPercent(vararg texts: String): Int? = texts
+    .firstNotNullOfOrNull { text -> PERCENT_TEXT.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() }
+    ?.takeIf { it in 0..100 }
+
+/** Computes the target value within [min]..[max] for a slider move by explicit [percent] (0..100) or +/- 25% step. */
+internal fun computeSlideTarget(min: Float, max: Float, current: Float, direction: String, percent: Int?): Float {
+    if (max <= min) return current
+    val span = max - min
+    return when {
+        percent != null -> min + span * (percent.coerceIn(0, 100) / 100f)
+        direction == "left" -> (current - span * 0.25f).coerceAtLeast(min)
+        else -> (current + span * 0.25f).coerceAtMost(max)
+    }.coerceIn(min, max)
+}
 
 /**
  * True if a thing that was called [was] is still the same one, now that it is called [now]. Some sliders have
@@ -93,11 +111,28 @@ class ScreenReader(
     private val settingsApps by lazy { SettingDestination.settingsApps(service) }
     private val keyguard by lazy { service.getSystemService(KeyguardManager::class.java) }
 
+    /** Timestamp of the last system screenshot call so we avoid hitting Android's ~1s rate-limit error. */
+    @Volatile
+    private var lastCaptureAt = 0L
+
     /** True while the lock screen / PIN keypad is active. Madad never reads, screenshots, or swipes it. */
     fun isLocked(): Boolean = keyguard?.isKeyguardLocked == true
 
+    /**
+     * Lightweight window guard (~1-2ms): checks lock screen and banking/UPI windows without clearing
+     * the accessibility cache or walking the node tree.
+     */
+    suspend fun isBlockedWindow(): Boolean = withContext(Dispatchers.Default) {
+        if (isLocked()) return@withContext true
+        for (window in appWindows()) {
+            val app = window.root?.packageName?.toString().orEmpty()
+            if (AppGuard.isMoneyApp(app, appName(app))) return@withContext true
+        }
+        false
+    }
+
     /** The screen, or null when we must not look: while locked, at a banking/UPI app, or at a sensitive settings page. */
-    suspend fun read(): Screen? = withContext(Dispatchers.Default) {
+    suspend fun read(includeDeviceState: Boolean = true): Screen? = withContext(Dispatchers.Default) {
         if (isLocked()) return@withContext null
         // Check every window, because in split screen a banking app can sit beside the one in use.
         for (window in appWindows()) {
@@ -122,6 +157,7 @@ class ScreenReader(
         val headings = labels.filterNot { it.tappable }.map { it.text } + title
         if (AppGuard.isSensitiveSettingsPage(app, headings, settingsApps)) return@withContext null
 
+        val inSettings = AppGuard.isSettingsApp(app, settingsApps)
         Screen(
             app = app,
             appName = appName(app),
@@ -131,28 +167,52 @@ class ScreenReader(
             labels = labels,
             canScrollDown = page.canScrollDown,
             canScrollUp = page.canScrollUp,
-            isSettings = AppGuard.isSettingsApp(app, settingsApps),
-            deviceState = deviceState(),
+            isSettings = inSettings,
+            deviceState = if (includeDeviceState || inSettings || app == "com.android.systemui") deviceState() else null,
         )
     }
 
     /**
-     * Adds the picture to a screen that was just read. If the screen moved while the picture was
-     * being taken, it is read again, so that the numbers on the picture match the labels.
-     * Null when something that we must not look at opened meanwhile.
+     * Reads the screen, captures its picture, and verifies the screen did not move during capture so the
+     * drawn number tags stay aligned with the labels. Checks UPI PIN / sensitive pages before capturing.
+     */
+    suspend fun readWithPicture(includeDeviceState: Boolean = true): Screen? {
+        val before = read(includeDeviceState = false) ?: return null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return if (includeDeviceState && before.deviceState == null) read(includeDeviceState = true) else before
+        }
+        return captureAligned(before, includeDeviceState)
+    }
+
+    /**
+     * Adds the picture to a screen that was just read (e.g. after a digest check), verifying that the
+     * screen stayed still during capture so boxes and labels match.
      */
     suspend fun withPicture(screen: Screen): Screen? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return screen
+        return captureAligned(screen, includeDeviceState = screen.isSettings || screen.deviceState != null)
+    }
 
-        var before = screen
+    private suspend fun captureAligned(initial: Screen, includeDeviceState: Boolean): Screen? {
+        var before = initial
         repeat(LOOKS) { look ->
             val picture = capture()
-            val after = read() ?: return null
+            val after = read(includeDeviceState = includeDeviceState) ?: run {
+                picture?.recycle()
+                return null
+            }
             if (picture == null) return after
             if (after.digest == before.digest || look == LOOKS - 1) {
-                return after.copy(screenshot = numbered(picture, after))
+                return try {
+                    after.copy(screenshot = numbered(picture, after))
+                } finally {
+                    picture.recycle()
+                }
             }
+            // The screen moved while capturing; discard the misaligned bitmap and let it settle before retrying once.
+            picture.recycle()
             before = after
+            delay(SETTLE_RETRY_MS)
         }
         return before
     }
@@ -200,14 +260,52 @@ class ScreenReader(
         return AppGuard.mayWriteIn(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps)
     }
 
-    private fun mayWriteAutonomous(node: AccessibilityNodeInfo, app: String, allowChat: Boolean): Boolean {
+    private fun mayWriteAutonomous(node: AccessibilityNodeInfo, app: String, allowChat: Boolean, isSearchAction: Boolean = false): Boolean {
         if (!node.isEditable || node.isPassword || !node.isEnabled) return false
-        return AppGuard.mayWriteAutonomous(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps, allowChat)
+        return AppGuard.mayWriteAutonomous(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps, allowChat, isSearchAction)
     }
 
-    private fun maySubmitAutonomous(node: AccessibilityNodeInfo, app: String): Boolean {
+    private fun maySubmitAutonomous(node: AccessibilityNodeInfo, app: String, isSearchAction: Boolean = false): Boolean {
         if (!node.isEditable || node.isPassword || !node.isEnabled) return false
-        return AppGuard.maySubmitBox(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps)
+        return AppGuard.maySubmitBox(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps, isSearchAction)
+    }
+
+    /** Finds an enabled editable node starting from [root] (self or nested EditText inside a clickable search wrapper). */
+    private fun findEditableNode(root: AccessibilityNodeInfo?, maxDepth: Int = 4, maxVisited: Int = 40): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.add(root to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < maxVisited) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            if (node.isEditable && node.isEnabled && !node.isPassword && node.isVisibleToUser) return node
+            if (depth >= maxDepth) continue
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it to depth + 1) }
+            }
+        }
+        return null
+    }
+
+    /** Polls briefly for a newly mounted/focused editable search box after tapping an animated search pill (e.g. IG Explore, X). */
+    private suspend fun waitForSpawnedEditBox(
+        attempts: Int = 10,
+        stepMs: Long = 110L,
+        exclude: AccessibilityNodeInfo? = null,
+    ): AccessibilityNodeInfo? {
+        for (attempt in 0 until attempts) {
+            delay(stepMs)
+            if (isBlockedWindow()) return null
+            val root = windowInUse()?.let(::freshRoot) ?: continue
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?.takeIf { it.isEditable && it.isEnabled && !it.isPassword && (exclude == null || it != exclude) }
+            if (focused != null) return focused
+            val found = findEditableNode(root, maxDepth = 16, maxVisited = 250)
+                ?.takeIf { exclude == null || it != exclude }
+            if (found != null) return found
+        }
+        return null
     }
 
     /**
@@ -215,21 +313,29 @@ class ScreenReader(
      * Enforces all client-side safety checks: never acts while locked, in money/sensitive apps, on message links,
      * on Madad's accessibility toggle, or on risky buttons unless [approvedRisky] matches this exact element.
      */
-    suspend fun tap(label: Label, approvedRisky: ApprovedRisky? = null, expectRiskyMatch: Boolean = false): Boolean =
-        press(label, longPress = false, approvedRisky = approvedRisky, expectRiskyMatch = expectRiskyMatch)
+    suspend fun tap(
+        label: Label,
+        approvedRisky: ApprovedRisky? = null,
+        expectRiskyMatch: Boolean = false,
+        lastScreen: Screen? = null,
+    ): Boolean = press(label, longPress = false, approvedRisky = approvedRisky, expectRiskyMatch = expectRiskyMatch, lastScreen = lastScreen)
 
     /** Long-presses [label] autonomously, with the same client-side safety checks as [tap]. */
-    suspend fun hold(label: Label, approvedRisky: ApprovedRisky? = null, expectRiskyMatch: Boolean = false): Boolean =
-        press(label, longPress = true, approvedRisky = approvedRisky, expectRiskyMatch = expectRiskyMatch)
+    suspend fun hold(
+        label: Label,
+        approvedRisky: ApprovedRisky? = null,
+        expectRiskyMatch: Boolean = false,
+        lastScreen: Screen? = null,
+    ): Boolean = press(label, longPress = true, approvedRisky = approvedRisky, expectRiskyMatch = expectRiskyMatch, lastScreen = lastScreen)
 
     private suspend fun press(
         label: Label,
         longPress: Boolean,
         approvedRisky: ApprovedRisky?,
         expectRiskyMatch: Boolean,
+        lastScreen: Screen?,
     ): Boolean = withContext(Dispatchers.Default) {
-        if (isLocked()) return@withContext false
-        val current = read() ?: return@withContext false
+        if (isBlockedWindow()) return@withContext false
         val target = label.press
         if (!target.refresh() || !target.isVisibleToUser) return@withContext false
         val window = windowInUse() ?: return@withContext false
@@ -246,6 +352,12 @@ class ScreenReader(
             return@withContext false
         }
 
+        // Only do a full accessibility tree re-read when the foreground app changed or in Settings (to check sensitive headings).
+        val current = if (lastScreen != null && lastScreen.app == app && !AppGuard.isSettingsApp(app, settingsApps)) {
+            lastScreen
+        } else {
+            read(includeDeviceState = false) ?: return@withContext false
+        }
         val hasBottomCompose = current.labels.any { other ->
             other.role == "input" && other.box.top * 1000 / current.height.coerceAtLeast(1) > 650 &&
                 !Regex("search|find|खोज|सर्च|ढूंढ", RegexOption.IGNORE_CASE).containsMatchIn(other.text)
@@ -269,50 +381,185 @@ class ScreenReader(
         else target.isClickable && target.performAction(action)
         if (nativeOk) return@withContext true
 
-        dispatchTap(box.centerX().toFloat(), box.centerY().toFloat(), durationMs = if (longPress) 650L else 70L)
+        dispatchTap(box.centerX().toFloat(), box.centerY().toFloat(), durationMs = if (longPress) 600L else 50L)
     }
 
     /**
      * Writes [text] into [label] during an approved autonomous task, optionally submitting via IME Enter
-     * ONLY in search boxes (never in chat compose boxes).
+     * ONLY in search boxes (never in chat compose boxes). Generically resolves clickable search-bar wrappers
+     * (e.g. X, Instagram Explore/results pills, Launcher search) to their inner or click-spawned EditText.
      */
     suspend fun writeAutonomous(label: Label, text: String, submit: Boolean, allowChat: Boolean): Boolean = withContext(Dispatchers.Default) {
-        if (isLocked() || !AppGuard.isWritable(text) || read() == null) return@withContext false
-        val box = label.press
-        if (!box.refresh() || !box.isVisibleToUser || windowInUse()?.id != box.windowId) return@withContext false
-        val app = box.packageName?.toString().orEmpty()
-        if (!mayWriteAutonomous(box, app, allowChat)) {
-            Log.w(TAG, "Refused autonomous write in box: ${box.viewIdResourceName}")
-            return@withContext false
+        if (!AppGuard.isWritable(text) || isBlockedWindow()) return@withContext false
+        val target = label.press
+        if (!target.refresh() || !target.isVisibleToUser) return@withContext false
+        val activeWindow = windowInUse() ?: return@withContext false
+        if (activeWindow.id != target.windowId && popupsOver(activeWindow).none { it.id == target.windowId }) return@withContext false
+
+        val initialApp = target.packageName?.toString().orEmpty()
+        if (AppGuard.isMoneyApp(initialApp, appName(initialApp)) || AppGuard.isSettingsApp(initialApp, settingsApps)) return@withContext false
+
+        // 1) Look for an editable node directly on label.press, label.node, or a child inside a clickable wrapper.
+        var box = findEditableNode(target)
+            ?: (if (label.node !== target && label.node.refresh()) findEditableNode(label.node) else null)
+        val safeToClickPill = !AppGuard.isRiskyTarget(label.text, label.more) && !AppGuard.isLinkTarget(label.text, initialApp)
+
+        // 2) If it's a clickable search pill that spawns a real EditText when tapped (Instagram/Launcher/X), tap it once and grab focus.
+        if (box == null && safeToClickPill) {
+            val clicked = (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) || run {
+                val rect = Rect().also(target::getBoundsInScreen)
+                !rect.isEmpty && dispatchTap(rect.centerX().toFloat(), rect.centerY().toFloat(), durationMs = 50L)
+            }
+            if (!clicked) return@withContext false
+            box = waitForSpawnedEditBox(attempts = 10, stepMs = 110L)
         }
 
-        if (!box.isFocused) {
-            box.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            box.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            delay(80)
+        val initialBox = box ?: return@withContext false
+        val initialBoxApp = initialBox.packageName?.toString().orEmpty()
+        if (!mayWriteAutonomous(initialBox, initialBoxApp, allowChat, isSearchAction = submit)) {
+            Log.w(TAG, "Refused autonomous write in box: ${initialBox.viewIdResourceName}")
+            return@withContext false
         }
-        val words = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
-        if (!box.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, words)) return@withContext false
-        var verified = false
-        repeat(WRITE_LOOKS) {
-            delay(WRITING)
-            if (box.refresh() && box.text?.contains(text) == true) {
-                verified = true
-                return@repeat
+        if (writeIntoEditableNode(initialBox, text, submit, allowChat)) return@withContext true
+
+        // 3) Some search bars (e.g. Instagram Explore #1) expose a non-focused placeholder EditText that opens a
+        // new Search screen with a fresh EditText when clicked. If writing to the allowed initial node failed
+        // right after clicking it, poll briefly for the newly mounted replacement EditText and write there safely.
+        if (safeToClickPill) {
+            val replacement = waitForSpawnedEditBox(attempts = 6, stepMs = 110L, exclude = initialBox)
+            if (replacement != null && writeIntoEditableNode(replacement, text, submit, allowChat)) {
+                return@withContext true
             }
         }
-        val allowSubmit = submit && maySubmitAutonomous(box, app)
-        if (submit && !allowSubmit) Log.w(TAG, "Blocked IME Enter in non-search box: ${box.viewIdResourceName}")
-        if (verified && allowSubmit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            delay(150)
-            box.performAction(AccessibilityAction.ACTION_IME_ENTER.id)
+        false
+    }
+
+    private suspend fun writeIntoEditableNode(
+        editBox: AccessibilityNodeInfo,
+        text: String,
+        submit: Boolean,
+        allowChat: Boolean,
+    ): Boolean {
+        val app = editBox.packageName?.toString().orEmpty()
+        if (!mayWriteAutonomous(editBox, app, allowChat, isSearchAction = submit)) {
+            Log.w(TAG, "Refused autonomous write in box: ${editBox.viewIdResourceName}")
+            return false
         }
-        verified
+
+        if (!editBox.isFocused) {
+            editBox.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            editBox.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            delay(40)
+        }
+        val words = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+        if (!editBox.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, words)) return false
+        // Most EditText views update synchronously; check immediately before polling.
+        var verified = editBox.refresh() && editBox.text?.contains(text) == true
+        if (!verified) {
+            repeat(WRITE_LOOKS) {
+                delay(AUTO_WRITING)
+                if (editBox.refresh() && editBox.text?.contains(text) == true) {
+                    verified = true
+                    return@repeat
+                }
+            }
+        }
+        val allowSubmit = submit && maySubmitAutonomous(editBox, app, isSearchAction = submit)
+        if (submit && !allowSubmit) Log.w(TAG, "Blocked IME Enter in non-search box: ${editBox.viewIdResourceName}")
+        if (verified && allowSubmit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            delay(60)
+            editBox.performAction(AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return verified
+    }
+
+    /**
+     * Moves a slider autonomously: tries native ACTION_SET_PROGRESS first (verifying that the value actually moved),
+     * then falls back to a horizontal touch drag across the slider track (which works on SystemUI / OEM brightness
+     * sliders that ignore ACTION_SET_PROGRESS), and finally discrete scroll-forward/backward steps.
+     */
+    suspend fun slide(label: Label, direction: String, percent: Int?): Boolean = withContext(Dispatchers.Default) {
+        if (isBlockedWindow()) return@withContext false
+        val raw = label.press
+        if (!raw.refresh()) return@withContext false
+        val knob = knobOf(raw)
+        val slider = when {
+            knob != null -> knob
+            raw.isVisibleToUser -> raw
+            label.node.refresh() && label.node.isVisibleToUser -> label.node
+            else -> return@withContext false
+        }
+        val window = windowInUse() ?: return@withContext false
+        if (slider.windowId != window.id && popupsOver(window).none { it.id == slider.windowId }) return@withContext false
+
+        val app = slider.packageName?.toString().orEmpty()
+        if (AppGuard.isMadadInSettings(app, label.text, settingsApps)) return@withContext false
+        if (AppGuard.isSettingsApp(app, settingsApps) && read(includeDeviceState = false) == null) return@withContext false
+
+        val box = Rect().also(slider::getBoundsInScreen)
+        if (box.isEmpty) return@withContext false
+
+        val range = rangeOf(slider) ?: label.range
+        val desired = range?.let { computeSlideTarget(it.min, it.max, it.current, direction, percent) }
+        val span = range?.let { (it.max - it.min).coerceAtLeast(1e-4f) }
+
+        // 1) Native ACTION_SET_PROGRESS (fast and exact on standard SeekBars and Material Sliders).
+        if (range != null && desired != null && span != null && AccessibilityAction.ACTION_SET_PROGRESS in slider.actionList) {
+            val args = Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, desired) }
+            if (slider.performAction(AccessibilityAction.ACTION_SET_PROGRESS.id, args)) {
+                delay(80)
+                val updated = if (slider.refresh()) rangeOf(slider)?.current else null
+                if (updated != null && (kotlin.math.abs(updated - desired) <= span * 0.08f || kotlin.math.abs(updated - range.current) >= span * 0.03f)) {
+                    return@withContext true
+                }
+            }
+        }
+
+        // 2) Smooth horizontal drag along the slider's exact bounding box (handles SystemUI / OEM Brightness sliders).
+        val curFrac = when {
+            range != null && span != null -> ((range.current - range.min) / span).coerceIn(0f, 1f)
+            else -> parseSliderPercent(label.state, label.text, stateOf(slider), textOf(slider))?.let { it / 100f } ?: 0.5f
+        }
+        val targetFrac = when {
+            percent != null -> (percent.coerceIn(0, 100) / 100f)
+            direction == "left" -> (curFrac - 0.30f).coerceAtLeast(0f)
+            else -> (curFrac + 0.30f).coerceAtMost(1f)
+        }
+        val inset = (box.width() * 0.04f).coerceAtMost(24f)
+        val leftX = box.left + inset
+        val rightX = (box.right - inset).coerceAtLeast(leftX + 1f)
+        val track = rightX - leftX
+        var startX = leftX + curFrac * track
+        var endX = leftX + targetFrac * track
+        // For extreme min/max requests, sweep clearly across to the track edge so touch-based sliders reach 0% / 100%.
+        if (percent != null && percent >= 95) {
+            startX = minOf(startX, box.exactCenterX())
+            endX = (box.right - 4f).coerceAtLeast(startX + 10f)
+        } else if (percent != null && percent <= 5) {
+            startX = maxOf(startX, box.exactCenterX())
+            endX = (box.left + 4f).coerceAtMost(startX - 10f)
+        }
+        val cy = box.exactCenterY()
+        val path = Path().apply {
+            moveTo(startX, cy)
+            lineTo(endX, cy)
+        }
+        if (dispatchStroke(path, durationMs = 320L)) return@withContext true
+
+        // 3) Discrete stepped fallback for sliders that only respond to scroll forward/backward actions.
+        val stepAction = if (direction == "left") AccessibilityAction.ACTION_SCROLL_BACKWARD else AccessibilityAction.ACTION_SCROLL_FORWARD
+        if (stepAction in slider.actionList) {
+            val steps = if (percent != null && (percent >= 95 || percent <= 5)) 4 else 1
+            var any = false
+            repeat(steps) { if (slider.performAction(stepAction.id)) any = true }
+            return@withContext any
+        }
+        false
     }
 
     /** Swipes in [direction] ("up", "down", "left", "right") via accessibility gesture. Never swipes the lock screen. */
-    suspend fun swipe(direction: String): Boolean {
-        if (isLocked() || read() == null) return false
+    suspend fun swipe(direction: String, readScroll: Boolean = false): Boolean {
+        if (isBlockedWindow()) return false
         val size = service.displaySize()
         val cx = size.x / 2f
         val cy = size.y / 2f
@@ -320,13 +567,18 @@ class ScreenReader(
             "down" -> listOf(cx, size.y * 0.25f, cx, size.y * 0.75f)
             "left" -> listOf(size.x * 0.80f, cy, size.x * 0.20f, cy)
             "right" -> listOf(size.x * 0.20f, cy, size.x * 0.80f, cy)
-            else -> listOf(cx, size.y * 0.75f, cx, size.y * 0.25f) // "up" scrolls down
+            else -> if (readScroll) {
+                // Slightly deeper scroll for article reading ("आगे पढ़ें") to clear hero images/headers cleanly.
+                listOf(cx, size.y * 0.78f, cx, size.y * 0.18f)
+            } else {
+                listOf(cx, size.y * 0.75f, cx, size.y * 0.25f) // "up" scrolls down
+            }
         }
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
-        return dispatchStroke(path, durationMs = 350L)
+        return dispatchStroke(path, durationMs = 250L)
     }
 
     fun goBack(): Boolean = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
@@ -341,7 +593,7 @@ class ScreenReader(
     private suspend fun dispatchStroke(path: Path, durationMs: Long): Boolean = withContext(Dispatchers.Main) {
         passTouches(true)
         try {
-            delay(40)
+            delay(16)
             val gesture = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
                 .build()
@@ -630,7 +882,7 @@ class ScreenReader(
         val letters = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
             typeface = Typeface.DEFAULT_BOLD
-            textSize = maxOf(small.width, small.height) / 72f
+            textSize = maxOf(small.width, small.height) / 62f
         }
         val fill = Paint().apply { color = Color.YELLOW }
         val edge = Paint().apply { style = Paint.Style.STROKE }
@@ -660,7 +912,8 @@ class ScreenReader(
             canvas.drawText(number, x + pad, y + letters.textSize, letters)
         }
 
-        val jpeg = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 70, it) }
+        val jpeg = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_QUALITY, it) }
+        small.recycle()
         Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)
     }
 
@@ -687,9 +940,14 @@ class ScreenReader(
     @RequiresApi(Build.VERSION_CODES.R)
     private suspend fun take(ask: (TakeScreenshotCallback) -> Unit): Bitmap? {
         repeat(3) {
+            val since = SystemClock.elapsedRealtime() - lastCaptureAt
+            if (lastCaptureAt > 0L && since < MIN_SCREENSHOT_GAP_MS) {
+                delay(MIN_SCREENSHOT_GAP_MS - since)
+            }
             val (picture, error) = takeOnce(ask)
+            lastCaptureAt = SystemClock.elapsedRealtime()
             if (error != AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) return picture
-            delay(500) // Android allows only so many pictures per second.
+            delay(350) // Android allows only so many pictures per second.
         }
         return null
     }
@@ -715,10 +973,14 @@ class ScreenReader(
     private companion object {
         const val MAX_LABELS = 150
         const val MAX_TEXT = 1200 // A long bank SMS fits.
-        const val MAX_SCREENSHOT_SIDE = 1280
+        const val MAX_SCREENSHOT_SIDE = 960
+        const val SCREENSHOT_QUALITY = 60
         const val LOOKS = 2
+        const val SETTLE_RETRY_MS = 220L
+        const val MIN_SCREENSHOT_GAP_MS = 400L
         const val WRITING = 150L
+        const val AUTO_WRITING = 60L
         const val WRITE_LOOKS = 6
-        const val VEILED = 80L // Until the card and the ring are really off the screen.
+        const val VEILED = 60L // Until the card and the ring are really off the screen.
     }
 }

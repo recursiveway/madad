@@ -169,8 +169,10 @@ object AppGuard {
         if (!isPlainText || isMoneyApp(packageName, appName) || isSettingsApp(packageName, onThisPhone)) return false
         val words = names.filter { it.isNotBlank() }.map(::inWords)
         if (words.any { SECRET_FIELD.containsMatchIn(it) }) return false
+        val isChat = words.any { CHAT_COMPOSE_BOX.containsMatchIn(it) } && words.none { EXPLICIT_SEARCH.containsMatchIn(it) }
+        if (isChat) return allowChat
         if (isSearchAction || words.any { AUTONOMOUS_SEARCH_BOX.containsMatchIn(it) }) return true
-        return allowChat && words.any { CHAT_COMPOSE_BOX.containsMatchIn(it) }
+        return false
     }
 
     /**
@@ -183,12 +185,13 @@ object AppGuard {
         names: List<String>,
         isPlainText: Boolean,
         onThisPhone: Set<String> = emptySet(),
+        isSearchAction: Boolean = false,
     ): Boolean {
         if (!isPlainText || isMoneyApp(packageName, appName) || isSettingsApp(packageName, onThisPhone)) return false
         val words = names.filter { it.isNotBlank() }.map(::inWords)
         if (words.any { SECRET_FIELD.containsMatchIn(it) }) return false
         val isChat = words.any { CHAT_COMPOSE_BOX.containsMatchIn(it) } && words.none { EXPLICIT_SEARCH.containsMatchIn(it) }
-        return !isChat && words.any { AUTONOMOUS_SEARCH_BOX.containsMatchIn(it) }
+        return !isChat && (isSearchAction || words.any { AUTONOMOUS_SEARCH_BOX.containsMatchIn(it) })
     }
 
     /** Buttons that send, book, call, post, follow, like, delete, pay, or take another external/irreversible action. */

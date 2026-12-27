@@ -150,6 +150,11 @@ export type ClientMessage =
     })
   /** They pressed one of the two buttons under an `offer`. */
   | (Question & { type: "permission"; allowed: boolean; deviceState?: DeviceState; screen: Screen })
+  /**
+   * User tapped a specific text item (`target > 0`, `mode = "block"`), requested the whole visible page (`mode = "page"`),
+   * or scrolled down to continue reading (`mode = "more"`).
+   */
+  | (Question & { type: "pick"; target: number; mode?: "block" | "page" | "more"; screen: Screen })
   /** The photo they took of a paper, as a base64 JPEG. It answers the server's "photo". */
   | (Question & { type: "photo"; photo: string })
   | { type: "stop" };
@@ -159,6 +164,8 @@ export interface Offer {
   write: string;
   /** "task" approves autonomous execution for this task; "risky" approves one sensitive action. */
   kind?: "task" | "risky";
+  /** False when approving does not need a screenshot of the current screen (e.g. opening another app or tapping a pre-verified risky control). */
+  needsScreen?: boolean;
 }
 
 export type AutoAction =
@@ -168,6 +175,7 @@ export type AutoAction =
   | "play_media"
   | "tap"
   | "hold"
+  | "slide"
   | "type"
   | "swipe"
   | "back"
@@ -204,6 +212,12 @@ export type ServerMessage = { id?: number } & (
       listen: boolean;
       callHome: boolean;
       offer?: Offer;
+      /** True when Madad read on-screen text (or couldn't tell which block), letting the user tap another text block. */
+      pickText?: boolean;
+      /** True when Madad could not tell which text block they meant and the phone should open TextPicker immediately. */
+      openPicker?: boolean;
+      /** True when more article/page text exists below so the phone offers an "आगे पढ़ें" scroll-and-read button. */
+      readMore?: boolean;
     }
   /**
    * Writes `text` into the box with the number `target`. The phone does it only after they allowed it in this task, and
@@ -224,7 +238,11 @@ export type ServerMessage = { id?: number } & (
       submit?: boolean;
       app?: string;
       direction?: SwipeDirection;
+      /** For "slide", desired percentage along the slider (0-100), or omitted to step in `direction`. */
+      percent?: number;
       risky?: boolean;
+      /** True when opening the app fulfills the entire task, so the phone can send labels without capturing a screenshot. */
+      openOnly?: boolean;
     }
   /**
    * They asked about a paper. The phone says this and opens the camera, or goes back to it if the last photo was
@@ -233,6 +251,10 @@ export type ServerMessage = { id?: number } & (
   | { type: "photo"; say: string; audio: string }
   /** Nothing new to say. Keep watching the screen. `target` is where the ring belongs now, or 0 to leave it. */
   | { type: "wait"; target: number }
+  /** Ask the phone to capture a screenshot of an image-only page (e.g. e-paper) and send it back via `pick(0, "page")`. */
+  | { type: "need_picture" }
+  /** Ask the phone to scroll down one viewport and send the new screen via `pick(0, "more")` to continue reading. */
+  | { type: "read_scroll" }
   /** `forgotten` means that the server does not know this task, for example because it was restarted. */
   | { type: "error"; reason: "not_heard" | "failed" | "forgotten" }
 );

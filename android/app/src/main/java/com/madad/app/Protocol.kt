@@ -48,7 +48,7 @@ class Earlier(val at: Long, val asked: String, val appName: String, var answer: 
 }
 
 /** Madad asks whether it may do something itself. [write] has the exact words that it would write, or is empty. */
-class Offer(val yes: String, val write: String, val kind: String = "")
+class Offer(val yes: String, val write: String, val kind: String = "", val needsScreen: Boolean = true)
 
 /** Times of day and running timers, such as 01:23, 1:02:03 and 12:45 PM. */
 private val CLOCK = Regex("""\b\d{1,2}:\d{2}(:\d{2})?([\s\u00A0\u202F]?[ap]\.?m\b)?""", RegexOption.IGNORE_CASE)
@@ -198,6 +198,16 @@ object Outgoing {
         .put("deviceState", screen.deviceState?.toJson())
         .put("screen", screen.toJson())
 
+    /**
+     * Sends a screen-reading request: `mode = "block"` for a user-tapped label (`target > 0`),
+     * `mode = "page"` for the whole visible article/page (`target = 0`), or `mode = "more"` after scrolling down.
+     */
+    fun pick(target: Int, screen: Screen, mode: String = if (target > 0) "block" else "page"): JSONObject = JSONObject()
+        .put("type", "pick")
+        .put("target", target)
+        .put("mode", mode)
+        .put("screen", screen.toJson())
+
     fun photo(jpeg: ByteArray): JSONObject = JSONObject()
         .put("type", "photo")
         .put("photo", Base64.encodeToString(jpeg, Base64.NO_WRAP))
@@ -245,6 +255,9 @@ sealed interface Incoming {
         val listen: Boolean,
         val callHome: Boolean,
         val offer: Offer? = null,
+        val pickText: Boolean = false,
+        val openPicker: Boolean = false,
+        val readMore: Boolean = false,
     ) : Incoming
 
     /** Write [write] into the box with the number [target], if they allowed exactly these words. Then send the screen. */
@@ -260,7 +273,9 @@ sealed interface Incoming {
         val submit: Boolean = false,
         val app: String = "",
         val direction: String = "",
+        val percent: Int = -1,
         val risky: Boolean = false,
+        val openOnly: Boolean = false,
     ) : Incoming
 
     /** They asked about a paper. Say this, open the camera, or go back to it, and send the photo that they take. */
@@ -268,6 +283,10 @@ sealed interface Incoming {
 
     /** Nothing new to say. [target] is where the ring belongs now, or 0 to leave it. */
     class Wait(val target: Int) : Incoming
+    /** Capture a screenshot of an image-only page (e.g. e-paper) and send it back via `pick(0, "page")`. */
+    data object NeedPicture : Incoming
+    /** Scroll down one screen and send the new viewport via `pick(0, "more")` to continue reading. */
+    data object ReadScroll : Incoming
     data object NotHeard : Incoming
     data object Failed : Incoming
 
@@ -293,7 +312,12 @@ sealed interface Incoming {
                     done = json.getBoolean("done"),
                     listen = json.optBoolean("listen"),
                     callHome = json.optBoolean("callHome"),
-                    offer = json.optJSONObject("offer")?.let { Offer(it.getString("yes"), it.getString("write"), optional(it, "kind")) },
+                    offer = json.optJSONObject("offer")?.let {
+                        Offer(it.getString("yes"), it.getString("write"), optional(it, "kind"), it.optBoolean("needsScreen", true))
+                    },
+                    pickText = json.optBoolean("pickText", false),
+                    openPicker = json.optBoolean("openPicker", false),
+                    readMore = json.optBoolean("readMore", false),
                 )
                 "fill" -> Fill(json.getString("say"), audio(json), json.getInt("target"), json.getString("text"))
                 "act" -> Act(
@@ -305,10 +329,14 @@ sealed interface Incoming {
                     submit = json.optBoolean("submit", false),
                     app = optional(json, "app"),
                     direction = optional(json, "direction"),
+                    percent = json.optInt("percent", -1),
                     risky = json.optBoolean("risky", false),
+                    openOnly = json.optBoolean("openOnly", false),
                 )
                 "photo" -> Photo(json.getString("say"), audio(json))
                 "wait" -> Wait(json.getInt("target"))
+                "need_picture" -> NeedPicture
+                "read_scroll" -> ReadScroll
                 "error" -> when (json.getString("reason")) {
                     "not_heard" -> NotHeard
                     "forgotten" -> Forgotten

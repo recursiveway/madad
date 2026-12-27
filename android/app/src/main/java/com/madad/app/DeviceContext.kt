@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
@@ -235,11 +236,19 @@ class DeviceReader(private val context: Context) {
     @Volatile
     private var ringtone: Pair<String, String?>? = null
 
-    fun context() = DeviceContext(
-        info = DeviceInfo.ofThisPhone(navigation()),
-        availableSettings = SettingDestination.availableSettingsIntents(context),
-        installedApps = installedApps(),
-    )
+    /** Scanning all installed apps and settings intents is slow, so keep it cached briefly across turns. */
+    @Volatile
+    private var cachedContext: Pair<Long, DeviceContext>? = null
+
+    fun context(): DeviceContext {
+        val now = SystemClock.elapsedRealtime()
+        cachedContext?.takeIf { now - it.first < CONTEXT_CACHE_MS }?.let { return it.second }
+        return DeviceContext(
+            info = DeviceInfo.ofThisPhone(navigation()),
+            availableSettings = SettingDestination.availableSettingsIntents(context),
+            installedApps = installedApps(),
+        ).also { cachedContext = now to it }
+    }
 
     private fun navigation(): String? = DeviceInfo.navigationOf(
         mode = read { Settings.Secure.getInt(resolver, "navigation_mode") },
@@ -336,6 +345,10 @@ class DeviceReader(private val context: Context) {
     private fun system(name: String): Int? = read { Settings.System.getInt(resolver, name) }
     private fun global(name: String): Int? = read { Settings.Global.getInt(resolver, name) }
     private inline fun <T> read(value: () -> T): T? = runCatching(value).getOrNull()
+
+    private companion object {
+        const val CONTEXT_CACHE_MS = 60_000L
+    }
 }
 
 /** Only what the server needs to open one of them, or to say its name. */

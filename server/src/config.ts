@@ -28,7 +28,8 @@ export const config = {
   translateModel: "mayura:v1",
   ttsModel: "bulbul:v4-flash",
   ttsSpeaker: env.TTS_SPEAKER || "shubh_enhi_companion",
-  ttsPace: Number(env.TTS_PACE || 0.85),
+  ttsCodec: env.TTS_CODEC || "mp3",
+  ttsPace: Number(env.TTS_PACE || 0.95),
 
   stepModel: env.STEP_MODEL || "sarvam-105b",
   visionModel: env.VISION_MODEL || "deepseekv4.1-flash-1214",

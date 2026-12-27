@@ -363,6 +363,46 @@ describe("earlier requests", () => {
     expect(await ask([{ ...BRIGHT, secondsAgo: 30 * 60 }])).not.toContain("रोशनी");
   });
 
+  test("keeps a recent back-reference across app switches even when Prism scores 0.30-0.49", async () => {
+    const BOROLINE: Earlier = {
+      secondsAgo: 12,
+      asked: "मेरे हाथ में है, phone पे नहीं",
+      appName: "WhatsApp",
+      answer: "यह बोरोलिन क्रीम का डिब्बा है। यह त्वचा की दरारें और घाव ठीक करता है।",
+    };
+    fake.goesOn = 0.4;
+    fake.heard = "Google पे ये इसके बारे में search कर सकते हो।";
+    fake.replies = [wish({ app_name: "Google" }), step({ target: 1 })];
+    await session.handle(speak({ earlier: [BOROLINE] }));
+    expect(fake.asked[0]).toContain("बोरोलिन");
+
+    // Same score without a back-reference still does not carry over.
+    resetFake();
+    session = new Session(() => {});
+    fake.goesOn = 0.4;
+    fake.heard = "Google पे मौसम दिखाओ";
+    fake.replies = [wish({ app_name: "Google" }), step({ target: 1 })];
+    await session.handle(speak({ earlier: [BOROLINE] }));
+    expect(fake.asked[0]).not.toContain("बोरोलिन");
+
+    // Back-reference with a clearly unrelated score (0.15) or older than 2 minutes (180s at 0.40) does not carry over.
+    resetFake();
+    session = new Session(() => {});
+    fake.goesOn = 0.15;
+    fake.heard = "Google पे ये इसके बारे में search कर सकते हो।";
+    fake.replies = [wish({ app_name: "Google" }), step({ target: 1 })];
+    await session.handle(speak({ earlier: [BOROLINE] }));
+    expect(fake.asked[0]).not.toContain("बोरोलिन");
+
+    resetFake();
+    session = new Session(() => {});
+    fake.goesOn = 0.4;
+    fake.heard = "Google पे ये इसके बारे में search कर सकते हो।";
+    fake.replies = [wish({ app_name: "Google" }), step({ target: 1 })];
+    await session.handle(speak({ earlier: [{ ...BOROLINE, secondsAgo: 180 }] }));
+    expect(fake.asked[0]).not.toContain("बोरोलिन");
+  });
+
   test("are forgotten after an hour, and Prism is not even asked", async () => {
     fake.goesOn = 0.99;
     expect(await ask([{ ...BRIGHT, secondsAgo: 61 * 60 }])).not.toContain("रोशनी");
@@ -432,8 +472,13 @@ describe("going home and back", () => {
 
 test.each([
   ["हाँ", true], ["हां जी", true], ["हाँ, लिख दो।", true], ["ठीक है", true], ["जी हाँ, लिख दीजिए", true], ["कर दो ना", true], ["खोल दो", true], ["ok", true],
+  ["हाँ, बुक कर दो", true], ["हाँ, भेज दो", true], ["हाँ, कर दीजिए", true], ["भेज दो", true],
   ["नहीं", false], ["नहीं, रहने दो", false], ["मत लिखो", false], ["ना", false], ["no", false],
-  ["नहीं, लाल किला", undefined], ["हाँ लेकिन इंडिया गेट", undefined], ["ये क्या है", undefined], ["", undefined], ["Neha को फ़ोन करो", undefined],
+  ["नहीं, मत करना।", false], ["मत करिए", false], ["मत कीजिए", false], ["अभी नहीं", false], ["नहीं चाहिए", false],
+  ["छोड़ो", false], ["छोड़ दो", false], ["रुक जाओ", false], ["कैंसल करो", false], ["cancel", false], ["stop", false],
+  ["बुक मत करना", false], ["नहीं, मत भेजो", false], ["कॉल मत लगाओ", false], ["don't do it", false],
+  ["नहीं, लाल किला", undefined], ["नहीं, बाइक बुक करो", undefined], ["नहीं, D-Mart जाना है", undefined],
+  ["हाँ लेकिन इंडिया गेट", undefined], ["ये क्या है", undefined], ["", undefined], ["Neha को फ़ोन करो", undefined],
 ])("takes %p for %p", (text, answer) => expect(yesOrNo(text)).toBe(answer as boolean));
 
 test.each(["Lal Qila", "लाल किला", ADDRESS])("may write %p", (words) => expect(isWritable(words)).toBe(true));

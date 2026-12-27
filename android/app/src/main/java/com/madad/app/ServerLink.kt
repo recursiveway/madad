@@ -5,6 +5,9 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -50,6 +53,11 @@ class ServerLink(
     private var id = 0
     private var seen = 0
     private var triesLeft = 0
+
+    /** Opens the TLS + WebSocket connection early (e.g. while the user speaks) so sending has zero connect delay. */
+    fun preconnect() {
+        if (!closed && socket == null) connect()
+    }
 
     fun ask(question: JSONObject) {
         this.question = question.put("id", ++id)
@@ -136,15 +144,17 @@ object ServerSetup {
         fetch(Request.Builder().url("${settings.serverUrl}/health").withPassword(settings.serverPassword).build())
     }
 
-    /** Saves the offline lines in Madad's voice. This is also a real test of the Sarvam key. */
-    suspend fun downloadPhrases(context: Context, settings: Settings) {
-        for (phrase in Phrase.entries) {
-            val file = phrase.file(context)
-            if (file.exists()) continue
-            val body = JSONObject().put("text", phrase.text).toString().toRequestBody("application/json".toMediaType())
-            val request = Request.Builder().url("${settings.serverUrl}/api/tts").withPassword(settings.serverPassword)
-            val wav = fetch(request.post(body).build())
-            withContext(Dispatchers.IO) { file.writeBytes(wav) }
+    /** Saves the offline lines in Madad's voice in parallel. This is also a real test of the Sarvam key. */
+    suspend fun downloadPhrases(context: Context, settings: Settings) = coroutineScope {
+        Phrase.entries.filterNot { it.file(context).exists() }.chunked(4).forEach { batch ->
+            batch.map { phrase ->
+                async(Dispatchers.IO) {
+                    val body = JSONObject().put("text", phrase.text).toString().toRequestBody("application/json".toMediaType())
+                    val request = Request.Builder().url("${settings.serverUrl}/api/tts").withPassword(settings.serverPassword)
+                    val wav = fetch(request.post(body).build())
+                    phrase.file(context).writeBytes(wav)
+                }
+            }.awaitAll()
         }
     }
 

@@ -1,8 +1,10 @@
 package com.madad.app
 
 import android.text.InputType
+import androidx.compose.ui.unit.IntRect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -163,5 +165,154 @@ class WritingTest {
         assertEquals("24", kept.last().asked)
         assertEquals("5", kept.first().asked)
         assertEquals(emptyList<Earlier>(), Earlier.recent(listOf(old), now))
+    }
+
+    @Test
+    fun `trimPcm removes leading and trailing dead silence while keeping edge padding`() {
+        val frameBytes = 4
+        val totalFrames = 20
+        val pcm = ByteArray(totalFrames * frameBytes) { (it / frameBytes).toByte() }
+        // Speech occurred in frames 5..8, surrounded by 5 leading and 11 trailing silent frames.
+        val trimmed = trimPcm(pcm, firstSpokenFrame = 5, lastSpokenFrame = 8, totalFrames = totalFrames, frameBytes = frameBytes, padFrames = 2)
+        // Expected kept frames: 3..10 inclusive = 8 frames (32 bytes).
+        assertEquals(8 * frameBytes, trimmed.size)
+        assertEquals(3.toByte(), trimmed.first())
+        assertEquals(10.toByte(), trimmed.last())
+
+        // Speech at boundaries stays clamped cleanly.
+        val edge = trimPcm(pcm, firstSpokenFrame = 0, lastSpokenFrame = 19, totalFrames = totalFrames, frameBytes = frameBytes, padFrames = 2)
+        assertEquals(pcm.size, edge.size)
+    }
+
+    @Test
+    fun `Offer and Incoming Act expose safe default speed flags`() {
+        val offerDefault = Offer(yes = "हाँ", write = "", kind = "task")
+        assertTrue(offerDefault.needsScreen)
+
+        val offerNoScreen = Offer(yes = "हाँ", write = "", kind = "task", needsScreen = false)
+        assertFalse(offerNoScreen.needsScreen)
+
+        val actDefault = Incoming.Act(text = "दबा रहा हूँ।", audio = null, action = "tap", target = 2)
+        assertFalse(actDefault.openOnly)
+
+        val actOpenOnly = Incoming.Act(text = "Instagram खोल रहा हूँ।", audio = null, action = "open_app", app = "com.instagram.android", openOnly = true)
+        assertTrue(actOpenOnly.openOnly)
+        assertEquals(-1, actDefault.percent)
+
+        val actSlide = Incoming.Act(text = "ब्राइटनेस बढ़ा रहा हूँ।", audio = null, action = "slide", target = 1, direction = "right", percent = 100)
+        assertEquals(100, actSlide.percent)
+    }
+
+    @Test
+    fun `slider target math and percentage parsing work across ranges`() {
+        assertEquals(100f, computeSlideTarget(0f, 100f, 46f, "right", percent = 100), 0.01f)
+        assertEquals(0f, computeSlideTarget(0f, 100f, 46f, "left", percent = 0), 0.01f)
+        assertEquals(127.5f, computeSlideTarget(0f, 255f, 50f, "right", percent = 50), 0.01f)
+        assertEquals(71f, computeSlideTarget(0f, 100f, 46f, "right", percent = null), 0.01f)
+        assertEquals(21f, computeSlideTarget(0f, 100f, 46f, "left", percent = null), 0.01f)
+        assertEquals(1.3f, computeSlideTarget(0.85f, 1.3f, 1.25f, "right", percent = null), 0.01f)
+
+        assertEquals(46, parseSliderPercent("46%"))
+        assertEquals(98, parseSliderPercent("", "Brightness, 98%"))
+        assertEquals(0, parseSliderPercent("0 %"))
+        assertEquals(null, parseSliderPercent("Brightness", "150%"))
+    }
+
+    @Test
+    fun `edge glow shows only while Madad is actively controlling the screen`() {
+        assertTrue(isControllingScreen(taskApproved = true, inMoneyApp = false, deviceLocked = false, hasPendingOffer = false, isActiveWorkMode = true))
+        // Off when not approved (guide-only or before permission), paused on confirmation/question, idle, locked, or in banking app.
+        assertFalse(isControllingScreen(taskApproved = false, inMoneyApp = false, deviceLocked = false, hasPendingOffer = false, isActiveWorkMode = true))
+        assertFalse(isControllingScreen(taskApproved = true, inMoneyApp = true, deviceLocked = false, hasPendingOffer = false, isActiveWorkMode = true))
+        assertFalse(isControllingScreen(taskApproved = true, inMoneyApp = false, deviceLocked = true, hasPendingOffer = false, isActiveWorkMode = true))
+        assertFalse(isControllingScreen(taskApproved = true, inMoneyApp = false, deviceLocked = false, hasPendingOffer = true, isActiveWorkMode = true))
+        assertFalse(isControllingScreen(taskApproved = true, inMoneyApp = false, deviceLocked = false, hasPendingOffer = false, isActiveWorkMode = false))
+    }
+
+    @Test
+    fun `isSearchAction allows generic app search fields while still blocking secrets, chats, money apps, and settings`() {
+        // Generic search bars (X, Launcher, Instagram results pill) with custom/empty hints work when isSearchAction=true.
+        assertTrue(AppGuard.mayWriteAutonomous("com.twitter.android", "X", listOf("com.twitter.android:id/query_view"), true, isSearchAction = true))
+        assertTrue(AppGuard.maySubmitBox("com.twitter.android", "X", listOf("com.twitter.android:id/query_view"), true, isSearchAction = true))
+        assertTrue(AppGuard.mayWriteAutonomous("com.nothing.launcher", "Launcher", emptyList(), true, isSearchAction = true))
+        assertTrue(AppGuard.maySubmitBox("com.nothing.launcher", "Launcher", emptyList(), true, isSearchAction = true))
+        assertTrue(AppGuard.mayWriteAutonomous("com.instagram.android", "Instagram", listOf("sarvam"), true, isSearchAction = true))
+        assertTrue(AppGuard.maySubmitBox("com.instagram.android", "Instagram", listOf("sarvam"), true, isSearchAction = true))
+
+        // Hard safety walls remain intact even with isSearchAction=true!
+        assertFalse(AppGuard.mayWriteAutonomous("com.twitter.android", "X", listOf("Password"), true, isSearchAction = true))
+        assertFalse(AppGuard.maySubmitBox("com.twitter.android", "X", listOf("Enter OTP"), true, isSearchAction = true))
+        assertFalse(AppGuard.maySubmitBox("com.whatsapp", "WhatsApp", listOf("Message"), true, isSearchAction = true))
+        assertFalse(AppGuard.maySubmitBox("com.instagram.android", "Instagram", listOf("Message..."), true, isSearchAction = true))
+        assertFalse(AppGuard.mayWriteAutonomous("com.phonepe.app", "PhonePe", listOf("Search"), true, isSearchAction = true))
+        assertFalse(AppGuard.mayWriteAutonomous("com.android.settings", "Settings", listOf("Search"), true, isSearchAction = true))
+        assertFalse(AppGuard.mayWriteAutonomous("com.twitter.android", "X", listOf("Search"), isPlainText = false, isSearchAction = true))
+    }
+
+    @Test
+    fun `pickBoxAt prefers inner caption over enclosing container and snaps within slop`() {
+        val outerCard = 1 to IntRect(0, 100, 1000, 900)
+        val caption = 2 to IntRect(40, 720, 960, 860)
+        val header = 3 to IntRect(40, 110, 400, 170)
+        val boxes = listOf(outerCard, caption, header)
+
+        // Tap inside both outerCard and caption -> picks smaller caption (#2).
+        assertEquals(2, pickBoxAt(300f, 780f, boxes, slopPx = 60f))
+        // Tap inside header -> picks header (#3).
+        assertEquals(3, pickBoxAt(120f, 140f, boxes, slopPx = 60f))
+        // Tap slightly below caption (within slopPx=60) when outerCard isn't covering it -> snaps to caption (#2).
+        assertEquals(2, pickBoxAt(300f, 895f, listOf(caption, header), slopPx = 60f))
+        // Tap far from all boxes -> returns null.
+        assertNull(pickBoxAt(300f, 1400f, boxes, slopPx = 60f))
+    }
+
+    @Test
+    fun `Incoming Say exposes pickText, openPicker, and readMore flags with safe false defaults`() {
+        val normal = Incoming.Say("ठीक है।", audio = null, target = 0, again = false, done = true, listen = false, callHome = false, offer = null)
+        assertFalse(normal.pickText)
+        assertFalse(normal.openPicker)
+        assertFalse(normal.readMore)
+
+        val article = Incoming.Say(
+            "इस खबर में लिखा है...",
+            audio = null,
+            target = 0,
+            again = false,
+            done = false,
+            listen = false,
+            callHome = false,
+            offer = null,
+            pickText = true,
+            openPicker = false,
+            readMore = true,
+        )
+        assertTrue(article.pickText)
+        assertFalse(article.openPicker)
+        assertTrue(article.readMore)
+        assertTrue(Incoming.NeedPicture.isLast)
+        assertTrue(Incoming.ReadScroll.isLast)
+    }
+
+    @Test
+    fun `declutterPickerCandidates hides browser chrome and outer wrapper containers on dense articles`() {
+        val candidates = listOf(
+            PickerCandidate(1, "Share", tappable = true, box = IntRect(900, 20, 1040, 100)),
+            PickerCandidate(2, "12", tappable = true, box = IntRect(800, 20, 880, 100)),
+            PickerCandidate(3, "Article container", tappable = false, box = IntRect(20, 180, 1060, 1600)),
+            PickerCandidate(4, "India Unveils Sovereign Voice AI Plan Across 22 Languages", tappable = false, box = IntRect(40, 200, 1040, 360)),
+            PickerCandidate(5, "The government announced an open voice AI program to help citizens read English articles in Hindi.", tappable = false, box = IntRect(40, 400, 1040, 720)),
+            PickerCandidate(6, "Subscribe", tappable = true, box = IntRect(40, 2220, 400, 2320)),
+            PickerCandidate(7, "Tech", tappable = true, box = IntRect(40, 760, 180, 820)),
+        )
+        val kept = declutterPickerCandidates(candidates, screenHeight = 2400).map { it.id }
+        // Keeps headline (#4) and body paragraph (#5); drops top/bottom chrome (#1, #2, #6), chip (#7), and wrapper (#3).
+        assertEquals(listOf(4, 5), kept)
+
+        // On a screen with only short labels (no long prose), falls back cleanly instead of hiding everything.
+        val shortOnly = listOf(
+            PickerCandidate(1, "Home", tappable = true, box = IntRect(20, 200, 200, 280)),
+            PickerCandidate(2, "Settings", tappable = true, box = IntRect(20, 320, 300, 400)),
+        )
+        assertEquals(listOf(1, 2), declutterPickerCandidates(shortOnly, screenHeight = 2400).map { it.id })
     }
 }

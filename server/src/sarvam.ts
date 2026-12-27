@@ -96,24 +96,48 @@ export async function transcribe(wav: Uint8Array<ArrayBuffer>, names: string[], 
   return res.transcript.trim();
 }
 
-/** Text to speech. Returns a base64 WAV. */
-export async function synthesize(text: string, signal: AbortSignal): Promise<string> {
+const TTS_CACHE_MAX = 128;
+const ttsCache = new Map<string, string>();
+
+/** Text to speech. Returns a base64 audio payload (MP3 by default, or WAV for /api/tts). Cached in memory. */
+export async function synthesize(text: string, signal: AbortSignal, codec = config.ttsCodec): Promise<string> {
+  const input = text.slice(0, 2500);
+  const cacheKey = `${config.sarvam.baseUrl}|${config.ttsModel}|${config.ttsSpeaker}|${config.ttsPace}|${codec}|${input}`;
+  const cached = ttsCache.get(cacheKey);
+  if (cached !== undefined) {
+    // Refresh LRU order.
+    ttsCache.delete(cacheKey);
+    ttsCache.set(cacheKey, cached);
+    console.log(`  /text-to-speech cache hit 0ms (${codec})`);
+    return cached;
+  }
+
   const res = await post<{ audios: string[] }>(
     config.sarvam,
     "/text-to-speech",
     {
-      text: text.slice(0, 2500),
+      text: input,
       language_code: "hi-IN",
       model: config.ttsModel,
       speaker: config.ttsSpeaker,
       pace: config.ttsPace,
-      output_audio_codec: "wav",
+      output_audio_codec: codec,
     },
     signal,
   );
   const audio = res.audios[0];
   if (!audio) throw new Error("/text-to-speech returned no audio");
+  if (ttsCache.size >= TTS_CACHE_MAX) {
+    const oldest = ttsCache.keys().next().value;
+    if (oldest !== undefined) ttsCache.delete(oldest);
+  }
+  ttsCache.set(cacheKey, audio);
   return audio;
+}
+
+/** Clears the in-memory TTS cache (used by tests). */
+export function clearTtsCache(): void {
+  ttsCache.clear();
 }
 
 const MAYURA_LIMIT = 1000;
@@ -196,7 +220,19 @@ export async function chat(o: ChatOptions): Promise<string> {
 
   const res = await post<{
     choices: { finish_reason: string; message: { content: string | null } }[];
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      completion_tokens_details?: { reasoning_tokens?: number };
+    };
   }>(config.tokenFactory, "/chat/completions", body, o.signal, 10_000);
+
+  if (res.usage?.prompt_tokens !== undefined || res.usage?.completion_tokens !== undefined) {
+    const reasoning = res.usage.completion_tokens_details?.reasoning_tokens;
+    console.log(
+      `  tokens (${o.model}): ${res.usage.prompt_tokens ?? "?"} in -> ${res.usage.completion_tokens ?? "?"} out${reasoning ? ` (reasoning: ${reasoning})` : ""}`,
+    );
+  }
 
   const choice = res.choices[0];
   const content = choice?.message.content?.trim();

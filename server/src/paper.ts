@@ -100,9 +100,9 @@ const SYSTEM = `You explain a paper to an elderly person in India, out loud. The
 If the paper is about medicine or a treatment, such as a prescription, a medicine label, a chemist's bill or a test report, reply with only the word ${MEDICINE_WORD}.
 
 Otherwise write 2 to 4 sentences in simple spoken Hindi, in Devanagari script, each at most 15 words:
-- First what paper it is, and from whom, such as "यह बिजली का बिल है।"
-- Then what matters most to them. If they have to pay something, always say the total amount and the last date. Otherwise what will happen, and when.
-- Then whether they need to do anything, where, and what to take along, if the paper says so.
+- First what it is, and from whom, such as "यह बिजली का बिल है।" If it is a product box, packet, or label (like a cream or household item), name the product naturally (e.g. "यह बोरोलिन क्रीम का डिब्बा है।") — NEVER call a product box or label "एक विज्ञापन" unless it really is an advertisement.
+- Then what matters most to them. If they have to pay something, always say the total amount and the last date. For a notice or letter, say what will happen and when. For a product box or label, simply state what the product is for (and price or expiry if clearly shown).
+- Only mention whether they need to do anything, where, and what to take along if the paper itself asks them to act (never invent an instruction like "आपको इसे लगाने की जरूरत है" for a product label).
 
 Rules:
 - Say only what the paper says. Leave out what is not there. Never guess or work out an amount, a date or a name.

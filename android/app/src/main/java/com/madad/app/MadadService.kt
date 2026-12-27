@@ -55,6 +55,9 @@ class MadadService : AccessibilityService() {
         /** The camera is open, and they take the photo of a paper. Madad does not look at the screen meanwhile. */
         PHOTO(HelpButton.Look.READY),
 
+        /** The user is tapping which text block on screen they want Madad to read in Hindi. */
+        PICKING(HelpButton.Look.READY),
+
         /** The task is over. The card stays a little, to hear it again or to call somebody. */
         CLOSING(HelpButton.Look.READY),
     }
@@ -68,9 +71,11 @@ class MadadService : AccessibilityService() {
     private lateinit var reader: ScreenReader
     private lateinit var device: DeviceReader
     private val recorder = Recorder()
+    private var edgeGlow: EdgeGlow? = null
     private var button: HelpButton? = null
     private var card: Card? = null
     private var ring: Ring? = null
+    private var textPicker: TextPicker? = null
 
     private var mode = Mode.IDLE
 
@@ -133,6 +138,11 @@ class MadadService : AccessibilityService() {
     private var pendingRiskyTarget: ApprovedRisky? = null
     private var approvedRisky: ApprovedRisky? = null
 
+    /** True after Madad read an on-screen text block/article, offering picker and scroll-read actions. */
+    private var canPickText = false
+    private var canReadMore = false
+    private var lastReadUsedPicture = false
+
     /** How often in a row the server failed to answer. */
     private var misses = 0
 
@@ -147,6 +157,10 @@ class MadadService : AccessibilityService() {
     private var target: Rect? = null
     private var following: Job? = null
 
+    /** Monotonic counter + timestamp of accessibility events from non-Madad apps for event-driven settle. */
+    private var uiEventSeq = 0L
+    private var lastUiEventAt = 0L
+
     override fun onServiceConnected() {
         settings = Settings(this)
         speaker = Speaker(this)
@@ -155,7 +169,9 @@ class MadadService : AccessibilityService() {
             this,
             deviceState = { device.state(speaker.hasRaisedVolume) },
             veil = { on ->
+                edgeGlow?.veil(on)
                 ring?.veil(on)
+                textPicker?.veil(on)
                 card?.veil(on)
             },
             passTouches = { on ->
@@ -164,8 +180,10 @@ class MadadService : AccessibilityService() {
             },
         )
         detach()
-        // Each later window is above the earlier ones, and the button must stay on top.
+        // Each later window is above the earlier ones: glow -> ring -> textPicker -> card -> button.
+        edgeGlow = EdgeGlow(this).also { it.attach() }
         ring = Ring(this).also { it.attach() }
+        textPicker = TextPicker(this).also { it.attach() }
         card = Card(this).also { it.attach() }
         button = HelpButton(this, settings, onPress = ::onPress).also { it.attach() }
         PaperCamera.listener = object : PaperCamera.Listener {
@@ -182,6 +200,11 @@ class MadadService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        val eventPkg = event.packageName?.toString().orEmpty()
+        if (eventPkg.isNotEmpty() && eventPkg != packageName) {
+            uiEventSeq++
+            lastUiEventAt = now()
+        }
         // Outside a task, screen changes are ignored without looking at them.
         if (isLooking()) lookSoon()
         if (mode != Mode.IDLE && mode != Mode.PHOTO) lookForBox()
@@ -221,15 +244,26 @@ class MadadService : AccessibilityService() {
     private fun detach() {
         button?.detach()
         card?.detach()
+        textPicker?.detach()
         ring?.detach()
+        edgeGlow?.detach()
     }
 
     // --- What they see ---
 
-    /** Brings the button and the card up to date with the mode. */
+    /** Brings the button, border glow, and card up to date with the mode. */
     private fun render() {
         val stillSpeaking = speech != null && (mode == Mode.THINKING || mode == Mode.CHECKING)
         button?.show(if (stillSpeaking) HelpButton.Look.SPEAKING else mode.look, atRest = mode == Mode.IDLE)
+
+        val controlling = isControllingScreen(
+            taskApproved = taskApproved,
+            inMoneyApp = inMoneyApp,
+            deviceLocked = deviceLocked,
+            hasPendingOffer = offer != null,
+            isActiveWorkMode = mode == Mode.THINKING || mode == Mode.CHECKING,
+        )
+        if (controlling) edgeGlow?.show() else edgeGlow?.hide(immediate = inMoneyApp || deviceLocked || mode == Mode.IDLE)
 
         // In a banking app only the button is left, so that nothing lies over the app.
         if (mode == Mode.IDLE || (inMoneyApp && mode == Mode.WATCHING)) card?.hide() else card?.show(words, actions(), atTop = cardAtTop)
@@ -241,11 +275,24 @@ class MadadService : AccessibilityService() {
             add(Card.Action("${person.name} को फ़ोन करें", R.drawable.ic_call, big = true) { call(person) })
         }
         val offer = offer?.takeIf { mode != Mode.THINKING }
+        if (mode == Mode.PICKING) {
+            add(Card.Action("पूरा पेज पढ़ें", icon = null, big = true) { readWholePage() })
+            add(Card.Action("बंद करें", R.drawable.ic_close, onPress = ::onStop))
+            return@buildList
+        }
         if (offer != null) {
             add(Card.Action(offer.yes, R.drawable.ic_check, big = true) { answer(true) })
             add(Card.Action("नहीं", icon = null) { answer(false) })
-        } else if (said != null && mode != Mode.LISTENING && mode != Mode.THINKING) {
-            add(Card.Action("फिर से सुनिए", R.drawable.ic_hear, onPress = ::repeat))
+        } else {
+            if (canPickText && mode != Mode.LISTENING && mode != Mode.THINKING) {
+                if (canReadMore && lastScreen?.canScrollDown == true) {
+                    add(Card.Action("आगे पढ़ें", icon = null, big = true, onPress = ::scrollAndReadMore))
+                }
+                add(Card.Action("दूसरा टेक्स्ट चुनें", icon = null, big = true, onPress = ::startTextPicker))
+            }
+            if (said != null && mode != Mode.LISTENING && mode != Mode.THINKING) {
+                add(Card.Action("फिर से सुनिए", R.drawable.ic_hear, onPress = ::repeat))
+            }
         }
         add(Card.Action(if (taskApproved) "रोकें" else "बंद करें", R.drawable.ic_close, onPress = ::onStop))
     }
@@ -290,9 +337,11 @@ class MadadService : AccessibilityService() {
         stopSpeech()
         said = null
         words = "ज़रा रुकिए…"
-        enter(Mode.THINKING) {
-            val screen = reader.read() ?: return@enter refuse()
-            ask(Mode.THINKING, screen) { Outgoing.permission(yes, it) }
+        val needsPicture = yes && offer.kind == "task" && offer.needsScreen
+        if (needsPicture) {
+            askWithPicture(Mode.THINKING, includeDeviceState = false) { Outgoing.permission(yes, it) }
+        } else {
+            askLabelsOnly(Mode.THINKING, includeDeviceState = false) { Outgoing.permission(yes, it) }
         }
     }
 
@@ -307,6 +356,81 @@ class MadadService : AccessibilityService() {
             else -> allowed = if (yes) offer.write else ""
         }
     }
+
+    /** Lets the user tap any readable text block on screen (or tap "पूरा पेज पढ़ें") to read it in Hindi. */
+    private fun startTextPicker() {
+        stopSpeech()
+        pointAt(null)
+        offered = emptyList()
+        cardAtTop = true // Keep bottom captions/paragraphs uncovered while picking.
+        words = "जिस लिखावट को पढ़वाना है, उस पर उँगली से दबाइए।"
+        enter(Mode.PICKING) {
+            val screen = reader.read(includeDeviceState = false) ?: return@enter refuse()
+            lastScreen = screen
+            val shown = textPicker?.show(screen.labels, screen.height) { targetIndex, label ->
+                pointAt(label)
+                said = null
+                words = "ज़रा रुकिए…"
+                enter(Mode.THINKING) { sendAndWait(Outgoing.pick(targetIndex, screen, mode = "block"), ANSWER_TIMEOUT) }
+            } == true
+            // If an image-only e-paper has no accessibility text blocks at all, capture a picture and read the page directly.
+            if (!shown) readWholePage(forcePicture = true)
+        }
+    }
+
+    /** Reads/translates the entire visible page/article in Hindi (capturing a screenshot if text labels are sparse). */
+    private fun readWholePage(forcePicture: Boolean = false) {
+        stopSpeech()
+        textPicker?.hide()
+        pointAt(null)
+        offered = emptyList()
+        said = null
+        words = "ज़रा रुकिए, पूरा पेज पढ़ रहा हूँ…"
+        enter(Mode.THINKING) {
+            val screen = if (forcePicture || lastReadUsedPicture) {
+                lastReadUsedPicture = true
+                reader.readWithPicture(includeDeviceState = false)
+            } else {
+                val base = reader.read(includeDeviceState = false) ?: return@enter refuse()
+                if (hasSparseText(base)) {
+                    lastReadUsedPicture = true
+                    reader.withPicture(base)
+                } else {
+                    lastReadUsedPicture = false
+                    base
+                }
+            } ?: return@enter refuse()
+            lastScreen = screen
+            sendAndWait(Outgoing.pick(0, screen, mode = "page"), ANSWER_TIMEOUT)
+        }
+    }
+
+    /** Scrolls down one screen and reads the next visible section of an article/blog/newspaper. */
+    private fun scrollAndReadMore() {
+        stopSpeech()
+        textPicker?.hide()
+        pointAt(null)
+        offered = emptyList()
+        said = null
+        words = "आगे का हिस्सा पढ़ रहा हूँ…"
+        enter(Mode.THINKING) {
+            val beforeSeq = uiEventSeq
+            val swiped = reader.swipe("up", readScroll = true)
+            if (swiped) waitForUiSettle(beforeSeq, minWaitMs = 240L, quietMs = 220L, maxWaitMs = 850L)
+            val base = reader.read(includeDeviceState = false) ?: return@enter refuse()
+            val screen = if (lastReadUsedPicture || hasSparseText(base)) {
+                lastReadUsedPicture = true
+                reader.withPicture(base) ?: return@enter refuse()
+            } else {
+                base
+            }
+            lastScreen = screen
+            sendAndWait(Outgoing.pick(0, screen, mode = "more"), ANSWER_TIMEOUT)
+        }
+    }
+
+    private fun hasSparseText(screen: Screen): Boolean =
+        screen.labels.sumOf { (listOf(it.text) + it.more).sumOf { s -> s.trim().length } } < 40
 
     /** Says the last words again, exactly as before. */
     private fun repeat() {
@@ -345,6 +469,9 @@ class MadadService : AccessibilityService() {
     /** With [answering], they are asked something, and the question stays on the card meanwhile. */
     private fun listen(answering: Boolean = false) {
         stopSpeech()
+        textPicker?.hide()
+        canPickText = false
+        canReadMore = false
         PaperCamera.close()
         link?.dropQuestion()
         offered = emptyList()
@@ -357,24 +484,52 @@ class MadadService : AccessibilityService() {
             }
             // Say no before they speak, not after.
             if (!isOnline()) return@enter giveUp(Phrase.NO_NETWORK)
-            if (reader.read() == null) return@enter refuse()
+            if (reader.isBlockedWindow()) return@enter refuse()
 
+            // Start the TLS + WebSocket handshake while the user speaks so sending has zero connect delay.
+            (link ?: ServerLink(settings, ::onMessage, ::onLost).also { link = it }).preconnect()
             beep()
-            // Reading the names of all apps takes a moment, so it is done while they speak.
+            // Reading the names of all apps is cached for 60s; run off the main thread while they speak.
             val phone = async(Dispatchers.Default) { device.context() }
-            val request = recorder.record() ?: return@enter announce(Phrase.NOT_HEARD)
-            val screen = reader.read() ?: return@enter refuse()
+            val request = recorder.record(answering = answering) ?: return@enter announce(Phrase.NOT_HEARD)
             saidBack = false
             words = "ज़रा रुकिए…"
             val about = phone.await()
             earlier = Earlier.recent(earlier, now())
-            ask(Mode.THINKING, screen) { Outgoing.speak(request, settings.people, about, earlier, now(), it, settings.autonomousMode) }
+            val pendingOffer = offer
+            // Skip screenshot capture when autonomous mode only needs understand() / yes-no (saves ~400-800ms + ~200KB).
+            val needsPicture = !settings.autonomousMode ||
+                (taskApproved && pendingOffer == null) ||
+                (pendingOffer != null && pendingOffer.kind == "task" && pendingOffer.needsScreen)
+            if (needsPicture) {
+                askWithPicture(Mode.THINKING, includeDeviceState = true) {
+                    Outgoing.speak(request, settings.people, about, earlier, now(), it, settings.autonomousMode)
+                }
+            } else {
+                askLabelsOnly(Mode.THINKING, includeDeviceState = true) {
+                    Outgoing.speak(request, settings.people, about, earlier, now(), it, settings.autonomousMode)
+                }
+            }
         }
     }
 
     /** Adds a picture to [read], sends it, and waits for the server's answer to arrive in [onMessage]. */
     private fun ask(next: Mode, read: Screen, message: (Screen) -> JSONObject) = enter(next) {
         val screen = reader.withPicture(read) ?: return@enter refuse()
+        lastScreen = screen
+        sendAndWait(message(screen), ANSWER_TIMEOUT)
+    }
+
+    /** Captures a picture and reads labels once, then sends and waits for the server's answer. */
+    private fun askWithPicture(next: Mode, includeDeviceState: Boolean = false, message: (Screen) -> JSONObject) = enter(next) {
+        val screen = reader.readWithPicture(includeDeviceState) ?: return@enter refuse()
+        lastScreen = screen
+        sendAndWait(message(screen), ANSWER_TIMEOUT)
+    }
+
+    /** Reads labels only (no screenshot) and sends immediately. */
+    private fun askLabelsOnly(next: Mode, includeDeviceState: Boolean = false, message: (Screen) -> JSONObject) = enter(next) {
+        val screen = reader.read(includeDeviceState) ?: return@enter refuse()
         lastScreen = screen
         sendAndWait(message(screen), ANSWER_TIMEOUT)
     }
@@ -564,8 +719,13 @@ class MadadService : AccessibilityService() {
     }
 
     /** Opens an app that is on this phone, but never a banking or UPI app. */
-    private fun openApp(packageName: String, reportActed: Boolean = false) =
-        open("the app", isThere = { now, before -> now.app == packageName || isAnotherApp(now, before) }, reportActed = reportActed) { start(device.appToOpen(packageName)) }
+    private fun openApp(packageName: String, reportActed: Boolean = false, skipPicture: Boolean = false) =
+        open(
+            "the app",
+            isThere = { now, before -> now.app == packageName || isAnotherApp(now, before) },
+            reportActed = reportActed,
+            skipPicture = skipPicture,
+        ) { start(device.appToOpen(packageName)) }
 
     /** Launches a music app (Spotify, YouTube Music) with MEDIA_PLAY_FROM_SEARCH, or opens the app directly. */
     private fun playMedia(packageName: String, query: String) =
@@ -593,9 +753,10 @@ class MadadService : AccessibilityService() {
         isThere: (now: Screen, before: Screen) -> Boolean,
         blockedAfter: Long = ALREADY_OPEN,
         reportActed: Boolean = false,
+        skipPicture: Boolean = false,
         start: () -> Boolean,
     ) = enter(Mode.THINKING) {
-        val before = reader.read() ?: return@enter refuse()
+        val before = reader.read(includeDeviceState = false) ?: return@enter refuse()
         val started = runCatching(start)
             .onFailure { Log.w(TAG, "The phone refused to open $what", it) }
             .getOrDefault(false)
@@ -605,17 +766,42 @@ class MadadService : AccessibilityService() {
         val since = now()
         while (started && now() - since < OPEN_TIMEOUT) {
             delay(CHECK_OPEN)
-            val next = reader.read() ?: return@enter refuse()
+            val next = reader.read(includeDeviceState = false) ?: return@enter refuse()
             val still = next.digest == screen.digest
             screen = next
             val changed = next.digest != before.digest
-            // It may have been open already. Then nothing changes, and waiting longer does not help.
-            if (still && (changed || now() - since > ALREADY_OPEN) && isThere(next, before)) break
+            // Stop once the target app is open and either settled or already populated (avoid stalling on animated feeds).
+            if (isThere(next, before) && ((still && (changed || now() - since > ALREADY_OPEN)) || (changed && next.labels.isNotEmpty() && now() - since > 700L))) {
+                break
+            }
             if (!changed && now() - since > blockedAfter) break
         }
         if (started && screen.digest == before.digest) Log.w(TAG, "The screen is the same as before opening $what")
         val acted = if (reportActed) started && (screen.digest != before.digest || isThere(screen, before)) else null
-        ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED, acted = acted) }
+        val finalScreen = if (skipPicture && screen.labels.size >= 2) {
+            screen
+        } else {
+            reader.withPicture(screen) ?: return@enter refuse()
+        }
+        lastScreen = finalScreen
+        sendAndWait(Outgoing.screen(finalScreen, Why.CHANGED, acted = acted), ANSWER_TIMEOUT)
+    }
+
+    /**
+     * Waits for the UI transition after an autonomous action using live accessibility events instead of
+     * a fixed 1.1-1.2s sleep: exits once the UI emits a change and stays quiet for [quietMs], bounded by [maxWaitMs].
+     */
+    private suspend fun waitForUiSettle(beforeSeq: Long, minWaitMs: Long, quietMs: Long, maxWaitMs: Long) {
+        val start = now()
+        delay(minWaitMs)
+        while (now() - start < maxWaitMs) {
+            val elapsed = now() - start
+            val sawEvent = uiEventSeq != beforeSeq
+            val quietFor = now() - lastUiEventAt
+            if (sawEvent && quietFor >= quietMs) return
+            if (!sawEvent && elapsed >= minOf(maxWaitMs, maxOf(minWaitMs + quietMs, NO_EVENT_WAIT))) return
+            delay(50)
+        }
     }
 
     // --- Autonomous execution ---
@@ -644,21 +830,27 @@ class MadadService : AccessibilityService() {
         }
 
         when (act.action) {
-            "open_app" -> openApp(act.app, reportActed = true)
+            "open_app" -> openApp(act.app, reportActed = true, skipPicture = act.openOnly)
             "play_media" -> playMedia(act.app, act.write)
             "open_chat" -> openChat(act.app, reportActed = true)
             "open_setting" -> openSetting(act.app, reportActed = true)
             else -> enter(Mode.THINKING) {
                 val label = labelNumber(act.target)
+                val beforeSeq = uiEventSeq
                 val ok = when (act.action) {
                     "tap" -> {
                         if (label != null) {
                             pointAt(label)
                             delay(RING_PREVIEW)
                         }
-                        val tapped = label != null && reader.tap(label, approvedRisky = approved, expectRiskyMatch = act.risky)
+                        val tapped = label != null && reader.tap(
+                            label,
+                            approvedRisky = approved,
+                            expectRiskyMatch = act.risky,
+                            lastScreen = lastScreen,
+                        )
                         pointAt(null)
-                        if (tapped) delay(ACT_SETTLE)
+                        if (tapped) waitForUiSettle(beforeSeq, minWaitMs = 200L, quietMs = 220L, maxWaitMs = ACT_SETTLE)
                         tapped
                     }
                     "hold" -> {
@@ -666,37 +858,64 @@ class MadadService : AccessibilityService() {
                             pointAt(label)
                             delay(RING_PREVIEW)
                         }
-                        val held = label != null && reader.hold(label, approvedRisky = approved, expectRiskyMatch = act.risky)
+                        val held = label != null && reader.hold(
+                            label,
+                            approvedRisky = approved,
+                            expectRiskyMatch = act.risky,
+                            lastScreen = lastScreen,
+                        )
                         pointAt(null)
-                        if (held) delay(ACT_SETTLE)
+                        if (held) waitForUiSettle(beforeSeq, minWaitMs = 240L, quietMs = 220L, maxWaitMs = 900L)
                         held
+                    }
+                    "slide" -> {
+                        if (label != null) {
+                            pointAt(label)
+                            delay(RING_PREVIEW)
+                        }
+                        val slid = label != null && reader.slide(
+                            label,
+                            direction = act.direction.ifEmpty { "right" },
+                            percent = act.percent.takeIf { it in 0..100 },
+                        )
+                        pointAt(null)
+                        if (slid) waitForUiSettle(beforeSeq, minWaitMs = 240L, quietMs = 220L, maxWaitMs = 750L)
+                        slid
                     }
                     "type" -> {
                         val wrote = label != null && reader.writeAutonomous(label, act.write, act.submit, allowChat = taskApproved)
-                        if (wrote) delay(SUGGESTIONS)
+                        if (wrote) {
+                            if (act.submit) {
+                                waitForUiSettle(beforeSeq, minWaitMs = 320L, quietMs = 280L, maxWaitMs = SUGGESTIONS)
+                            } else {
+                                // Chat/draft compose boxes do not wait for remote search suggestions.
+                                waitForUiSettle(beforeSeq, minWaitMs = 100L, quietMs = 150L, maxWaitMs = 350L)
+                            }
+                        }
                         wrote
                     }
                     "swipe" -> {
                         val swiped = reader.swipe(act.direction.ifEmpty { "up" })
-                        if (swiped) delay(ACT_SETTLE)
+                        if (swiped) waitForUiSettle(beforeSeq, minWaitMs = 200L, quietMs = 200L, maxWaitMs = 800L)
                         swiped
                     }
                     "back" -> {
                         val backed = reader.goBack()
-                        if (backed) delay(ACT_SETTLE)
+                        if (backed) waitForUiSettle(beforeSeq, minWaitMs = 200L, quietMs = 200L, maxWaitMs = ACT_SETTLE)
                         backed
                     }
                     "home" -> {
                         val homed = reader.goHome()
-                        if (homed) delay(ACT_SETTLE)
+                        if (homed) waitForUiSettle(beforeSeq, minWaitMs = 200L, quietMs = 200L, maxWaitMs = ACT_SETTLE)
                         homed
                     }
                     else -> false
                 }
                 Log.i(TAG, "Autonomous ${act.action}: ${if (ok) "ok" else "failed"}")
-                val screen = reader.read() ?: return@enter refuse()
+                val screen = reader.readWithPicture(includeDeviceState = act.action == "slide") ?: return@enter refuse()
+                lastScreen = screen
                 val written = if (act.action == "type") ok else null
-                ask(Mode.THINKING, screen) { Outgoing.screen(it, Why.CHANGED, written = written, acted = ok) }
+                sendAndWait(Outgoing.screen(screen, Why.CHANGED, written = written, acted = ok), ANSWER_TIMEOUT)
             }
         }
     }
@@ -795,6 +1014,11 @@ class MadadService : AccessibilityService() {
         taskApproved = false
         pendingRiskyTarget = null
         approvedRisky = null
+        canPickText = false
+        canReadMore = false
+        lastReadUsedPicture = false
+        textPicker?.hide()
+        edgeGlow?.hide(immediate = true)
         PaperCamera.close()
     }
 
@@ -862,8 +1086,34 @@ class MadadService : AccessibilityService() {
                 val shown = if (write in message.text) message.text else "${message.text}\n“$write”"
                 val speech = Speech(shown) { speaker.say(message.text, message.audio) }
                 when {
+                    message.pickText -> {
+                        taskApproved = false
+                        pendingRiskyTarget = null
+                        approvedRisky = null
+                        canPickText = true
+                        canReadMore = message.readMore
+                        if (message.openPicker) {
+                            pointAt(null)
+                            say(speech) { startTextPicker() }
+                        } else {
+                            val people = if (message.callHome) callable() else emptyList()
+                            offered = people
+                            val fullSpeech = if (people.isEmpty()) speech else Speech(speech.text) { speech.speak(); speaker.say(Phrase.CALL_HOME) }
+                            pointAt(labelNumber(message.target))
+                            say(fullSpeech) {
+                                // Keep the highlighted ring, card actions ("आगे पढ़ें" / "दूसरा टेक्स्ट चुनें"), and socket alive for 60s.
+                                enter(Mode.CLOSING) {
+                                    delay(CARD_STAYS_LONG)
+                                    endTask()
+                                    rest()
+                                }
+                            }
+                        }
+                    }
                     message.done -> finish(speech, message.callHome)
                     else -> {
+                        canPickText = false
+                        canReadMore = false
                         if (!message.again) nudgesLeft = NUDGES
                         pointAt(labelNumber(message.target))
                         say(speech) { if (message.listen) listen(answering = true) else afterSpeaking() }
@@ -884,6 +1134,8 @@ class MadadService : AccessibilityService() {
                 labelNumber(message.target)?.let(::pointAt)
                 watch()
             }
+            Incoming.NeedPicture -> readWholePage(forcePicture = true)
+            Incoming.ReadScroll -> scrollAndReadMore()
             Incoming.NotHeard -> announce(Phrase.NOT_HEARD)
             Incoming.Failed -> missed()
             Incoming.Forgotten -> giveUp(Phrase.FAILED)
@@ -930,8 +1182,8 @@ class MadadService : AccessibilityService() {
         // ToneGenerator throws when the phone has no free audio track. The beep is not worth failing for.
         val tone = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 80) }.getOrNull() ?: return
         try {
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
-            delay(250) // So that the recording does not start with the beep.
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 100)
+            delay(150) // So that the recording does not start with the beep.
         } finally {
             tone.release()
         }
@@ -940,8 +1192,8 @@ class MadadService : AccessibilityService() {
     private fun now() = SystemClock.elapsedRealtime()
 
     private companion object {
-        const val SETTLE = 800L
-        const val MIN_GAP = 2_500L
+        const val SETTLE = 500L
+        const val MIN_GAP = 1_400L
         const val NUDGES = 3
         const val FIRST_NUDGE_AFTER = 10_000L
         const val NEXT_NUDGE_AFTER = 15_000L
@@ -953,12 +1205,13 @@ class MadadService : AccessibilityService() {
         const val PHOTO_REMINDERS = 3
         const val REMIND_AFTER = 20_000L
         const val OPEN_TIMEOUT = 8_000L
-        const val ALREADY_OPEN = 3_000L
-        const val CHECK_OPEN = 400L
+        const val ALREADY_OPEN = 1_500L
+        const val CHECK_OPEN = 180L
         const val FOLLOW = 300L
-        const val RING_PREVIEW = 300L // Brief ring highlight so the user sees what Madad is tapping.
-        const val ACT_SETTLE = 1_100L // Wait for UI transition after an autonomous tap/swipe/back.
-        const val SUGGESTIONS = 1_200L // Until the app shows what it found for the words.
+        const val RING_PREVIEW = 120L // Brief ring highlight so the user sees what Madad is tapping.
+        const val NO_EVENT_WAIT = 800L // Give slow apps time to emit their first UI event before moving on.
+        const val ACT_SETTLE = 950L // Upper bound for event-driven settle after an autonomous tap/swipe/back.
+        const val SUGGESTIONS = 1_100L // Upper bound for search suggestions after submitting a query.
         const val CARD_STAYS = 5_000L
 
         const val WRITING_LINE = 64 // dp

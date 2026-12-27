@@ -21,9 +21,10 @@ const OTP = "ओटीपी किसी को मत बताइए।";
 const ASK_FAMILY = "कुछ भी करने से पहले घर में किसी से पूछ लीजिए।";
 const EXPLAINED = "बिजली के पैसे कटे।";
 
-test("explains a message without warning signs as before", async () => {
+test("explains a message without warning signs as before (without redundant Mayura translate)", async () => {
   fake.replies = [EXPLAINED];
   expect(await about("Rs 2,500 debited")).toEqual({ verdict: "clear", say: `${EXPLAINED} ${OTP}` });
+  expect(fake.translateCalls).toBe(0);
 });
 
 test("warns about a likely fraud, and repeats nothing of it", async () => {

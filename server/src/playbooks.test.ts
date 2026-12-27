@@ -231,6 +231,7 @@ test("matches Spotify, YouTube Music (including YT Music), Instagram, and WhatsA
     { app: "com.google.android.youtube", name: "YouTube" },
     { app: "com.instagram.android", name: "Instagram" },
     { app: "com.whatsapp", name: "WhatsApp" },
+    { app: "com.twitter.android", name: "X" },
   ];
   for (const [said, expected] of [
     ["Spotify", "com.spotify.music"],
@@ -245,6 +246,10 @@ test("matches Spotify, YouTube Music (including YT Music), Instagram, and WhatsA
     ["इंस्टाग्राम", "com.instagram.android"],
     ["इंस्टा", "com.instagram.android"],
     ["WhatsApp", "com.whatsapp"],
+    ["Twitter", "com.twitter.android"],
+    ["ट्विटर", "com.twitter.android"],
+    ["X", "com.twitter.android"],
+    ["एक्स", "com.twitter.android"],
   ] as const) {
     expect(matchInstalledApp(said, four)).toBe(expected);
   }

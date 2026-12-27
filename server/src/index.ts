@@ -11,6 +11,16 @@ import { Session } from "./session.ts";
 import { explainMessage } from "./sms.ts";
 import { decide, type Turn } from "./steps.ts";
 
+// Prefix every server log line with wall-clock HH:MM:SS.mmm so end-to-end phone + API gaps are directly measurable.
+const stamp = () => {
+  const now = new Date();
+  return `${now.toTimeString().slice(0, 8)}.${String(now.getMilliseconds()).padStart(3, "0")}`;
+};
+const rawLog = console.log.bind(console);
+const rawErr = console.error.bind(console);
+console.log = (...args: unknown[]) => rawLog(`[${stamp()}]`, ...args);
+console.error = (...args: unknown[]) => rawErr(`[${stamp()}]`, ...args);
+
 if (!config.sarvam.key) {
   console.error("SARVAM_API_KEY is missing. Copy .env.example to .env and add your key.");
   process.exit(1);
@@ -149,9 +159,12 @@ const server = Bun.serve({
     },
     "/api/tts": {
       POST: route(async (req) => {
-        const body = (await req.json()) as { text?: string };
-        const audio = await synthesize(textFrom(body.text, "text"), req.signal);
-        return new Response(Uint8Array.fromBase64(audio), { headers: { "Content-Type": "audio/wav" } });
+        const body = (await req.json()) as { text?: string; codec?: string };
+        const codec = body.codec === "mp3" ? "mp3" : "wav";
+        const audio = await synthesize(textFrom(body.text, "text"), req.signal, codec);
+        return new Response(Uint8Array.fromBase64(audio), {
+          headers: { "Content-Type": codec === "mp3" ? "audio/mpeg" : "audio/wav" },
+        });
       }),
     },
     "/api/explain-sms": {

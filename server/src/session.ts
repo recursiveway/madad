@@ -4,9 +4,9 @@ import { type Named, withoutDots } from "./names.ts";
 import { explainPaper, readPaper } from "./paper.ts";
 import type { AutoAction, ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage, SwipeDirection } from "./protocol.ts";
 import { record } from "./recordings.ts";
-import { type Request, understand } from "./request.ts";
+import { matchPlainOpenAppUtterance, READ_MORE_CUE, type Request, understand } from "./request.ts";
 import { synthesize, transcribe } from "./sarvam.ts";
-import { asksWhatItMeans, explainMessage, wantsLinkOpened } from "./sms.ts";
+import { asksWhatItMeans, explainMessage, explainScreenImage, explainScreenText, extractPageText, isBrowserOrNewsApp, wantsLinkOpened } from "./sms.ts";
 import { type Decision, decide, isChatComposeLabel, isInCall, type Question, titlesOf, topOf, type Turn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
@@ -23,6 +23,36 @@ const WANTS_SCROLL = /स्क्रॉल|scroll|पुराने|पुर�
 
 /** Music apps that support direct MEDIA_PLAY_FROM_SEARCH intents. */
 const isMusicApp = (pkg: string) => /spotify|youtube\.music/i.test(pkg);
+
+/** App locker / biometric / PIN prompts that block opening an app. */
+const APP_LOCKER_PKG = /applock|biometric|keyguard|securitycenter|safecenter|guardprovider/i;
+const LOCK_PROMPT =
+  /\b(?:verify (?:your )?(?:identity|it'?s you)|use (?:pin|pattern|password|passcode)|enter (?:pin|pattern|password|passcode)|draw (?:your )?pattern|touch (?:the )?fingerprint|unlock (?:app|with)|app lock(?:er)?|confirm your (?:pin|pattern|password)|fingerprint)\b|फ़िंगरप्रिंट|अनलॉक|पिन डालें|पैटर्न डालें|पासवर्ड डालें/iu;
+const APP_LOCKER_SAY = "आपको ऐप अनलॉक करना होगा, फिर मुझे वापस दबाइएगा, मैं वापस काम पर लग जाऊँगा।";
+const PICK_TEXT_SAY = "जो लिखा हुआ पढ़वाना है, उस पर उँगली से दबाइए।";
+const LINK_IN_TEXT = /https?:\/\/|\bwww\.|\b[a-z0-9-]+\.[a-z]{2,}\/\S/i;
+
+/** Pure single-letter / hesitation filler sounds from an accidental mic tap (never valid yes/no answers). */
+const FILLER_ONLY = /^(?:अ+|आ+|इ+|उ+|ए+|ओ+|उम+|अम+|हम+|हम्म+|umm?|uhh?|err?|hmm?)$/iu;
+export function isFillerNoise(text: string): boolean {
+  const letters = text.replace(/[^\p{L}\p{M}\p{N}]+/gu, "").trim();
+  if (!letters) return true;
+  if (FILLER_ONLY.test(letters)) return true;
+  // Single Devanagari/Latin character without vowel/word meaning (e.g. "अ.", "a.")
+  return [...letters].length <= 1;
+}
+
+/**
+ * True when the screen is an app-locker / pattern / PIN / password / biometric gate blocking an app.
+ * Messaging apps are excluded from the text-only check so scam SMS messages still go to the fraud check.
+ */
+export function isAppLockerScreen(screen: Screen): boolean {
+  if (APP_LOCKER_PKG.test(screen.app)) {
+    return screen.labels.some(({ text }) => LOCK_PROMPT.test(text) || /\b(?:pin|pattern|password|unlock)\b/i.test(text));
+  }
+  if (isMessaging(screen.app) || screen.labels.length > 25) return false;
+  return screen.labels.some(({ text }) => LOCK_PROMPT.test(text));
+}
 
 /** The same step is given again, more simply, if the screen keeps changing for this long without progress. */
 const SAY_AGAIN_AFTER_MS = 8_000;
@@ -190,6 +220,7 @@ export class Session {
   private taskApproved = false;
   private awaitingClarification = false;
   private targetApp = "";
+  private openOnly = false;
   private taskOpensMessages = false;
   private taskWantsScroll = false;
   private pendingTask: PendingTask | null = null;
@@ -197,6 +228,13 @@ export class Session {
   private searchQuery = "";
   private messageText = "";
   private asksMessageMeaning = false;
+  private readsScreenText = false;
+  private readAfterNavigate = false;
+  private readDetail: "summary" | "full" = "summary";
+  private readQuestion = "";
+  private readLines = new Set<string>();
+  private lastReadExcerpt = "";
+  private lastSpokenHindi = "";
   private history: string[] = [];
   private autoSteps = 0;
   private consecutiveSwipes = 0;
@@ -242,6 +280,8 @@ export class Session {
         this.latestState = message.deviceState ?? this.latestState;
         this.remember({ who: "user", text: message.allowed ? "हाँ" : "नहीं" });
         await this.answered(message.allowed, message.screen, work.signal);
+      } else if (message.type === "pick") {
+        await this.pickedText(message.target, message.mode ?? (message.target > 0 ? "block" : "page"), message.screen, work.signal);
       } else {
         this.latestState = message.deviceState ?? this.latestState;
         if (message.written !== undefined) this.wrote(message.written);
@@ -278,6 +318,10 @@ export class Session {
     if (!text) return this.send({ type: "error", reason: "not_heard" });
 
     const answer = this.asked ? yesOrNo(text) : undefined;
+    if (!answer && !this.asked && isFillerNoise(text)) {
+      console.log("  ignoring filler/noise transcript");
+      return this.send({ type: "error", reason: "not_heard" });
+    }
     this.send({ type: "heard", text, ...(answer && { allows: true }) });
     const isFirst = this.turns.length === 0;
     this.remember({ who: "user", text });
@@ -290,8 +334,22 @@ export class Session {
     this.didNotOpen = false;
     this.lastStep = null; // They spoke, so they get an answer even if it is the same step again.
 
+    // If we are already reading an article/page and the user says "आगे पढ़ो" / "और पढ़ो", immediately scroll and read more.
+    if (this.readsScreenText && READ_MORE_CUE.test(withoutDots(text).normalize("NFC"))) {
+      this.readDetail = "full";
+      this.readQuestion = text;
+      console.log("  continuing screen read -> asking phone to scroll");
+      return this.send({ type: "read_scroll" });
+    }
+
+    // Skip Prism for self-contained "<App> खोलो" commands so earlier tasks never hijack a fresh app launch.
+    const isPlainAppOpen =
+      isFirst && !isInCall(screen) && matchPlainOpenAppUtterance(text, this.device?.installedApps ?? []) !== null;
     // Prism takes about 0.1 seconds, and only if they asked for something in the last hour.
-    const before = isFirst ? await whatItGoesOnWith(text, earlier.filter(({ asked }) => yesOrNo(asked) === undefined), signal) : [];
+    const before =
+      isFirst && !isPlainAppOpen
+        ? await whatItGoesOnWith(text, earlier.filter(({ asked }) => yesOrNo(asked) === undefined), signal)
+        : [];
     // In a task, the conversation tells the rest. Only the words for the app must not stick to a new wish.
     const keepsErrand = this.errand !== null && !isFirst && (await whatItGoesOnWith(text, [this.soFar(this.errand)], signal)).length > 0;
     // Not left to the model that understands the request: while there is an errand, a message is not checked for fraud.
@@ -314,6 +372,7 @@ export class Session {
       !request.aboutPaper &&
       !request.setting &&
       !request.asksMessageMeaning &&
+      !request.readsScreenText &&
       (!request.openApp || request.openApp === this.targetApp || request.openApp === screen.app);
     this.awaitingClarification = false;
 
@@ -326,8 +385,20 @@ export class Session {
       this.searchQuery = request.searchQuery || (answersClarification ? this.searchQuery : "");
       this.messageText = request.messageText || (answersClarification ? this.messageText : "");
       this.asksMessageMeaning = request.asksMessageMeaning;
+      this.readsScreenText = request.readsScreenText;
+      this.readAfterNavigate = request.readAfterNavigate;
+      if (request.readsScreenText || request.readAfterNavigate) {
+        this.readDetail = request.readDetail;
+        this.readQuestion = text;
+        if (request.readScope !== "more") {
+          this.readLines.clear();
+          this.lastReadExcerpt = "";
+          this.lastSpokenHindi = "";
+        }
+      }
       if (!answersClarification) {
         this.targetApp = request.targetApp;
+        this.openOnly = request.openOnly;
         this.taskOpensMessages = opensMessagesDirectly(text);
         this.taskWantsScroll = WANTS_SCROLL.test(text);
         this.taskApproved = false;
@@ -364,6 +435,30 @@ export class Session {
         : this.act(decision, screen, "changed", signal);
     }
 
+    // Read-only on-screen text / caption / blog / newspaper reading:
+    // - "more": scroll down one screen and read the next part.
+    // - "page": read/summarize the whole visible article directly (zero decide() LLM call, with e-paper image fallback).
+    // - "block": locate the specific caption/paragraph, highlight it with the ring, and allow tapping another block.
+    if (request.readsScreenText) {
+      if (request.readScope === "more") {
+        return this.send({ type: "read_scroll" });
+      }
+      if (request.readScope === "page") {
+        return this.readWholePage(screen, text, "page", signal);
+      }
+      const { rawChars } = extractPageText(screen);
+      if (rawChars < 25) {
+        return screen.screenshot
+          ? this.readWholePage(screen, text, "page", signal)
+          : this.send({ type: "need_picture" });
+      }
+      const decision = await this.choose(screen, false, false, signal);
+      if (decision.kind === "explain_text" || decision.kind === "explain_message") {
+        return this.readPickedOrExplain(decision.target, screen, text, signal);
+      }
+      return this.act(decision, screen, "changed", signal);
+    }
+
     // Autonomous mode: ask permission once before doing anything on the phone (except pure read-only message explanations).
     if (this.autonomous && request.isNew && !request.asksMessageMeaning) {
       const isErrandFind = Boolean(plan && (this.errand?.stage === "find" || this.errand?.stage === "copy") && !request.chatWith);
@@ -387,7 +482,10 @@ export class Session {
         opensApp: Boolean(this.pendingTask.openChat || this.pendingTask.openSetting || this.pendingTask.openApp || playMedia),
       };
       const question = request.confirmSay || `${request.say.replace(/[।.?]+$/u, "")} — कर दूँ?`;
-      return this.say(question, { listen: true, offer: { yes: "हाँ, कर दो", write: "", kind: "task" } }, signal);
+      return this.say(question, {
+        listen: true,
+        offer: { yes: "हाँ, कर दो", write: "", kind: "task", needsScreen: !this.asked.opensApp },
+      }, signal);
     }
 
     // The message with the words comes first, and the app that needs them later.
@@ -468,7 +566,7 @@ export class Session {
         const name = pending.openAppName || "ऐप";
         this.history.push(`Opened ${name}`);
         this.autoSteps++;
-        return this.sendAct("open_app", `${name} खोल रहा हूँ।`, { app: pending.openApp }, signal);
+        return this.sendAct("open_app", `${name} खोल रहा हूँ।`, { app: pending.openApp, ...(this.openOnly && { openOnly: true }) }, signal);
       }
       const decision = await this.choose(screen, false, false, signal);
       return this.actAutonomous(decision, screen, signal);
@@ -573,6 +671,25 @@ export class Session {
       this.leaving = null;
     }
     if (isMessaging(screen.app)) this.wasAtMessages = true;
+    // Plain-code App Locker check: whenever an app asks for PIN/pattern/password/fingerprint, immediately pause cleanly
+    // and tell the user to unlock the app and press Madad again — never tap "Use PIN" or loop back to Home.
+    if (this.autonomous && this.taskApproved && isAppLockerScreen(screen)) {
+      console.log(`  app locker detected (${screen.app}), asking user to unlock and press Madad again`);
+      return this.say(APP_LOCKER_SAY, { done: true }, signal);
+    }
+    // Fast-path pure "open <App>" tasks once the target app is open (skipping an extra ~1.3-2.2s vision call).
+    if (
+      this.autonomous &&
+      this.taskApproved &&
+      this.openOnly &&
+      this.targetApp &&
+      screen.app === this.targetApp &&
+      !screen.labels.some(({ text }) => LOCK_PROMPT.test(text))
+    ) {
+      const name = screen.appName || this.device?.installedApps.find(({ app }) => app === this.targetApp)?.name || "ऐप";
+      console.log(`  fast-path done: ${name} is open`);
+      return this.say(`${name} खुल गया है। हो गया।`, { done: true }, signal);
+    }
     const goingNowhere = this.stayedQuiet && Date.now() - this.lastSaidAt > SAY_AGAIN_AFTER_MS;
     const stuck = why === "stuck" || (why === "changed" && goingNowhere);
     if (await this.goOnWithErrand(screen, stuck, signal)) return;
@@ -648,7 +765,7 @@ export class Session {
   }
 
   private async choose(screen: Screen, mayWait: boolean, stuck: boolean, signal: AbortSignal) {
-    const { turns, people, goal, callOnly, opened, device, initialState, latestState: deviceState, setting, didNotOpen, autonomous, taskApproved, searchQuery, messageText, asksMessageMeaning, history } = this;
+    const { turns, people, goal, callOnly, opened, device, initialState, latestState: deviceState, setting, didNotOpen, autonomous, taskApproved, searchQuery, messageText, asksMessageMeaning, readsScreenText, readAfterNavigate, history } = this;
     const isAutoActive = autonomous && taskApproved;
     const question: Question = {
       turns: [...turns], screen, people, goal, callOnly, opened, mayWait, stuck,
@@ -656,6 +773,7 @@ export class Session {
       ...(this.errand && { errand: { ...this.errand } }),
       ...(isAutoActive && { autonomous: true }),
       explainMessageIntent: asksMessageMeaning,
+      readScreenTextIntent: readsScreenText || readAfterNavigate,
       ...(searchQuery && { searchQuery }),
       ...(messageText && { messageText }),
       ...(history.length && { history: [...history] }),
@@ -666,12 +784,97 @@ export class Session {
     return decision;
   }
 
+  /** Handles `type: "pick"` for a tapped block, a whole-page read ("पूरा पेज पढ़ें"), or a scroll-and-read ("आगे पढ़ें"). */
+  private async pickedText(target: number, mode: "block" | "page" | "more", screen: Screen, signal: AbortSignal) {
+    this.readsScreenText = true;
+    const question = this.readQuestion || this.turns.findLast(({ who }) => who === "user")?.text || "";
+    if (mode === "page" || mode === "more" || target <= 0) {
+      if (mode === "more") this.readDetail = "full";
+      return this.readWholePage(screen, question, mode === "more" ? "more" : "page", signal);
+    }
+    return this.readPickedOrExplain(target, screen, question, signal);
+  }
+
+  /** Reads/translates all visible article/page text (or an e-paper screenshot when accessibility text is absent). */
+  private async readWholePage(screen: Screen, question: string, mode: "page" | "more", signal: AbortSignal) {
+    if (mode === "page") {
+      this.readLines.clear();
+      this.lastReadExcerpt = "";
+      this.lastSpokenHindi = "";
+    }
+    const alreadyRead =
+      mode === "more"
+        ? [
+            this.lastSpokenHindi ? `Already spoken in Hindi: ${this.lastSpokenHindi}` : "",
+            this.lastReadExcerpt ? `Previous English lines: ${this.lastReadExcerpt}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n") || undefined
+        : undefined;
+    const extracted = extractPageText(screen, mode === "more" ? this.readLines : undefined);
+    // Scanned e-paper / image-based newspaper page with no accessibility text: fall back to vision model on screenshot.
+    if (extracted.rawChars < 25) {
+      if (!screen.screenshot) return this.send({ type: "need_picture" });
+      const say = await explainScreenImage(screen.screenshot, question, signal, {
+        scope: mode,
+        detail: this.readDetail,
+        alreadyRead,
+      });
+      this.lastSpokenHindi = [this.lastSpokenHindi, say].filter(Boolean).join(" ").slice(-500);
+      return this.say(say, { target: 0, pickText: true, readMore: screen.canScrollDown === true }, signal);
+    }
+    // Scrolled to bottom and every visible paragraph was already read.
+    if (mode === "more" && !extracted.text) {
+      return this.say("यहाँ तक सब पढ़ लिया है, नीचे और नया टेक्स्ट नहीं है।", { target: 0, pickText: true, readMore: false }, signal);
+    }
+    const say = await explainScreenText(extracted.text, question, signal, {
+      scope: mode,
+      detail: this.readDetail,
+      alreadyRead,
+    });
+    for (const line of extracted.lines) this.readLines.add(line.replace(/\s+/g, " ").trim().toLowerCase());
+    this.lastReadExcerpt = extracted.lines.slice(-2).join(" ").slice(0, 300);
+    this.lastSpokenHindi = [this.lastSpokenHindi, say].filter(Boolean).join(" ").slice(-500);
+    return this.say(say, { target: 0, pickText: true, readMore: screen.canScrollDown === true }, signal);
+  }
+
+  private async readPickedOrExplain(target: number, screen: Screen, question: string, signal: AbortSignal) {
+    const label = target > 0 ? screen.labels[target - 1] : undefined;
+    const content = label ? `${label.text} ${label.more ?? ""}`.trim() : "";
+    if (!label || !content) {
+      return this.say(PICK_TEXT_SAY, { target: 0, pickText: true, openPicker: true }, signal);
+    }
+    // Run Prism fraud check + OTP warning on messaging apps, explicit scam questions, or links outside browser/news apps.
+    // Never turn a blog/newspaper URL citation in Chrome/news apps into a bank-SMS/OTP warning.
+    const needsFraudCheck =
+      isMessaging(screen.app) ||
+      this.asksMessageMeaning ||
+      (LINK_IN_TEXT.test(content) && !isBrowserOrNewsApp(screen.app, screen.appName));
+    if (needsFraudCheck) {
+      const sender = titlesOf(screen).filter((title) => title !== screen.appName).join(", ");
+      const { say, verdict } = await explainMessage(content, sender, signal);
+      return this.say(say, { target, callHome: verdict === "fraud", pickText: true }, signal);
+    }
+    const say = await explainScreenText(content, question, signal, { scope: "block", detail: this.readDetail });
+    this.readLines.add(content.replace(/\s+/g, " ").trim().toLowerCase());
+    this.lastReadExcerpt = content.slice(0, 300);
+    return this.say(say, { target, pickText: true, readMore: isBrowserOrNewsApp(screen.app, screen.appName) && screen.canScrollDown === true }, signal);
+  }
+
   /** Executes an approved autonomous decision, pausing for confirmation on risky actions or loops. */
   private async actAutonomous(decision: Decision, screen: Screen, signal: AbortSignal) {
     switch (decision.kind) {
       case "wait":
         this.stayedQuiet = true;
         return this.send({ type: "wait", target: 0 });
+      case "explain_text": {
+        this.taskApproved = false;
+        this.readsScreenText = true;
+        this.readAfterNavigate = false;
+        const question = this.readQuestion || this.turns.findLast(({ who }) => who === "user")?.text || "";
+        if (decision.target === 0) return this.readWholePage(screen, question, "page", signal);
+        return this.readPickedOrExplain(decision.target, screen, question, signal);
+      }
       case "explain_message": {
         const { text, more = "" } = screen.labels[decision.target - 1]!;
         const sender = titlesOf(screen).filter((title) => title !== screen.appName).join(", ");
@@ -686,14 +889,15 @@ export class Session {
         return this.say(decision.say, { done: true, callHome: decision.kind === "cannot_help" }, signal);
       case "step": {
         const item = screen.labels[decision.target - 1];
-        const needsTarget = decision.action === "tap" || decision.action === "hold" || decision.action === "type";
-        const actionable = decision.action !== "other" && decision.action !== "slide" && (!needsTarget || decision.target > 0);
+        const needsTarget =
+          decision.action === "tap" || decision.action === "hold" || decision.action === "slide" || decision.action === "type";
+        const actionable = decision.action !== "other" && (!needsTarget || decision.target > 0);
         if (!actionable) {
-          // Never speak the model's "दबा रहा हूँ" status when we aren't actually executing a tap.
+          // Never speak the model's "दबा रहा हूँ" status when we aren't actually executing an action.
           const fallback =
-            decision.action === "slide" || decision.action === "other"
+            decision.action === "other"
               ? decision.say
-              : "यह विकल्प अपने आप नहीं दब पा रहा। आप एक बार देखकर दबा दीजिए।";
+              : "यह विकल्प अपने आप नहीं हो पा रहा। आप एक बार देखकर कर दीजिए।";
           return this.say(fallback, { target: decision.target }, signal);
         }
         if (decision.action === "type") {
@@ -730,11 +934,16 @@ export class Session {
           console.log("  reached autonomous step limit, handing back to user");
           return this.say("आगे अपने आप नहीं हो पा रहा। आप एक बार देखकर दबा दीजिए।", { target: decision.target }, signal);
         }
-        const key = `${decision.action}:${item ? nameOf(item) : 0}:${decision.write ?? ""}:${decision.direction ?? ""}`;
-        if (key === this.lastAutoKey && this.lastAutoScreen && sameView(this.lastAutoScreen, screen)) {
+        const key = `${decision.action}:${item ? nameOf(item) : 0}:${decision.write ?? ""}:${decision.direction ?? ""}:${decision.percent ?? ""}`;
+        const sliderMoved = decision.action === "slide" && Boolean(this.lastAutoScreen && otherwise(item, this.lastAutoScreen));
+        if (key === this.lastAutoKey && this.lastAutoScreen && sameView(this.lastAutoScreen, screen) && !sliderMoved) {
           if (++this.repeatedAuto >= 2) {
             console.log("  autonomous action repeated without screen change, asking user");
-            return this.say("यह बटन अपने आप काम नहीं कर रहा। आप एक बार दबा दीजिए।", { target: decision.target }, signal);
+            const stuckSay =
+              decision.action === "slide"
+                ? "यह स्लाइडर अपने आप नहीं खिसक पा रहा। जहाँ नारंगी घेरा है, वहाँ उँगली रखकर खिसकाइए।"
+                : "यह बटन अपने आप काम नहीं कर रहा। आप एक बार दबा दीजिए।";
+            return this.say(stuckSay, { target: decision.target }, signal);
           }
         } else {
           this.repeatedAuto = 0;
@@ -752,7 +961,11 @@ export class Session {
             ? "हाँ, बुक करो"
             : "हाँ, कर दो";
           const question = decision.confirmSay || (item?.text ? `क्या "${item.text}" पर दबा दूँ?` : "क्या यह बटन दबा दूँ?");
-          return this.say(question, { target: decision.target, listen: true, offer: { yes, write: "", kind: "risky" } }, signal);
+          return this.say(question, {
+            target: decision.target,
+            listen: true,
+            offer: { yes, write: "", kind: "risky", needsScreen: false },
+          }, signal);
         }
         return this.executeDecision(decision, screen, false, signal);
       }
@@ -762,9 +975,11 @@ export class Session {
   private async executeDecision(decision: Decision, screen: Screen, risky: boolean, signal: AbortSignal) {
     const item = screen.labels[decision.target - 1];
     const labelName = item?.text || `item ${decision.target}`;
+    const slideDir: SwipeDirection = decision.direction === "left" ? "left" : "right";
     const note =
       decision.action === "tap" ? `Tapped "${labelName}"`
       : decision.action === "hold" ? `Held "${labelName}"`
+      : decision.action === "slide" ? `Slid "${labelName}" ${slideDir}${decision.percent !== undefined ? ` to ${decision.percent}%` : ""}`
       : decision.action === "type" ? `Typed "${decision.write}" into "${labelName}"${decision.submit ? " and submitted" : ""}`
       : decision.action === "swipe" ? `Swiped ${decision.direction ?? "up"}`
       : decision.action === "back" ? "Went back"
@@ -778,7 +993,7 @@ export class Session {
       this.consecutiveSwipes = 0;
       this.lastSwipeDir = "";
     }
-    this.lastAutoKey = `${decision.action}:${item ? nameOf(item) : 0}:${decision.write ?? ""}:${decision.direction ?? ""}`;
+    this.lastAutoKey = `${decision.action}:${item ? nameOf(item) : 0}:${decision.write ?? ""}:${decision.direction ?? ""}:${decision.percent ?? ""}`;
     this.lastAutoScreen = { ...screen, screenshot: undefined };
     return this.sendAct(
       decision.action as AutoAction,
@@ -788,6 +1003,7 @@ export class Session {
         ...(decision.write && { text: decision.write }),
         ...(decision.submit && { submit: true }),
         ...(decision.action === "swipe" && { direction: decision.direction ?? "up" }),
+        ...(decision.action === "slide" && { direction: slideDir, ...(decision.percent !== undefined && { percent: decision.percent }) }),
         ...(risky && { risky: true }),
       },
       signal,
@@ -797,17 +1013,27 @@ export class Session {
   private async sendAct(
     action: AutoAction,
     say: string,
-    more: { target?: number; text?: string; submit?: boolean; app?: string; direction?: "up" | "down" | "left" | "right"; risky?: boolean },
+    more: {
+      target?: number;
+      text?: string;
+      submit?: boolean;
+      app?: string;
+      direction?: "up" | "down" | "left" | "right";
+      percent?: number;
+      risky?: boolean;
+      openOnly?: boolean;
+    },
     signal: AbortSignal,
   ) {
-    const speak = action === "open_app" || action === "play_media" || action === "open_chat" || action === "open_setting" || more.risky === true;
+    // Only block on TTS for risky confirmations; intermediate and launch acts execute immediately while showing text on the card.
+    const speak = more.risky === true;
     const audio = say && speak ? await this.voice(say, signal) : "";
     if (say && !speak) {
       this.remember({ who: "madad", text: say });
       this.lastSaidAt = Date.now();
     }
     console.log(
-      `  act: ${action}${more.target ? ` #${more.target}` : ""}${more.app ? ` ${more.app}` : ""}${more.text ? ` "${more.text}"` : ""}${more.submit ? " [submit]" : ""}${more.direction ? ` ${more.direction}` : ""}${more.risky ? " [risky]" : ""}`,
+      `  act: ${action}${more.target ? ` #${more.target}` : ""}${more.app ? ` ${more.app}` : ""}${more.text ? ` "${more.text}"` : ""}${more.submit ? " [submit]" : ""}${more.direction ? ` ${more.direction}` : ""}${more.percent !== undefined ? ` ${more.percent}%` : ""}${more.risky ? " [risky]" : ""}`,
     );
     this.stayedQuiet = false;
     this.send({ type: "act", say, audio, action, ...more });
@@ -819,6 +1045,10 @@ export class Session {
         // The ring stays where the last step put it.
         this.stayedQuiet = true;
         return this.send({ type: "wait", target: 0 });
+      case "explain_text": {
+        const lastUser = this.turns.findLast(({ who }) => who === "user")?.text ?? "";
+        return this.readPickedOrExplain(decision.target, screen, lastUser, signal);
+      }
       case "explain_message": {
         const { text, more = "" } = screen.labels[decision.target - 1]!;
         const sender = titlesOf(screen).filter((title) => title !== screen.appName).join(", ");
@@ -870,14 +1100,20 @@ export class Session {
 
   private async say(
     text: string,
-    how: { target?: number; again?: boolean; done?: boolean; listen?: boolean; callHome?: boolean; offer?: Offer },
+    how: { target?: number; again?: boolean; done?: boolean; listen?: boolean; callHome?: boolean; offer?: Offer; pickText?: boolean; openPicker?: boolean; readMore?: boolean },
     signal: AbortSignal,
   ) {
-    const { target = 0, again = false, done = false, listen = false, callHome = false, offer } = how;
+    const { target = 0, again = false, done = false, listen = false, callHome = false, offer, pickText = false, openPicker = false, readMore = false } = how;
     const audio = await this.voice(text, signal);
     if (!offer) this.asked = null; // The two buttons are gone, so a later "हाँ" is about something else.
     this.stayedQuiet = false;
-    this.send({ type: "say", say: text, audio, target, again, done, listen, callHome, ...(offer && { offer }) });
+    this.send({
+      type: "say", say: text, audio, target, again, done, listen, callHome,
+      ...(offer && { offer }),
+      ...(pickText && { pickText }),
+      ...(openPicker && { openPicker }),
+      ...(readMore && { readMore }),
+    });
     if (done) this.forget();
   }
 
@@ -918,6 +1154,7 @@ export class Session {
     this.taskApproved = false;
     this.awaitingClarification = false;
     this.targetApp = "";
+    this.openOnly = false;
     this.taskOpensMessages = false;
     this.taskWantsScroll = false;
     this.pendingTask = null;
@@ -925,6 +1162,13 @@ export class Session {
     this.searchQuery = "";
     this.messageText = "";
     this.asksMessageMeaning = false;
+    this.readsScreenText = false;
+    this.readAfterNavigate = false;
+    this.readDetail = "summary";
+    this.readQuestion = "";
+    this.readLines.clear();
+    this.lastReadExcerpt = "";
+    this.lastSpokenHindi = "";
     this.history = [];
     this.autoSteps = 0;
     this.consecutiveSwipes = 0;
