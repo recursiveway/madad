@@ -17,14 +17,18 @@ class Settings(context: Context) {
 
     /** The server's password, typed in setup or else from this build. Empty if the server has none. */
     val serverPassword: String
-        get() = prefs.getString("serverPassword", null) ?: BuildConfig.SERVER_PASSWORD
+        get() = prefs.getString("serverPassword", null)
+            // A typed password is only for the server it was typed for. Another build can bring another server.
+            ?.takeIf { prefs.getString("serverPasswordFor", serverUrl) == serverUrl }
+            ?: BuildConfig.SERVER_PASSWORD
 
-    /** Returns false, and saves nothing, if it has letters that cannot be sent as a password. */
+    /** Save the address first. Returns false, and saves nothing, if it has letters that cannot be sent as a password. */
     fun saveServerPassword(typed: String): Boolean {
         val password = typed.trim()
         if (password.any { it !in '!'..'~' }) return false
         prefs.edit {
             if (password == BuildConfig.SERVER_PASSWORD) remove("serverPassword") else putString("serverPassword", password)
+            putString("serverPasswordFor", serverUrl)
         }
         return true
     }

@@ -20,3 +20,6 @@ node_modules/
 
 # Real screens from a phone, kept with RECORD=1. They can show private messages.
 server/recordings/
+
+# Notes on updating the hosted server, only for this computer.
+/DEPLOY.md

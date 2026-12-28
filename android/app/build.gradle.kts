@@ -27,6 +27,18 @@ android {
         buildConfigField("String", "SERVER_PASSWORD", "\"$serverPassword\"")
     }
 
+    buildTypes {
+        // The app for real use, with the hosted server. phone.sh does not touch madad.release.serverUrl.
+        release {
+            buildConfigField("String", "SERVER_URL", "\"${local.getProperty("madad.release.serverUrl", serverUrl)}\"")
+            // Anyone can read what is inside an app, so the password is typed in setup instead.
+            buildConfigField("String", "SERVER_PASSWORD", "\"\"")
+            // The same key as the debug app, so that either one installs over the other and keeps the family list.
+            // An app store needs a key of its own.
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
