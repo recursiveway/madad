@@ -60,6 +60,7 @@ fun SetupScreen(
     settings: Settings,
     micAllowed: Boolean,
     cameraAllowed: Boolean,
+    contactsAllowed: Boolean,
     buttonOn: Boolean,
     batteryFree: Boolean,
     onAllow: () -> Unit,
@@ -100,15 +101,20 @@ fun SetupScreen(
         ServerStep(settings, serverWorks) { serverWorks = it }
         PeopleStep(settings, people, hasPeople, onPickContact) { people = it }
 
-        val allAllowed = micAllowed && cameraAllowed
-        Step("Microphone and camera", done = allAllowed, summary = "Allowed") {
+        val allAllowed = micAllowed && cameraAllowed && contactsAllowed
+        Step("Microphone, camera and contacts", done = allAllowed, summary = "Allowed") {
             Text("Madad listens after the button is pressed, and after it asks a question.")
             Text(
                 "The camera is for papers, such as a bill or a letter. It opens only when they ask about one, and they " +
                     "take the photo themselves. The phone does not keep it. It goes to your server and Sarvam AI to be read.",
             )
+            Text(
+                "With the contacts, Madad finds whom they want to call, even if the name is saved a little differently. The " +
+                    "names can go to your server and Sarvam AI, so that they are heard correctly. The numbers are not sent with them.",
+            )
             Button(onClick = onAllow, enabled = !allAllowed) {
-                Text(if (allAllowed) "Allowed" else if (micAllowed) "Allow camera" else "Allow microphone and camera")
+                val missing = listOf("microphone" to micAllowed, "camera" to cameraAllowed, "contacts" to contactsAllowed).filter { !it.second }.map { it.first }
+                Text(if (allAllowed) "Allowed" else "Allow " + if (missing.size > 1) missing.dropLast(1).joinToString(", ") + " and " + missing.last() else missing.first())
             }
         }
 
@@ -121,13 +127,14 @@ fun SetupScreen(
                     "without banking and UPI apps. It stops when the task is done, and it does not read banking or UPI apps.",
             )
             Text(
-                "When automatic mode is on, Madad asks your permission once before starting a task, then taps and " +
-                    "searches for you. It always asks again before sending a message, calling, posting, or deleting, " +
+                "When automatic mode is on, Madad starts right away: it taps, searches and types for you. It always asks " +
+                    "before sending a message, calling, booking, paying, posting or deleting, " +
                     "and never reads or touches banking/UPI apps, passwords, or links in messages.",
             )
             Text(
-                "If a place or something to search for has to be written, it shows the words and asks first. It writes " +
-                    "them only after a yes, and asks again in the next task. It never writes passwords, codes, amounts or messages.",
+                "When automatic mode is off, it only shows you where to press. If a place or something to search for has " +
+                    "to be written, it shows the words and writes them only after a yes. In both modes it never writes " +
+                    "passwords, codes or amounts.",
             )
             Button(onClick = onOpenAccessibility) { Text(if (buttonOn) "Open settings" else "Turn on the button") }
         }
@@ -173,7 +180,7 @@ private fun stepsToKeepRunning(osSkin: String): List<String> = when (osSkin) {
     else -> listOf("Battery: Unrestricted")
 }
 
-/** Lets the user choose between ask-first autonomous execution and ring-only voice guidance. */
+/** Lets the user choose between autonomous execution, which asks only before steps that matter, and ring-only voice guidance. */
 @Composable
 private fun AutonomousModeSwitch(settings: Settings) {
     var autonomous by remember { mutableStateOf(settings.autonomousMode) }
@@ -189,9 +196,9 @@ private fun AutonomousModeSwitch(settings: Settings) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
-                Text("Operate apps automatically (ask first)", style = MaterialTheme.typography.titleMedium)
+                Text("Operate apps automatically", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    if (autonomous) "Asks once before starting, then operates the app. Asks again before sending or calling."
+                    if (autonomous) "Starts right away. Asks first only before steps that matter or cannot be undone, such as sending, calling, booking, paying or deleting."
                     else "Guide-only mode: shows the orange ring and lets you tap every button.",
                     style = MaterialTheme.typography.bodyMedium,
                 )

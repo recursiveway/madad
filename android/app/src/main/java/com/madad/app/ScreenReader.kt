@@ -33,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 
@@ -427,9 +428,11 @@ class ScreenReader(
         } else {
             read(includeDeviceState = false) ?: return@withContext false
         }
-        val isUnnamedRisky = isUnnamedRiskyIcon(labelText, label.more, box, current)
-        val isHardRisky = AppGuard.isHardRiskyTarget(labelText, label.more) || isUnnamedRisky
-        val isRisky = isHardRisky || AppGuard.isRiskyTarget(labelText, label.more)
+        // In a list of chats, "Video call" under a name is only the last message.
+        val more = if (AppGuard.isChatRow(app, labelText, label.more)) emptyList() else label.more
+        val isUnnamedRisky = isUnnamedRiskyIcon(labelText, more, box, current)
+        val isHardRisky = AppGuard.isHardRiskyTarget(labelText, more) || isUnnamedRisky
+        val isRisky = isHardRisky || AppGuard.isRiskyTarget(labelText, more)
         // Hard-risky targets or explicit risky-approval acts ALWAYS verify the exact single-use approvedRisky node.
         // Non-hard-risky continuations (e.g. a second "Book Cab" after adjusting pickup) may proceed under a live ApprovedCommit.
         if (isRisky || expectRiskyMatch) {
@@ -438,7 +441,8 @@ class ScreenReader(
             val commitContinuation =
                 !isHardRisky && !expectRiskyMatch && approvedCommit != null && approvedCommit.matches(app, SystemClock.elapsedRealtime())
             if (!exactMatch && !commitContinuation) {
-                Log.w(TAG, "Refused risky target without matching approval: app=$app text=$verifiedText")
+                val because = (listOf(labelText) + more).firstOrNull { AppGuard.isRiskyTarget(it) }?.take(40) ?: "it has no name, or the server called it risky"
+                Log.w(TAG, "Refused risky target without matching approval: app=$app text=$verifiedText because of: $because")
                 return@withContext false
             }
         }
@@ -727,25 +731,29 @@ class ScreenReader(
     suspend fun swipe(direction: String, readScroll: Boolean = false): Boolean {
         if (isBlockedWindow()) return false
         val size = service.displaySize()
-        val cx = size.x / 2f
-        val cy = size.y / 2f
-        val (x1, y1, x2, y2) = when (direction) {
-            "down" -> listOf(cx, size.y * 0.25f, cx, size.y * 0.75f)
-            "left" -> listOf(size.x * 0.80f, cy, size.x * 0.20f, cy)
-            "right" -> listOf(size.x * 0.20f, cy, size.x * 0.80f, cy)
-            else -> if (readScroll) {
-                // Slightly deeper scroll for article reading ("आगे पढ़ें") to clear hero images/headers cleanly.
-                listOf(cx, size.y * 0.78f, cx, size.y * 0.18f)
-            } else {
-                listOf(cx, size.y * 0.75f, cx, size.y * 0.25f) // "up" scrolls down
-            }
-        }
+        val app = windowInUse()?.root?.packageName?.toString().orEmpty()
+        // A quick swipe flings a list past what is looked for. In the feeds of other apps it is what turns the page.
+        val isSlow = !readScroll && direction in listOf("up", "down") && (AppGuard.isSettingsApp(app, settingsApps) || AppGuard.isClockApp(app))
+        val line = swipeLine(direction, size.x, size.y, openKeyboard()?.top, readScroll, isSlow)
+            // Closing the keyboard can close the suggestions with it, so only if it leaves no room.
+            ?: if (closeKeyboard()) swipeLine(direction, size.x, size.y, null, readScroll, isSlow) else null
+        val (x1, y1, x2, y2) = line ?: return false
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
-        return dispatchStroke(path, durationMs = 250L)
+        return dispatchStroke(path, durationMs = if (isSlow) SLOW_SWIPE else 250L)
     }
+
+    /** Closes the keyboard, which may cover a button such as "Save". False if it is still open. */
+    suspend fun closeKeyboard(): Boolean {
+        if (openKeyboard() == null) return true
+        goBack() // While the keyboard is open, this only closes it.
+        return withTimeoutOrNull(KEYBOARD_CLOSES) { while (openKeyboard() != null) delay(50) } != null
+    }
+
+    /** Some phones keep a thin strip at the bottom when the keyboard is closed. "Back" would then leave the page. */
+    private fun openKeyboard(): Rect? = keyboard()?.takeIf { it.height() > service.displaySize().y / 6 }
 
     fun goBack(): Boolean = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
 
@@ -1170,8 +1178,40 @@ class ScreenReader(
         const val WRITING = 150L
         const val AUTO_WRITING = 60L
         const val WRITE_LOOKS = 6
+        const val KEYBOARD_CLOSES = 800L // It slides away in about 0.3 seconds.
+        const val SLOW_SWIPE = 900L // The list hardly rolls on after it, so about a third of the page stays in sight.
         const val LET_THROUGH = 48L // A few frames, until Android sends touches past our windows.
         const val MOST_WRITTEN = 400 // More than fits in any box that Madad writes in.
         const val VEILED = 60L // Until the card and the ring are really off the screen.
+    }
+}
+
+/**
+ * Where the finger goes in a swipe: x and y of the start, then of the end. "up" shows what is further down.
+ * With a keyboard it stays above [keyboardTop], because a swipe over the keys writes words into the box. Null if there is
+ * too little room for that. A swipe that [isSlow] is longer, because the list does not roll on by itself.
+ */
+internal fun swipeLine(
+    direction: String,
+    width: Int,
+    height: Int,
+    keyboardTop: Int?,
+    readScroll: Boolean = false,
+    isSlow: Boolean = false,
+): List<Float>? {
+    val middle = width / 2f
+    // Right above the keyboard is often the box itself.
+    val lowest = if (keyboardTop == null) height.toFloat() else keyboardTop - height * 0.08f
+    val highest = if (keyboardTop == null) 0f else height * 0.18f
+    if (lowest - highest < height * 0.2f) return null
+    // An article goes a little further, past the picture at its top.
+    val low = minOf(height * (if (readScroll || isSlow) 0.78f else 0.75f), lowest)
+    val high = if (keyboardTop != null) highest else height * (if (readScroll && direction == "up") 0.18f else if (isSlow) 0.20f else 0.25f)
+    val across = (minOf(lowest, height.toFloat()) + highest) / 2f
+    return when (direction) {
+        "down" -> listOf(middle, high, middle, low)
+        "left" -> listOf(width * 0.80f, across, width * 0.20f, across)
+        "right" -> listOf(width * 0.20f, across, width * 0.80f, across)
+        else -> listOf(middle, low, middle, high)
     }
 }

@@ -58,7 +58,9 @@ data class Person(
      * call button themselves. This works without the internet. Returns false if there is no such app.
      */
     fun dial(context: Context): Boolean {
-        val number = Uri.fromParts("tel", "+${digits ?: return false}", null)
+        // A contact can have a short number, such as the one of a helpline. It is dialled as it is.
+        val full = digits?.let { "+$it" } ?: number.trim().takeIf { typed -> typed.count(Char::isDigit) in 3..10 } ?: return false
+        val number = Uri.fromParts("tel", full, null)
         return try {
             context.startActivity(Intent(Intent.ACTION_DIAL, number).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             true

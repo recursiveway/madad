@@ -74,8 +74,8 @@ class Settings(context: Context) {
         set(value) = prefs.edit { putBoolean("keepsRunning", value) }
 
     /**
-     * True when Madad asks permission once per task (and again before sending/calling/posting) and then operates
-     * apps autonomously. False falls back to ring-only voice guidance.
+     * True when Madad operates apps by itself, and asks only before steps that matter or cannot be undone, such as
+     * sending, calling or deleting. False falls back to ring-only voice guidance.
      */
     var autonomousMode: Boolean
         get() = prefs.getBoolean("autonomousMode", true)

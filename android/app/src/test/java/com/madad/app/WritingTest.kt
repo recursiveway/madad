@@ -292,6 +292,12 @@ class WritingTest {
         assertFalse(AppGuard.mayWriteAutonomous("com.rapido.passenger", "Rapido", emptyList(), true, allowChat = false, isSearchAction = false))
         assertFalse(AppGuard.mayWriteAutonomous("com.rapido.passenger", "Rapido", listOf("Enter OTP"), true, allowChat = true, isSearchAction = false))
         assertFalse(AppGuard.mayWriteAutonomous("com.whatsapp", "WhatsApp", emptyList(), true, allowChat = true, isSearchAction = false))
+
+        // The name of an alarm, such as "BP की दवाई".
+        assertTrue(AppGuard.mayWriteAutonomous("com.google.android.deskclock", "Clock", listOf("Label"), true, allowChat = true))
+        assertTrue(AppGuard.mayWriteAutonomous("com.sec.android.app.clockpackage", "Clock", listOf("Alarm name"), true, allowChat = true))
+        assertFalse(AppGuard.mayWriteAutonomous("com.google.android.deskclock", "Clock", listOf("Label"), true, allowChat = false))
+        assertFalse(AppGuard.maySubmitBox("com.google.android.deskclock", "Clock", listOf("Label"), true))
         assertFalse(AppGuard.mayWriteAutonomous("com.example.shop", "Shop", emptyList(), true, allowChat = true, isSearchAction = false))
     }
 

@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { opensMessagesDirectly, yesOrNo } from "./errand.ts";
+import { opensMessagesDirectly, wantsToStop, yesOrNo } from "./errand.ts";
 import { fake, request, resetFake, step } from "./fake-sarvam.ts";
 import type { ClientMessage, DeviceContext, Earlier, Label, Screen, ServerMessage } from "./protocol.ts";
-import { cleanMixedSearchQuery, isPureOpenAppRequest, matchPlainOpenAppUtterance, parseAlarmSchedule, parseAlarmTime, understand } from "./request.ts";
+import { alarmIsSet, cleanMixedSearchQuery, isPureOpenAppRequest, matchPlainOpenAppUtterance, parseAlarmSchedule, parseAlarmTime, understand } from "./request.ts";
 import { isKeytermEcho } from "./sarvam.ts";
 import { isAppLockerScreen, isFillerNoise, Session } from "./session.ts";
 import { asksAboutMessage, extractPageText, isBrowserOrNewsApp } from "./sms.ts";
@@ -1884,7 +1884,7 @@ describe("Reliability, Prism confirmation gate, search language policy, and shor
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "set_alarm", hour: 7, minute: 0 });
     await session.handle(screenMsg(CLOCK_ALARMS, true));
     expect(fake.asked).toHaveLength(1);
-    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "अलार्म लग गया है। हो गया।" });
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: expect.stringMatching(/^(आज|कल) सुबह 7 बजे का अलार्म लग गया है।$/) });
 
     // 2) OEM refuses direct intent (acted=false) -> automatically falls back to open_setting alarms!
     resetFake();
@@ -1945,12 +1945,12 @@ describe("Reliability, Prism confirmation gate, search language policy, and shor
     const CLOCK_ALARMS = page(CLOCK, "Clock", label("Alarm", 60), label("3:38 PM", 300), label("Every day", 360));
     fake.heard = "हर रोज़ 3:38 PM का alarm लगाओ।";
     fake.replies = [
-      appWish({ goal: "Set a daily alarm at 3:38 PM", setting: "alarms", alarm_hour: 15, alarm_minute: 38, alarm_days: [1, 2, 3, 4, 5, 6, 7] }),
+      appWish({ goal: "Set a daily alarm at 3:38 PM", setting: "alarms", alarm_hour: 15, alarm_minute: 38, alarm_days: ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] }),
     ];
     await session.handle(speak({ device: FULL_DEVICE, screen: HOME }));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "set_alarm", hour: 15, minute: 38, days: [1, 2, 3, 4, 5, 6, 7] });
     await session.handle(screenMsg(CLOCK_ALARMS, true));
-    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "अलार्म लग गया है। हो गया।" });
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "हर रोज़ दोपहर 3:38 का अलार्म लग गया है।" });
 
     // 2) Specific future calendar date -> opens Clock via set_alarm, does NOT fast-path done, and taps "Schedule alarm" without risky block!
     resetFake();
@@ -2204,5 +2204,504 @@ describe("Reliability, Prism confirmation gate, search language policy, and shor
     // Second understand() call received the recent YouTube SANAM task!
     expect(fake.asked[2]).toContain("अपना बना दे");
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
+  });
+});
+
+describe("live session of 2026-12-28, 16:31 to 16:44", () => {
+  const CLOCK = "com.google.android.deskclock";
+  const device: DeviceContext = {
+    ...DEVICE, availableSettings: ["display", "alarms"], installedApps: [...DEVICE.installedApps, { app: CLOCK, name: "Clock" }],
+  };
+  const TUESDAY: Earlier = { secondsAgo: 60, asked: "हर Tuesday के लिए।", appName: "Clock", answer: "हर मंगलवार सुबह 10:45 का अलार्म लग गया है।" };
+  const FRIDAY: Earlier = { secondsAgo: 15, asked: "हर Friday 4:40 का अलार्म", appName: "Clock", answer: "हर शुक्रवार शाम 4:40 का अलार्म लग गया है।" };
+  const alarm = (time: string, on: boolean, top: number) => label(`${time} alarm (${on ? "on" : "off"})`, top, { role: "switch" });
+  const acts = () => all("act").map(({ action, target }) => (target ? `${action} ${target}` : action));
+
+  describe("the day of an alarm", () => {
+    const at = { hour: 10, minute: 45 };
+    const MONDAY = new Date(2026, 11, 28, 16, 37);
+
+    test.each([
+      ["हर ट्यूज़डे सुबह 10:45 का अलार्म", [3]],
+      ["हर मंगल को सुबह 10:45", [3]],
+      ["सोम, बुध और शुक्र को सुबह 10:45", [2, 4, 6]],
+      ["हर शनि और रवि को", [1, 7]],
+      ["हर वेडनेसडे और फ़्राइडे", [4, 6]],
+    ])("%s", (words, days) => {
+      expect(parseAlarmSchedule(words, at, MONDAY).days).toEqual(days);
+    });
+
+    test("comes from the model by name, and never as a number", () => {
+      expect(parseAlarmSchedule("वैसा ही", at, MONDAY, ["tuesday"]).days).toEqual([3]);
+      expect(parseAlarmSchedule("वैसा ही", at, MONDAY, [2] as unknown as string[]).days).toBeUndefined();
+    });
+
+    test("is not taken from a word that only looks like one", () => {
+      expect(parseAlarmSchedule("शुक्रिया, मंगल भवन का अलार्म", at, MONDAY).days).toBeUndefined();
+    });
+
+    test("is said with the time and the name", () => {
+      expect(alarmIsSet({ ...at, days: [3], label: "BP की दवाई" }, MONDAY)).toBe("हर मंगलवार सुबह 10:45 का अलार्म लग गया है। इसका नाम है, BP की दवाई।");
+      expect(alarmIsSet({ hour: 6, minute: 0, days: [2, 3, 4, 5, 6] }, MONDAY)).toBe("सोमवार से शुक्रवार सुबह 6 बजे का अलार्म लग गया है।");
+      expect(alarmIsSet({ hour: 16, minute: 40, days: [2, 4, 6] }, MONDAY)).toBe("हर सोमवार, बुधवार और शुक्रवार शाम 4:40 का अलार्म लग गया है।");
+      expect(alarmIsSet({ hour: 21, minute: 5 }, MONDAY)).toBe("आज रात 9:05 का अलार्म लग गया है।");
+      expect(alarmIsSet(at, MONDAY)).toBe("कल सुबह 10:45 का अलार्म लग गया है।");
+    });
+  });
+
+  test("the name goes to the phone with a new alarm, but never a name made of the time", async () => {
+    fake.heard = "हर मंगलवार सुबह 10:45 पर BP की दवाई का अलार्म लगा दो";
+    fake.replies = [appWish({ goal: "Set an alarm", setting: "alarms", alarm_hour: 10, alarm_minute: 45, alarm_label: "BP की दवाई" })];
+    await session.handle(speak({ device }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "set_alarm", days: [3], text: "BP की दवाई" });
+    await session.handle(screenMsg(page(CLOCK, "Clock", alarm("१०:४५", true, 300)), true));
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "हर मंगलवार सुबह 10:45 का अलार्म लग गया है। इसका नाम है, BP की दवाई।" });
+
+    fake.heard = "सुबह 7 बजे का अलार्म लगा दो";
+    fake.replies = [appWish({ goal: "Set an alarm", setting: "alarms", alarm_hour: 7, alarm_minute: 0, alarm_label: "सुबह 7 बजे का अलार्म" })];
+    await session.handle(speak({ device }));
+    expect(all("act").at(-1)!.text).toBeUndefined();
+  });
+
+  test("does not say that an alarm is set when the clock does not show it", async () => {
+    fake.heard = "सुबह 7 बजे का अलार्म लगा दो";
+    fake.replies = [
+      appWish({ goal: "Set an alarm for 7:00 AM", setting: "alarms", alarm_hour: 7, alarm_minute: 0 }),
+      step({ target: 2, say: "अलार्म जोड़ रहा हूँ।" }),
+    ];
+    await session.handle(speak({ device }));
+    const WITHOUT = page(CLOCK, "Clock", alarm("17:00", true, 300), label("Add alarm", 900));
+    await session.handle(screenMsg(WITHOUT, true));
+    expect(sent.at(-1)).toEqual({ type: "wait", target: 0 }); // The clock can still be opening.
+    await session.handle(screenMsg(WITHOUT));
+    expect(all("say")).toEqual([]);
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
+  });
+
+  describe("a new alarm in a long list", () => {
+    const list = (times: string[], canScrollDown: boolean): Screen => ({
+      ...page(CLOCK, "Clock", ...times.map((time, i) => alarm(time, true, 100 + i * 200))), canScrollDown, canScrollUp: true,
+    });
+    const TOP = list(["1:00", "2:20", "3:40"], true);
+
+    beforeEach(async () => {
+      fake.heard = "शाम 4:40 का अलार्म लगा दो";
+      fake.replies = [appWish({ goal: "Set an alarm for 4:40 PM", setting: "alarms", alarm_hour: 16, alarm_minute: 40 })];
+      await session.handle(speak({ device }));
+      await session.handle(screenMsg(TOP, true));
+      await session.handle(screenMsg(TOP));
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "swipe", direction: "up" });
+    });
+
+    test("is looked for further down, and only then Madad says that it is set", async () => {
+      await session.handle(screenMsg(list(["5:00", "6:20", "7:40"], true), true));
+      expect(all("say")).toEqual([]);
+      await session.handle(screenMsg(list(["8:30", "9:00", "4:40"], false), true));
+      expect(all("say")).toMatchObject([{ done: true, say: expect.stringContaining("शाम 4:40 का अलार्म लग गया है।") }]);
+      expect(fake.asked).toHaveLength(1); // All of that without a question to the model.
+    });
+
+    test("is not said to be set when it is nowhere in it", async () => {
+      fake.replies = [step({ target: 1 })];
+      await session.handle(screenMsg(list(["8:30", "9:00", "10:20"], false), true));
+      expect(all("say")).toEqual([]);
+      expect(fake.asked.at(-1)).toContain("Only if it is really not in the list with the right days, add it");
+    });
+
+    test("is not taken for an older one that is switched off", async () => {
+      fake.replies = [step({ target: 1 })];
+      const OFF = page(CLOCK, "Clock", alarm("4:40", false, 300));
+      await session.handle(screenMsg({ ...OFF, canScrollDown: false, canScrollUp: true }, true));
+      expect(all("say")).toEqual([]);
+    });
+
+    test("does not start all over when the list could not be moved", async () => {
+      fake.replies = [step({ target: 1 })];
+      await session.handle(screenMsg(TOP, false));
+      expect(all("act").filter(({ action }) => action === "open_setting")).toEqual([]);
+      expect(fake.asked).toHaveLength(2);
+    });
+  });
+
+  describe("a clock that opened too slowly for the phone", () => {
+    const card = (day: string) => [label(`Alarm ${day} 4:50 PM Alarm is currently on`, 200), alarm("4:50 PM", true, 300)];
+
+    beforeEach(async () => {
+      fake.heard = "हर शुक्रवार शाम 4:50 का अलार्म लगा दो";
+      fake.replies = [appWish({ goal: "Set an alarm", setting: "alarms", alarm_hour: 16, alarm_minute: 50 }), step({ target: 3 })];
+      await session.handle(speak({ device }));
+      await session.handle(screenMsg(HOME, false));
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_setting", app: "alarms" });
+    });
+
+    test("has set the alarm all the same, and Madad says which one", async () => {
+      await session.handle(screenMsg(page(CLOCK, "Clock", ...card("Friday")), true));
+      expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "हर शुक्रवार शाम 4:50 का अलार्म लग गया है।" });
+      expect(fake.asked).toHaveLength(1);
+    });
+
+    test.each(["Tomorrow", "Tuesday", "Monday Friday"])("but an older one for %s is not that alarm, so it is added", async (day) => {
+      await session.handle(screenMsg(page(CLOCK, "Clock", ...card(day), label("Add alarm", 900)), true));
+      expect(all("say")).toEqual([]);
+      expect(fake.asked.at(-1)).toContain("Only if it is really not in the list with the right days, add it");
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
+    });
+  });
+
+  test.each([
+    ["इस alarm का नाम रखो दवाई खा लो BP की दवाई।", { alarm_label: "दवाई खा लो BP की दवाई" }],
+    ["7 बजे वाला अलार्म हटा दो", { alarm_hour: 7, alarm_minute: 0 }],
+    ["हर Tuesday के लिए", { alarm_change: true, alarm_days: ["tuesday"] }],
+  ])("%s changes that alarm, and makes no new one", async (heard, more) => {
+    fake.heard = heard;
+    fake.goesOn = 0.9;
+    fake.replies = [appWish({ goal: "Change the alarm", setting: "alarms", alarm_hour: 10, alarm_minute: 45, ...more }), step({ target: 1 })];
+    await session.handle(speak({ device, earlier: [TUESDAY] }));
+    expect(acts()).toEqual(["open_setting"]);
+    await session.handle(screenMsg(page(CLOCK, "Clock", alarm("10:45", true, 300)), true));
+    expect(fake.asked.at(-1)).toContain("Never press + for this");
+    if ("alarm_label" in more) expect(fake.asked.at(-1)).toContain("दवाई खा लो BP की दवाई");
+  });
+
+  test("the name of an alarm is written as it was said, without Enter", async () => {
+    fake.heard = "इस alarm का नाम रखो BP की दवाई";
+    const dialog = page(CLOCK, "Clock", label("Label", 300, { role: "input" }), label("OK", 500));
+    fake.replies = [
+      appWish({ goal: "Name the alarm", setting: "alarms", alarm_label: "BP की दवाई", search_query: "BP medicine", hindi_search_query: "दवाई" }),
+      step({ action: "type", target: 1, write: "BP की दवाई", submit: true }),
+    ];
+    await session.handle(speak({ device, screen: dialog }));
+    const act = sent.at(-1) as Of<"act">;
+    expect(act).toMatchObject({ action: "type", text: "BP की दवाई" });
+    expect(act.submit).toBeUndefined();
+  });
+
+  test("which alarm it was is answered with the last one, without looking at the clock", async () => {
+    fake.heard = "कौन सा alarm लगाया है तुमने?";
+    fake.goesOn = 0.66;
+    fake.replies = [appWish({ goal: "Read the alarm", app_name: "Clock", answer_from_earlier: TUESDAY.answer })];
+    await session.handle(speak({ device, earlier: [TUESDAY, FRIDAY] }));
+    expect(all("act")).toEqual([]);
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: FRIDAY.answer });
+
+    // It got another name since.
+    const renamed = { ...FRIDAY, secondsAgo: 10, asked: "इसका नाम रखो पूजा", answer: "शुक्रवार 4:40 का अलार्म अब पूजा नाम से सेव हो गया।" };
+    fake.replies = [appWish({ goal: "Read the alarm", app_name: "Clock" })];
+    await session.handle(speak({ device, earlier: [TUESDAY, FRIDAY, renamed] }));
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: renamed.answer });
+  });
+
+  test.each([
+    ["switched off", { asked: "Friday वाला हटा दो", answer: "शुक्रवार 4:40 का अलार्म बंद कर दिया है, मिटाया नहीं।" }],
+    ["given a name, without its time", { asked: "इस अलार्म का नाम रखो पूजा", answer: "नाम बदल दिया है।" }],
+    ["stopped", { asked: "alarm का समय बदलो", answer: "ठीक है, रुक गया।" }],
+  ])("but if it was %s since, Madad looks at the clock, and changes nothing", async (_, since) => {
+    fake.heard = "कौन सा alarm लगाया है तुमने?";
+    fake.goesOn = 0.9;
+    fake.replies = [
+      appWish({ goal: "Change the existing alarm to every Friday", setting: "alarms", alarm_change: true, alarm_hour: 16, alarm_minute: 40, answer_from_earlier: FRIDAY.answer }),
+      step({ kind: "done", action: "other", say: "कोई अलार्म चालू नहीं है।" }),
+    ];
+    await session.handle(speak({ device, earlier: [FRIDAY, { ...FRIDAY, secondsAgo: 5, ...since }] }));
+    expect(acts()).toEqual(["open_setting"]);
+    await session.handle(screenMsg(page(CLOCK, "Clock", alarm("4:40", false, 300)), true));
+    expect(fake.asked.at(-1)).toContain("Change nothing.");
+    expect(fake.asked.at(-1)).not.toContain("Change the existing alarm");
+  });
+
+  test.each(["क्या आप 6 बजे का alarm set कर दोगे?", "क्या तुम सुबह 6 बजे का अलार्म लगा सकते हो?"])("%s sets a new one", async (heard) => {
+    fake.heard = heard;
+    fake.goesOn = 0.9;
+    fake.replies = [appWish({ goal: "Set a 6:00 AM alarm", setting: "alarms", alarm_hour: 6, alarm_minute: 0, answer_from_earlier: FRIDAY.answer })];
+    await session.handle(speak({ device, earlier: [FRIDAY] }));
+    expect(all("say")).toEqual([]);
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "set_alarm", hour: 6, minute: 0 });
+  });
+
+  test.each([
+    ["सुबह 7 बजे वाला alarm किस दिन का लगाया है तुमने?", ""],
+    ["मंगलवार वाला alarm कितने बजे का लगाया है तुमने?", ""],
+    ["4:40 वाला alarm किस दिन का लगाया है तुमने?", FRIDAY.answer],
+    ["शुक्रवार वाला alarm कितने बजे का लगाया है तुमने?", FRIDAY.answer],
+  ])("%s is about that alarm only", async (heard, answer) => {
+    fake.heard = heard;
+    fake.goesOn = 0.9;
+    fake.replies = [appWish({ goal: "Read the alarm", setting: "alarms", answer_from_earlier: FRIDAY.answer }), step({ kind: "wait", action: "other" })];
+    await session.handle(speak({ device, earlier: [FRIDAY] }));
+    expect(all("say").map(({ say }) => say)).toEqual(answer ? [answer] : []);
+    if (!answer) expect(acts()).toEqual(["open_setting"]);
+  });
+
+  test("an answer with a number that nobody said is not used", async () => {
+    fake.heard = "किसको भेजा तुमने?";
+    fake.goesOn = 0.9;
+    fake.replies = [appWish({ goal: "Look", answer_from_earlier: "9:15 पर भेजा।" }), step({ target: 1 })];
+    await session.handle(speak({ device, earlier: [FRIDAY] }));
+    expect(all("say")).toEqual([]);
+  });
+
+  describe("after Send", () => {
+    const SHARE = page(WHATSAPP, "WhatsApp", label("Ashutosh", 200), label("Send", 900));
+    const LEAVING = page(WHATSAPP, "WhatsApp", label("Ashutosh", 200, { role: "text", tappable: false }));
+    const nothing = step({ target: 0, say: "भेज रहा हूँ।" });
+
+    beforeEach(async () => {
+      fake.heard = "इस video को share करो WhatsApp पे आशुतोष के साथ।";
+      fake.replies = [appWish({ goal: "Share the video", app_name: "WhatsApp" }), step({ target: 2, risky: true, confirm_say: "भेज दूँ?" })];
+      await session.handle(speak({ device, screen: SHARE }));
+      await session.handle(permit(true, SHARE));
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2, risky: true });
+    });
+
+    test("a page that is just closing is looked at again, instead of saying that it does not work", async () => {
+      fake.replies = [nothing, step({ kind: "done", action: "other", say: "वीडियो भेज दिया है।" })];
+      const before = all("say").length;
+      await session.handle(screenMsg(LEAVING, true));
+      expect(sent.at(-1)).toEqual({ type: "wait", target: 0 }); // And no touch in the middle of the chat, as in a call.
+      await session.handle(screenMsg(page(WHATSAPP, "WhatsApp", label("Video link, Delivered", 700))));
+      expect(all("say").slice(before)).toMatchObject([{ say: "वीडियो भेज दिया है।", done: true }]);
+    });
+
+    test("but it says so if there is still nothing to press", async () => {
+      fake.replies = Array.from({ length: 6 }, () => nothing);
+      for (let i = 0; i < 3; i++) await session.handle(screenMsg(LEAVING, true));
+      expect(sent.at(-1)).toMatchObject({ type: "say", say: "यह विकल्प अपने आप नहीं हो पा रहा। आप एक बार देखकर कर दीजिए।" });
+    });
+  });
+
+  describe("a WhatsApp page that is still opening", () => {
+    const LEAVING = page(WHATSAPP, "WhatsApp", label("Ashutosh", 200, { role: "text", tappable: false }));
+
+    test("gets no touch in its middle, also after a step that needed no question", async () => {
+      fake.heard = "WhatsApp में आशुतोष की chat खोलो";
+      fake.replies = [appWish({ goal: "Open the chat", app_name: "WhatsApp" }), step({ target: 1 }), step({ target: 0, risky: false })];
+      const CHATS = page(WHATSAPP, "WhatsApp", ...Array.from({ length: 9 }, (_, i) => label(`Chat ${i}`, 100 + i * 80)));
+      await session.handle(speak({ device, screen: CHATS }));
+      expect(acts()).toEqual(["tap 1"]);
+      await session.handle(screenMsg(LEAVING, true));
+      expect(acts()).toEqual(["tap 1"]);
+      expect(sent.at(-1)).toEqual({ type: "wait", target: 0 });
+    });
+
+    test("but a call that hides its buttons again still does", async () => {
+      const HIDDEN = page(WHATSAPP, "WhatsApp", label("Ashutosh", 60), label("You", 700));
+      const SHOWN = page(WHATSAPP, "WhatsApp", label("You", 700), label("End call", 900), label("More", 100));
+      fake.heard = "कैमरा shift करो";
+      const middle = step({ target: 0, risky: false });
+      fake.replies = [appWish({ goal: "Switch to the back camera." }), middle, step({ target: 3, risky: false }), middle];
+      await session.handle(speak({ device, screen: HIDDEN }));
+      await session.handle(screenMsg(SHOWN, true));
+      await session.handle(screenMsg(page(WHATSAPP, "WhatsApp", label("12:40", 60), label("Your video", 700), label("Muted", 500)), true));
+      expect(acts()).toEqual(["tap", "tap 3", "tap"]);
+    });
+  });
+
+  test("does not swipe on at the end of a list, but asks the model once for another step", async () => {
+    const END: Screen = { ...page(CLOCK, "Clock", alarm("5:10", false, 300)), canScrollDown: false, canScrollUp: true };
+    const swipe = step({ action: "swipe", direction: "up", target: 0 });
+    fake.heard = "देखो 6 बजे का अलार्म है क्या";
+    const wish = appWish({ goal: "Look for the alarm", app_name: "Clock" });
+    fake.replies = [wish, swipe, step({ kind: "done", action: "other", say: "6 बजे का अलार्म नहीं है।" })];
+    await session.handle(speak({ device, screen: END }));
+    expect(acts()).toEqual([]);
+    expect(fake.asked.at(-1)).toContain("already at its end");
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true });
+
+    // On a page that loads more at its end, the model may insist.
+    fake.replies = [wish, swipe, swipe];
+    await session.handle(speak({ device, screen: END }));
+    expect(acts()).toEqual(["swipe"]);
+  });
+
+  describe("सारे alarms हटा दो", () => {
+    /** The next alarm is always the first in the list that is on. */
+    const list = (off: number) => page(CLOCK, "Clock", ...Array.from({ length: 5 }, (_, i) => alarm(`0${(off + i) % 10}:${10 + off + i}`, i > 0 || off === 0, 100 + i * 150)));
+    const tapNext = (off: number) => step({ target: off ? 2 : 1 });
+
+    const start = async () => {
+      fake.heard = "सारे alarms जो अभी लगे हुए हैं वो सारे हटा दो।";
+      fake.replies = [appWish({ goal: "Delete all currently set alarms in the Clock app.", setting: "alarms", alarm_change: true }), tapNext(0)];
+      await session.handle(speak({ device, screen: list(0) }));
+    };
+
+    test("switches them off, and says that they are not deleted", async () => {
+      await start();
+      expect(fake.asked.at(-1)).toContain("Turn off all currently set alarms in the Clock app. Only switch alarms off, never delete one.");
+      fake.replies = [tapNext(1), step({ kind: "done", action: "other", say: "सारे अलार्म हटा दिए। हो गया।" })];
+      await session.handle(screenMsg(list(1), true));
+      await session.handle(screenMsg(list(2), true));
+      expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "2 अलार्म बंद कर दिए हैं, मिटाए नहीं।" });
+    });
+
+    test("does not say that they are deleted when they were off already", async () => {
+      fake.heard = "सारे अलार्म हटा दो";
+      fake.replies = [
+        appWish({ goal: "Delete all alarms.", setting: "alarms", alarm_change: true }),
+        step({ kind: "done", action: "other", say: "सारे अलार्म मिटा दिए हैं।" }),
+      ];
+      await session.handle(speak({ device, screen: page(CLOCK, "Clock", alarm("5:10", false, 300)) }));
+      expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "अलार्म बंद हैं, मिटाए नहीं।" });
+    });
+
+    test("मिटा दो is a yes when Madad asks whether to delete, but not when it asks whether to send", async () => {
+      const EDIT = page(CLOCK, "Clock", label("Delete", 700), label("Save", 900));
+      fake.heard = "3:20 वाला alarm मिटा दो";
+      fake.replies = [
+        appWish({ goal: "Delete the 3:20 alarm.", setting: "alarms", alarm_change: true }),
+        step({ target: 1, risky: true, confirm_say: "3:20 वाला अलार्म मिटा दूँ?" }),
+      ];
+      await session.handle(speak({ device, screen: EDIT }));
+      expect(all("act")).toEqual([]);
+      expect(sent.at(-1)).toMatchObject({ type: "say", say: "3:20 वाला अलार्म मिटा दूँ?", offer: { kind: "risky" } });
+      fake.heard = "हाँ, मिटा दो";
+      await session.handle(speak({ screen: EDIT }));
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 1, risky: true });
+
+      expect(yesOrNo("मिटा दो")).toBeUndefined();
+      expect(yesOrNo("नहीं, मत मिटाओ", "delete")).toBe(false);
+      expect(yesOrNo("शाम वाला मिटा दो", "delete")).toBeUndefined();
+    });
+
+    test("मिटा दो still means to delete", async () => {
+      fake.heard = "सारे अलार्म मिटा दो";
+      fake.replies = [appWish({ goal: "Delete all alarms.", setting: "alarms", alarm_change: true }), step({ target: 1 })];
+      await session.handle(speak({ device, screen: list(0) }));
+      expect(fake.asked.at(-1)).not.toContain("never delete one");
+    });
+
+    test("asks once whether to go on after many steps, and goes on after a yes", async () => {
+      await start();
+      for (let off = 1; all("say").length === 0 && off < 40; off++) {
+        fake.replies = [tapNext(off)];
+        await session.handle(screenMsg(list(off), true));
+      }
+      expect(all("act")).toHaveLength(20);
+      expect(sent.at(-1)).toMatchObject({ type: "say", say: "20 अलार्म बंद कर दिए हैं, अभी और बाकी हैं। आगे भी कर दूँ?", listen: true, done: false, offer: { kind: "task" } });
+
+      // What changes on the screen meanwhile is no reason to say it again, and costs no question to the model.
+      const asked = fake.asked.length;
+      await session.handle(screenMsg(list(21)));
+      expect(sent.at(-1)).toEqual({ type: "wait", target: 0 });
+      expect(fake.asked).toHaveLength(asked);
+
+      fake.replies = [tapNext(21)];
+      await session.handle(permit(true, list(21)));
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap" });
+    });
+
+    describe("at that question", () => {
+      const untilAsked = async () => {
+        await start();
+        for (let off = 1; all("say").length === 0 && off < 40; off++) {
+          fake.replies = [tapNext(off)];
+          await session.handle(screenMsg(list(off), true));
+        }
+        expect(sent.at(-1)).toMatchObject({ offer: { kind: "task" } });
+      };
+
+      // Without "allows" the phone refuses every step from here on.
+      test.each(["हाँ, आगे करो", "आगे भी कर दो", "जारी रखो", "आगे बढ़ो", "बाकी भी कर दो", "go ahead"])("%s is a yes", async (heard) => {
+        await untilAsked();
+        fake.heard = heard;
+        fake.replies = [tapNext(21)];
+        await session.handle(speak({ screen: list(21) }));
+        expect(all("heard").at(-1)).toMatchObject({ allows: true });
+        expect(all("act")).toHaveLength(21);
+      });
+
+      test.each([true, false])("other words for the same wish go on too (is_new: %p)", async (is_new) => {
+        await untilAsked();
+        fake.heard = "जो बचे हैं उनको बंद करो";
+        fake.replies = [appWish({ goal: "Turn off the remaining alarms", setting: "alarms", alarm_change: true, is_new }), tapNext(21)];
+        await session.handle(speak({ screen: list(21) }));
+        expect(all("heard").at(-1)).toMatchObject({ allows: true });
+        expect(all("act")).toHaveLength(21);
+      });
+
+      test.each(["आगे मत करो", "रहने दो", "बस", "नहीं, जारी मत रखो"])("%s ends it", async (heard) => {
+        await untilAsked();
+        fake.heard = heard;
+        await session.handle(speak({ screen: list(21) }));
+        expect(all("heard").at(-1)!.allows).toBeUndefined();
+        expect(sent.at(-1)).toMatchObject({ type: "say", done: true });
+        expect(all("act")).toHaveLength(20);
+      });
+
+      test("the words for going on are no yes to anything else", () => {
+        for (const words of ["आगे", "जारी रखो", "मिटा दो"]) expect([words, yesOrNo(words)]).toEqual([words, undefined]);
+        expect(yesOrNo("मिटा दो", "go_on")).toBeUndefined();
+      });
+    });
+
+    test("and ends after a no", async () => {
+      await start();
+      for (let off = 1; all("say").length === 0 && off < 40; off++) {
+        fake.replies = [tapNext(off)];
+        await session.handle(screenMsg(list(off), true));
+      }
+      await session.handle(permit(false, list(21)));
+      expect(sent.at(-1)).toMatchObject({ type: "say", done: true });
+      expect(all("act")).toHaveLength(20);
+    });
+  });
+
+  test("रुको stops a task that is running", async () => {
+    fake.heard = "Instagram में शुभम के मैसेज खोलो";
+    fake.replies = [appWish({ goal: "Open messages", app_name: "Instagram", search_query: "Shubham" }), step({ target: 2 })];
+    await session.handle(speak({ screen: IG_HOME }));
+    expect(sent.at(-1)).toMatchObject({ type: "act" });
+    fake.heard = "रुको रुको";
+    await session.handle(speak({ screen: IG_INBOX }));
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "ठीक है, रुक गया।" });
+
+    for (const words of ["रुको", "रुक जाओ", "रहने दो", "बस करो", "बस", "नहीं नहीं", "छोड़ दो", "stop"]) expect([words, wantsToStop(words)]).toEqual([words, true]);
+    for (const words of ["बस बुक करो", "नहीं, लाल किला", "गाना रोको और दूसरा चलाओ", "हाँ कर दो", ""]) expect([words, wantsToStop(words)]).toEqual([words, false]);
+  });
+
+  describe("1080p Premium", () => {
+    const QUALITY = page(YOUTUBE, "YouTube", label("1080p Premium", 200), label("1080p", 300), label("720p", 400));
+    const wish = appWish({ goal: "Set the video quality to maximum", app_name: "YouTube" });
+
+    test("is not pressed, and the best free one is", async () => {
+      fake.heard = "इस video की quality maximum कर दो।";
+      fake.replies = [wish, step({ target: 1 }), step({ target: 2 })];
+      await session.handle(speak({ screen: QUALITY }));
+      expect(acts()).toEqual(["tap 2"]);
+    });
+
+    test("nor when that word stands under the name", async () => {
+      fake.heard = "इस video की quality maximum कर दो।";
+      fake.replies = [wish, step({ target: 1 }), step({ target: 2 })];
+      const SPLIT = page(YOUTUBE, "YouTube", label("1080p", 200, { more: "Premium • Enhanced bitrate" }), label("1080p", 300));
+      await session.handle(speak({ screen: SPLIT }));
+      expect(acts()).toEqual(["tap 2"]);
+
+      // The name of a channel under a video is something else.
+      fake.replies = [wish, step({ target: 1 })];
+      await session.handle(speak({ screen: page(YOUTUBE, "YouTube", label("Tea recipe", 200, { more: "Premium Kitchen • 2M views" })) }));
+      expect(acts()).toEqual(["tap 2", "tap 1"]);
+    });
+
+    test("nor when the model insists", async () => {
+      fake.heard = "इस video की quality maximum कर दो।";
+      fake.replies = [wish, step({ target: 1 }), step({ target: 1 })];
+      await session.handle(speak({ screen: QUALITY }));
+      expect(acts()).toEqual([]);
+      expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "यहाँ पैसे वाला विकल्प आ रहा है, इसलिए मैंने उसे नहीं दबाया।" });
+    });
+
+    test("but it is if they ask for it", async () => {
+      fake.heard = "quality 1080p premium कर दो";
+      fake.replies = [wish, step({ target: 1 })];
+      await session.handle(speak({ screen: QUALITY }));
+      expect(acts()).toEqual(["tap 1"]);
+    });
+
+    test("and a video with that word in its long title is no offer", async () => {
+      fake.heard = "यह वाला चला दो";
+      fake.replies = [wish, step({ target: 1 })];
+      await session.handle(speak({ screen: page(YOUTUBE, "YouTube", label("Is YouTube Premium worth it in India? My honest review", 200)) }));
+      expect(acts()).toEqual(["tap 1"]);
+    });
   });
 });

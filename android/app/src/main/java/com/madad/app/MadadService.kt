@@ -21,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 const val TAG = "Madad"
@@ -88,6 +89,7 @@ class MadadService : AccessibilityService() {
     private lateinit var speaker: Speaker
     private lateinit var reader: ScreenReader
     private lateinit var device: DeviceReader
+    private lateinit var contacts: ContactReader
     private val recorder = Recorder()
     private var edgeGlow: EdgeGlow? = null
     private var button: HelpButton? = null
@@ -106,6 +108,12 @@ class MadadService : AccessibilityService() {
 
     /** The people the card offers to call, because Madad cannot help. */
     private var offered: List<Person> = emptyList()
+
+    /** The contacts that Madad found in this task. The server knows only their names, and names one of them to call. */
+    private var foundPeople: List<Person> = emptyList()
+
+    /** The names among them that they are asked to choose from. The card has a button for each. */
+    private var choices: List<String> = emptyList()
 
     /** True when Madad is done, and they use the app under the card again. Most buttons there are at the bottom. */
     private var cardAtTop = false
@@ -187,6 +195,7 @@ class MadadService : AccessibilityService() {
         settings = Settings(this)
         speaker = Speaker(this)
         device = DeviceReader(this)
+        contacts = ContactReader(this)
         reader = ScreenReader(
             this,
             deviceState = { device.state(speaker.hasRaisedVolume) },
@@ -273,7 +282,13 @@ class MadadService : AccessibilityService() {
     /** Brings the button, border glow, and card up to date with the mode. */
     private fun render() {
         val stillSpeaking = speech != null && (mode == Mode.THINKING || mode == Mode.CHECKING)
-        button?.show(if (stillSpeaking) HelpButton.Look.SPEAKING else mode.look, atRest = mode == Mode.IDLE)
+        val look = when {
+            stillSpeaking -> HelpButton.Look.SPEAKING
+            // While Madad works by itself, a press is how they stop or correct it. "रुकिए" would tell them to wait.
+            mode == Mode.THINKING && taskApproved && saidBack -> HelpButton.Look.READY
+            else -> mode.look
+        }
+        button?.show(look, atRest = mode == Mode.IDLE)
 
         val controlling = isControllingScreen(
             taskApproved = taskApproved,
@@ -292,6 +307,9 @@ class MadadService : AccessibilityService() {
     private fun actions(): List<Card.Action> = buildList {
         for (person in offered) {
             add(Card.Action("${person.name} को फ़ोन करें", R.drawable.ic_call, big = true) { call(person) })
+        }
+        if (mode != Mode.THINKING) for (name in choices) {
+            add(Card.Action(name, R.drawable.ic_call, big = true) { choose(name) })
         }
         val offer = offer?.takeIf { mode != Mode.THINKING }
         if (mode == Mode.PICKING) {
@@ -366,6 +384,33 @@ class MadadService : AccessibilityService() {
             askLabelsOnly(Mode.THINKING, includeDeviceState = false) { Outgoing.permission(yes, it) }
         }
     }
+
+    /** They pressed the name of the contact that they mean. It calls nobody yet. */
+    private fun choose(name: String) {
+        choices = emptyList()
+        expectingAnswer = false
+        stopSpeech()
+        said = null
+        words = name
+        askLabelsOnly(Mode.THINKING) { Outgoing.contacts(listOf(name), sure = true, more = false, it) }
+    }
+
+    /** Looks for somebody in the phone's contacts. The server gets the names that fit, or all if it [wantsNames] and nobody surely fits. */
+    private fun findContact(names: List<String>, said: String, wantsNames: Boolean) = enter(Mode.THINKING) {
+        val start = now()
+        val everybody = withContext(Dispatchers.Default) { contacts.all() }
+        val found = withContext(Dispatchers.Default) { ContactFinder.find(names, said, everybody) }
+        Log.i(TAG, "Found ${found.people.size} of ${everybody.size} contacts${if (found.more) " and more" else ""} in ${now() - start} ms, sure=${found.sure}")
+        foundPeople = (found.people + foundPeople).distinctBy { it.name } // What the server heard first can still be chosen.
+        val screen = reader.read() ?: return@enter refuse()
+        lastScreen = screen
+        val toListenFor = if (wantsNames && !found.sure) ContactNames.all(everybody) else null
+        sendAndWait(Outgoing.contacts(found.people.map { it.name }, found.sure, found.more, screen, toListenFor), ANSWER_TIMEOUT)
+    }
+
+    /** Somebody whom the server named: a contact found in this task, or a saved family member. */
+    private fun personNamed(name: String): Person? =
+        foundPeople.firstOrNull { it.name == name } ?: settings.people.firstOrNull { it.name == name && it.canOpen }
 
     /** Records client-side approval from either a card tap or a spoken "हाँ". */
     private fun applyApproval(offer: Offer, yes: Boolean) {
@@ -505,7 +550,10 @@ class MadadService : AccessibilityService() {
         link?.dropQuestion()
         offered = emptyList()
         cardAtTop = false
-        if (!answering) words = "बोलिए, मैं सुन रहा हूँ।"
+        if (!answering) {
+            words = "बोलिए, मैं सुन रहा हूँ।"
+            choices = emptyList()
+        }
         enter(Mode.LISTENING) {
             speaker.makeAudible()
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -520,10 +568,13 @@ class MadadService : AccessibilityService() {
             beep()
             // Reading the names of all apps is cached for 60s; run off the main thread while they speak.
             val phone = async(Dispatchers.Default) { device.context() }
-            val request = recorder.record(answering = answering) ?: return@enter announce(Phrase.NOT_HEARD)
+            val expected = async(Dispatchers.Default) { ContactNames.toExpect(contacts.read()) }
+            val request = recorder.record(answering = answering)
+                ?: return@enter announce(if (isInCall()) Phrase.NOT_HEARD_IN_CALL else Phrase.NOT_HEARD)
             saidBack = false
             words = "ज़रा रुकिए…"
             val about = phone.await()
+            val names = expected.await()
             earlier = Earlier.recent(earlier, now())
             val pendingOffer = offer
             // Capture screenshot on fresh autonomous utterances so safe navigation can execute on turn 1 immediately.
@@ -533,11 +584,11 @@ class MadadService : AccessibilityService() {
                 (pendingOffer.kind == "task" && pendingOffer.needsScreen)
             if (needsPicture) {
                 askWithPicture(Mode.THINKING, includeDeviceState = true) {
-                    Outgoing.speak(request, settings.people, about, earlier, now(), it, settings.autonomousMode)
+                    Outgoing.speak(request, settings.people, about, earlier, now(), it, settings.autonomousMode, contacts.isAllowed, names)
                 }
             } else {
                 askLabelsOnly(Mode.THINKING, includeDeviceState = true) {
-                    Outgoing.speak(request, settings.people, about, earlier, now(), it, settings.autonomousMode)
+                    Outgoing.speak(request, settings.people, about, earlier, now(), it, settings.autonomousMode, contacts.isAllowed, names)
                 }
             }
         }
@@ -771,7 +822,7 @@ class MadadService : AccessibilityService() {
         var app: String? = null
         // WhatsApp can take long to start, and the server takes the next screen for the chat.
         open("the chat", isThere = { now, _ -> now.app == app }, blockedAfter = OPEN_TIMEOUT, reportActed = reportActed) {
-            app = settings.people.firstOrNull { it.name == name && it.canOpen }?.openChat(this)
+            app = personNamed(name)?.openChat(this)
             app != null
         }
     }
@@ -808,7 +859,7 @@ class MadadService : AccessibilityService() {
             },
             reportActed = true,
         ) {
-            settings.people.firstOrNull { it.name == name && it.canOpen }?.dial(this) == true
+            personNamed(name)?.dial(this) == true
         }
     }
 
@@ -916,6 +967,7 @@ class MadadService : AccessibilityService() {
             return
         }
 
+        saidBack = true // They can see what Madad does, so from now on a press of the button means "no, not that".
         if (act.text.isNotEmpty()) {
             words = act.text
             rememberAnswer(act.text)
@@ -947,7 +999,12 @@ class MadadService : AccessibilityService() {
                             )
                         }
                         pointAt(null)
-                        if (tapped) waitForUiSettle(beforeSeq, minWaitMs = 200L, quietMs = 220L, maxWaitMs = ACT_SETTLE)
+                        if (tapped && act.risky) {
+                            // After "Send" or "Book", the old page stays a moment without its buttons.
+                            waitForUiSettle(beforeSeq, minWaitMs = 600L, quietMs = 350L, maxWaitMs = RISKY_SETTLE)
+                        } else if (tapped) {
+                            waitForUiSettle(beforeSeq, minWaitMs = 200L, quietMs = 220L, maxWaitMs = ACT_SETTLE)
+                        }
                         tapped
                     }
                     "hold" -> {
@@ -985,6 +1042,8 @@ class MadadService : AccessibilityService() {
                             } else {
                                 // Chat/draft compose boxes do not wait for remote search suggestions.
                                 waitForUiSettle(beforeSeq, minWaitMs = 100L, quietMs = 150L, maxWaitMs = 350L)
+                                // After the name of an alarm comes "Save", which is under the keyboard.
+                                if (AppGuard.isClockApp(lastScreen?.app.orEmpty())) reader.closeKeyboard()
                             }
                         }
                         wrote
@@ -1115,6 +1174,8 @@ class MadadService : AccessibilityService() {
         howToTake = null
         photo = null
         offer = null
+        foundPeople = emptyList()
+        choices = emptyList()
         allowed = ""
         taskApproved = false
         pendingRiskyTarget = null
@@ -1141,6 +1202,7 @@ class MadadService : AccessibilityService() {
                 understood = true
                 expectingAnswer = false
                 earlier = Earlier.recent(earlier + Earlier(now(), message.text, lastScreen?.appName.orEmpty()), now())
+                choices = emptyList()
                 val pendingOffer = offer
                 offer = null
                 if (pendingOffer != null) {
@@ -1174,6 +1236,7 @@ class MadadService : AccessibilityService() {
             }
             is Incoming.Say -> {
                 offer = message.offer.takeIf { !message.done }
+                choices = message.choices.takeIf { !message.done }.orEmpty()
                 expectingAnswer = !message.done && (message.listen || offer != null)
                 when (offer?.kind) {
                     "task" -> {
@@ -1239,6 +1302,11 @@ class MadadService : AccessibilityService() {
                 write(labelNumber(message.target), message.write)
             }
             is Incoming.Act -> execute(message)
+            is Incoming.FindContact -> {
+                saidBack = true
+                if (message.text.isNotEmpty()) words = message.text
+                findContact(message.names, message.said, message.wantsNames)
+            }
             is Incoming.Photo -> {
                 saidBack = true
                 takePhoto(Speech(message.text) { speaker.say(message.text, message.audio) })
@@ -1289,6 +1357,9 @@ class MadadService : AccessibilityService() {
     private fun callable(): List<Person> =
         settings.people.filter { it.canOpen }.sortedByDescending { it.name == wanted }.take(MOST_OFFERED)
 
+    /** During a call many phones keep the microphone for the call, and Madad records nearly nothing. */
+    private fun isInCall() = getSystemService(AudioManager::class.java).mode in setOf(AudioManager.MODE_IN_CALL, AudioManager.MODE_IN_COMMUNICATION)
+
     private fun isOnline() = getSystemService(ConnectivityManager::class.java).activeNetwork != null
 
     private suspend fun beep() {
@@ -1325,6 +1396,7 @@ class MadadService : AccessibilityService() {
         const val RING_PREVIEW = 120L // Brief ring highlight so the user sees what Madad is tapping.
         const val NO_EVENT_WAIT = 800L // Give slow apps time to emit their first UI event before moving on.
         const val ACT_SETTLE = 950L // Upper bound for event-driven settle after an autonomous tap/swipe/back.
+        const val RISKY_SETTLE = 2_000L // The same after a step that they allowed, which often leads to another page.
         const val AUTO_WAIT_MIN = 700L // Minimum pause when server returns Wait on a loading spinner in autonomous mode.
         const val AUTO_WAIT_MAX = 1_600L // Maximum wait before re-capturing and re-sending the screen in autonomous mode.
         const val SUGGESTIONS = 1_100L // Upper bound for search suggestions after submitting a query.

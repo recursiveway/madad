@@ -4,6 +4,10 @@ import { config } from "./config.ts";
 export const fake = {
   /** What speech to text hears next. */
   heard: "आशु को वीडियो कॉल करना है",
+  /** What it hears instead if it was given certain words to listen for. A number is an HTTP error. */
+  hearsFor: null as ((keyterms: string[]) => string | number | undefined) | null,
+  /** The words to listen for, of each request. */
+  listenedFor: [] as string[][],
   /** Replies of the chat models, in order. A number is an HTTP error, a string is sent as it is. */
   replies: [] as (object | string | number)[],
   /** The bodies that the chat models got. */
@@ -50,7 +54,12 @@ const NO_ERRAND = { goal: "", app_name: "", words: "", in_message: false, messag
 const server = Bun.serve({
   port: 0,
   routes: {
-    "/speech-to-text": () => Response.json({ transcript: fake.heard }),
+    "/speech-to-text": async (req) => {
+      const keyterms = JSON.parse(String((await req.formData()).get("keyterms"))) as string[];
+      fake.listenedFor.push(keyterms);
+      const heard = fake.hearsFor?.(keyterms) ?? fake.heard;
+      return typeof heard === "number" ? new Response("no", { status: heard }) : Response.json({ transcript: heard });
+    },
     "/text-to-speech": () => {
       fake.ttsCalls++;
       return Response.json({ audios: ["QUJD"] });
@@ -112,6 +121,8 @@ config.sarvam.baseUrl = config.tokenFactory.baseUrl = fakeUrl;
 
 export function resetFake(): void {
   fake.heard = "आशु को वीडियो कॉल करना है";
+  fake.hearsFor = null;
+  fake.listenedFor = [];
   fake.replies = [];
   fake.asked = [];
   fake.before = async () => {};

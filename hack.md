@@ -77,11 +77,17 @@ The whole answer usually takes 2 to 5 seconds, without the voice. If the explana
 
 Madad supports two modes (switchable in Setup):
 
-- **Ask-First Autonomous Mode (default):**
-  - Before starting any task, Madad asks your permission once (with card buttons and voice listening) and never touches the screen until you say or tap yes. A **रोकें** (Stop) button stays on screen while it runs.
-  - Once approved, it executes safe navigation, search, and media playback steps itself (tapping, scrolling, typing in search boxes, opening apps). Pressing Enter (`ACTION_IME_ENTER`) is enforced in plain code to work **only** in search boxes — never in chat or comment compose boxes.
-  - Before any external, social, booking, or irreversible action — **sending a message, starting a call, booking a ride/order, paying, posting, sharing, following, liking, commenting, deleting, blocking, reporting, or tapping an unnamed send/action icon beside a compose bar** — Madad pauses with the orange ring around that exact button and asks again.
-  - Both the server and the phone bind that second approval to the exact app, button text, role, and bounds that were under the orange ring. If the screen changes before you say yes, the phone refuses to press anything.
+- **Autonomous Mode (default):**
+  - Madad starts right away, and asks only before steps that matter or cannot be undone. A **रोकें** (Stop) button stays on screen while it runs, and pressing **मदद** and saying "रुको" stops it too.
+  - It executes safe navigation, search, and media playback steps itself (tapping, scrolling, typing in search boxes, opening apps). Pressing Enter (`ACTION_IME_ENTER`) is enforced in plain code to work **only** in search boxes — never in chat or comment compose boxes.
+  - Before any external, social, booking, or irreversible action — **sending a message, starting a call, booking a ride/order, paying, posting, sharing, following, liking, commenting, deleting, blocking, reporting, or tapping an unnamed send/action icon beside a compose bar** — Madad pauses with the orange ring around that exact button and asks.
+  - To call somebody who is not in **Family**, the phone looks through its own contacts and matches the name by sound, in both scripts, also if it is saved as initials or without the surname. Speech recognition listens for the names too: for all of them if there are at most 20, else for the starred ones. If nobody is found, Madad listens to the same words once more, now for the names of all contacts (300 at most). So names go to the server and to Sarvam, but the numbers are not sent with them. If several fit, or the name only sounds alike, Madad asks which one. Without the Contacts permission it searches in the Phone app instead.
+  - If an app asks for a permission of the phone, such as the camera, Madad says which button allows it and leaves the choice to them.
+  - If something did not work, it says so. It does not call the text bigger while the phone still reports the old size.
+  - "Saare alarm hata do" switches the alarms off and does not delete them. That can be undone, so it needs no question. Madad says which of the two it did.
+  - It never presses "Premium", "Try it free" or "Upgrade" unless they asked for it.
+  - After 20 steps in one task it asks whether to go on.
+  - Both the server and the phone bind that approval to the exact app, button text, role, and bounds that were under the orange ring. If the screen changes before you say yes, the phone refuses to press anything.
   - Plain code blocks reading, screenshotting, or swiping the **lock screen / PIN keypad** (`KeyguardManager.isKeyguardLocked`), caps autonomous steps and consecutive swipes to stop endless loops, and keeps the screen awake while a task card is open.
 - **Guide-Only Mode (when automatic mode is toggled off in Setup):**
   - Madad never presses anything itself. The user does every tap, and the ring lets the tap through.

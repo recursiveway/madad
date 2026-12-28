@@ -173,8 +173,13 @@ object AppGuard {
         if (isChat) return allowChat
         if (isSearchAction || words.any { AUTONOMOUS_SEARCH_BOX.containsMatchIn(it) }) return true
         // Rapido gives its box for the place no name at all. In other apps nobody could tell what such a box is for.
-        return allowChat && isRideApp(packageName)
+        // In a clock, the only box with words is the one for the name of an alarm.
+        return allowChat && (isRideApp(packageName) || isClockApp(packageName))
     }
+
+    private val CLOCK_APP = Regex("""deskclock|clockpackage|alarmclock|bbkclock|\.clock\b""", RegexOption.IGNORE_CASE)
+
+    fun isClockApp(packageName: String): Boolean = CLOCK_APP.containsMatchIn(packageName)
 
     private val RIDE_APP = Regex("""rapido|uber|olacabs""", RegexOption.IGNORE_CASE)
 
@@ -235,6 +240,21 @@ object AppGuard {
             """\bsend\s+(message|now|photo|video|voice)|\b(unsend|delete|remove)\s+(for|chat|message|post)|\b(proceed|continue)\s+to\s+pay""",
         RegexOption.IGNORE_CASE,
     )
+
+    /** When a chat's last message came, as WhatsApp writes it in its list: "18:29", "6:29 pm", "Yesterday" or "27/12/26". */
+    private val WHEN = Regex(
+        """^(\d{1,2}[:.]\d{2}([\s\u00A0\u202F]?[ap]\.?m\.?)?|\d{1,2}/\d{1,2}/\d{2,4}|yesterday|today|(mon|tues|wednes|thurs|fri|satur|sun)day|""" +
+            """आज|कल|बीता कल|(सोम|मंगल|बुध|गुरु|शुक्र|शनि|रवि)वार)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Somebody's row in WhatsApp's list of chats. A press on it only opens the chat, also when the last message in [more]
+     * was "Video call" or "Send me the photo". The time tells it from a button. No other app counts, because a row
+     * in a list of calls can start a call. The server has the same rule, in steps.ts.
+     */
+    fun isChatRow(packageName: String, text: String, more: List<String>): Boolean =
+        packageName.startsWith("com.whatsapp") && text.isNotBlank() && !isRiskyTarget(text) && more.any { WHEN.matches(it.trim()) }
 
     /** True if tapping this label (or any text in [more]) requires a risky-action confirmation. */
     fun isRiskyTarget(text: String, more: List<String> = emptyList()): Boolean =

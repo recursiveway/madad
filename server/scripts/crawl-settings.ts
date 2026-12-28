@@ -464,6 +464,7 @@ const PAGE = "android.settings.";
 export const DESTINATIONS: Record<string, string[]> = {
   settings: [`${PAGE}SETTINGS`],
   display: [`${PAGE}DISPLAY_SETTINGS`],
+  text_size: [`${PAGE}TEXT_READING_SETTINGS`],
   sound: [`${PAGE}SOUND_SETTINGS`],
   wifi: [`${PAGE}WIFI_SETTINGS`],
   bluetooth: [`${PAGE}BLUETOOTH_SETTINGS`],

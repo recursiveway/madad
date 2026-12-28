@@ -98,29 +98,72 @@ export function isKeytermEcho(text: string, keyterms: string[]): boolean {
   return found >= 6 ? other <= 0.25 : found >= 4 && other === 0;
 }
 
-/** Speech to text. The REST endpoint takes up to 30 seconds of audio. Empty if nothing was said. */
-export async function transcribe(wav: Uint8Array<ArrayBuffer>, names: string[], signal: AbortSignal): Promise<string> {
+/** Sarvam takes no more words to listen for in one request. */
+const MAX_KEYTERMS = 50;
+
+/**
+ * Speech to text of a request. It listens for the [names] of the family, for words about the phone, and for as many
+ * [contacts] as there is room for beside them.
+ */
+export async function transcribe(wav: Uint8Array<ArrayBuffer>, names: string[], signal: AbortSignal, contacts: string[] = []): Promise<string> {
+  // Family names are what the model is most likely to mishear, so they come first.
+  const family = keytermsOf(["WhatsApp", ...names]);
+  const own = keytermsOf([...family, ...PHONE_WORDS]).slice(0, MAX_KEYTERMS);
+  const known = new Set(own.map((term) => term.toLowerCase()));
+  const others = keytermsOf(contacts).filter((name) => !known.has(name.toLowerCase())).slice(0, MAX_KEYTERMS - own.length);
+  if (!others.length) return listen(wav, own, signal);
+  try {
+    return await listen(wav, [...own.slice(0, family.length), ...others, ...own.slice(family.length)], signal);
+  } catch (error) {
+    // One name that Sarvam does not like must not leave Madad deaf to everything.
+    if (!(error instanceof ApiError) || error.status >= 500 || error.status === 429) throw error;
+    console.warn(`  listening without the contacts, because of: ${error}`);
+    return listen(wav, own, signal);
+  }
+}
+
+/** Names can come from the phone's contacts. Sarvam rejects the whole request for a comma in one, or if one comes twice. */
+function keytermsOf(words: string[]): string[] {
+  const plain = words.map((word) => word.replace(/[^\p{L}\p{M}\p{N}.'-]+/gu, " ").trim()).filter((term) => term && term.length <= 64);
+  return [...new Map(plain.map((term) => [term.toLowerCase(), term])).values()];
+}
+
+/** The REST endpoint takes up to 30 seconds of audio. Empty if nothing was said. */
+async function listen(wav: Uint8Array<ArrayBuffer>, keyterms: string[], signal: AbortSignal): Promise<string> {
   const form = new FormData();
   form.set("file", new File([wav], "request.wav", { type: "audio/wav" }));
   form.set("model", config.sttModel);
   // codemix keeps English words such as "video call" in English, matching the labels on screen.
   form.set("mode", "codemix");
   form.set("language_code", "hi-IN");
-  // Family names are what the model is most likely to mishear, so they come first. There is room for 50.
-  // Names come from the phone's contacts. Sarvam rejects the whole request for a comma in one, or if one comes twice.
-  const plain = (name: string) => name.replace(/[^\p{L}\p{M}\p{N}.'-]+/gu, " ").trim();
-  const terms = ["WhatsApp", ...names, ...PHONE_WORDS].map(plain).filter((term) => term && term.length <= 64);
-  const keyterms = [...new Map(terms.map((term) => [term.toLowerCase(), term])).values()];
-  const sent = keyterms.slice(0, 50);
-  form.set("keyterms", JSON.stringify(sent));
+  form.set("keyterms", JSON.stringify(keyterms));
 
   const res = await post<{ transcript: string }>(config.sarvam, "/speech-to-text", form, signal);
   const transcript = res.transcript.trim();
-  if (isKeytermEcho(transcript, sent)) {
+  if (isKeytermEcho(transcript, keyterms)) {
     console.log(`  only the words to listen for came back, so nothing was said: ${transcript.slice(0, 80)}`);
     return "";
   }
   return transcript;
+}
+
+/** More names than this are not worth the wait and the cost. */
+const MAX_NAMES = 300;
+
+/**
+ * Listens to the same words again, now for the names of the contacts. One request takes only 50, so a longer list goes
+ * in parts at the same time. Each part can bring out another name, and one that fails is left out.
+ */
+export async function transcribeForNames(wav: Uint8Array<ArrayBuffer>, names: string[], signal: AbortSignal): Promise<string[]> {
+  const terms = keytermsOf(names).slice(0, MAX_NAMES);
+  const parts: string[][] = [];
+  for (let i = 0; i < terms.length; i += MAX_KEYTERMS) parts.push(terms.slice(i, i + MAX_KEYTERMS));
+  const heard = await Promise.all(parts.map((part) => listen(wav, part, signal).catch((error) => {
+    signal.throwIfAborted();
+    console.warn(`  could not listen again: ${error}`);
+    return "";
+  })));
+  return [...new Set(heard.filter(Boolean))];
 }
 
 const TTS_CACHE_MAX = 128;

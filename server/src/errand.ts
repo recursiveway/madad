@@ -215,14 +215,37 @@ const NO = /(?<![\p{L}\p{M}])(?:नहीं|नही|मत|रहने|छ�
 const YES = /^(?:हां|हाँ|हा|जी|ठीक|सही|ओके|बिल्कुल|जरूर|लिख|लिखो|लिखिए|लिखिये|लिखना|खोल|खोलो|खोलिए|खोलिये|खोलना|टाइप|कर|करो|करना|करिए|करिये|कीजिए|कीजिये|करें|बुक|भेज|भेजो|भेजें|भेजना|भेजिए|भेजिये|लगा|लगाओ|लगाना|लगाइए|लगाइये|कॉल|काल|अनसेंड|चला|चलाओ|चलाना|चलाइए|चलाइये|खोज|खोजो|खोजें|खोजिए|खोजिये|खोजना|सर्च|yes|yeah|yep|ok|okay|sure|type|book|send|call|open|unsend|play|search)$/iu;
 const FILLER = /^(?:अ|आ|अह|आह|उम|हम|हम्म|uh|um|ah|hmm|है|हैं|दो|दीजिए|दीजिये|दे|देना|लो|लीजिए|लीजिये|जाओ|जाइए|जाइये|भाई|बेटा|आप|तुम|ही|यही|वही|इसे|यह|ये|वो|वह|उसको|इसको|सकते|हो|चलो|अब|अभी|चाहिए|please|प्लीज|do|it|this|that)$/iu;
 
+/** Words that are a yes only to one question: "मिटा दो" to "मिटा दूँ?" but never to "भेज दूँ?", and "जारी रखो" to "आगे भी कर दूँ?". */
+const YES_DELETE = /^(?:मिटा|मिटाओ|मिटाना|मिटाइए|मिटाइये|हटा|हटाओ|हटाना|हटाइए|हटाइये|डिलीट|delete|remove)$/iu;
+
+const YES_GO_ON = /^(?:आगे|बढो|बढाओ|बढिए|बढिये|बढते|जारी|रखो|रखिए|रखिये|रखना|continue|go|ahead)$/iu;
+/** "बाकी भी कर दो", "वो सब भी". */
+const THE_REST = /^(?:भी|बाकी|बाकि|सब|सभी|सारे|सारा|और|वाले|वाला|रहो|रहिए|on)$/iu;
+
+/** "हाँ" before "लगा दो" is written down as "On" now and then. "On कर दो" can be a wish, so it does not count. */
+const HEARD_AS_ON = /^(?:on|ऑन|ऑन्|आन)$/iu;
+const PUTS_CALL = /^(?:लगा|लगाओ|लगाइए|लगाइये|कॉल|काल)$/u;
+
 /** Undefined if it is neither, such as "नहीं, लाल किला". Then it is understood like any request. */
-export function yesOrNo(text: string): boolean | undefined {
+export function yesOrNo(text: string, question?: "delete" | "go_on"): boolean | undefined {
   const words = withoutDots(text).normalize("NFC").split(/[^\p{L}\p{M}']+/u).filter(Boolean);
   if (words.length && words.every((word) => word === "ना")) return false; // In "कर दो ना" it is a yes.
-  const rest = words.filter((word) => word !== "ना" && !NO.test(word) && !YES.test(word) && !FILLER.test(word));
+  const isYes = (word: string) =>
+    YES.test(word) || (question === "delete" && YES_DELETE.test(word)) || (question === "go_on" && YES_GO_ON.test(word));
+  const isFiller = (word: string) =>
+    FILLER.test(word) || (question === "go_on" && THE_REST.test(word)) || (HEARD_AS_ON.test(word) && word === words[0] && words.some((one) => PUTS_CALL.test(one)));
+  const rest = words.filter((word) => word !== "ना" && !NO.test(word) && !isYes(word) && !isFiller(word));
   if (!words.length || rest.length) return undefined;
   if (words.some((word) => NO.test(word))) return false;
-  return words.some((word) => YES.test(word)) ? true : undefined;
+  return words.some(isYes) ? true : undefined;
+}
+
+const STOP = /^(?:रुक|रुको|रुकिए|रुकिये|रुकना|रोक|रोको|रोकिए|रोकिये|रहने|छोड|छोडो|छोडिए|छोडिये|बस|नहीं|नही|मत|रद्द|कैंसल|केंसल|no|stop|cancel|wait)$/iu;
+
+/** "रुको", "बस करो" or "नहीं, रहने दो", said while Madad works by itself. "बस बुक करो" is about a bus. */
+export function wantsToStop(text: string): boolean {
+  const words = withoutDots(text).normalize("NFC").split(/[^\p{L}\p{M}']+/u).filter(Boolean);
+  return words.some((word) => STOP.test(word)) && words.every((word) => STOP.test(word) || FILLER.test(word) || /^(?:कर|करो|करिए|कीजिए)$/u.test(word));
 }
 
 /** "Copy" in the bar over a marked message. */

@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 class SetupActivity : ComponentActivity() {
     private var micAllowed by mutableStateOf(false)
     private var cameraAllowed by mutableStateOf(false)
+    private var contactsAllowed by mutableStateOf(false)
     private var buttonOn by mutableStateOf(false)
     private var batteryFree by mutableStateOf(false)
     private var refused = false
@@ -42,7 +43,7 @@ class SetupActivity : ComponentActivity() {
         lookAtPermissions()
     }
 
-    /** Android lets us read only the one number that was picked, so no permission is needed. */
+    /** Android lets us read only the one number that was picked, so this works without the permission for the contacts. */
     private val contactPicker = registerForActivityResult(StartActivityForResult()) { result ->
         val picked = result.data?.data ?: return@registerForActivityResult
         contentResolver.query(picked, arrayOf(Phone.DISPLAY_NAME, Phone.NUMBER), null, null, null)?.use {
@@ -66,6 +67,7 @@ class SetupActivity : ComponentActivity() {
                         settings = settings,
                         micAllowed = micAllowed,
                         cameraAllowed = cameraAllowed,
+                        contactsAllowed = contactsAllowed,
                         buttonOn = buttonOn,
                         batteryFree = batteryFree,
                         onAllow = ::allow,
@@ -92,10 +94,12 @@ class SetupActivity : ComponentActivity() {
     private fun lookAtPermissions() {
         micAllowed = isAllowed(Manifest.permission.RECORD_AUDIO)
         cameraAllowed = isAllowed(Manifest.permission.CAMERA)
+        contactsAllowed = isAllowed(Manifest.permission.READ_CONTACTS)
     }
 
     private fun allow() {
-        val missing = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA).filterNot(::isAllowed)
+        val missing = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA, Manifest.permission.READ_CONTACTS)
+            .filterNot(::isAllowed)
         // After two refusals Android stops showing the question, so open the app's settings instead.
         if (refused && missing.none(::shouldShowRequestPermissionRationale)) {
             openAppSettings()

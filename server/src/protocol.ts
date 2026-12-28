@@ -129,6 +129,10 @@ export type ClientMessage =
       earlier?: Earlier[];
       /** True when the phone can execute approved actions autonomously (ask once per task + risky gates). */
       autonomous?: boolean;
+      /** True when the phone may look through its own contacts, see "find_contact". An older app does not send it. */
+      findsContacts?: boolean;
+      /** Names from the phone's contacts to listen for: all if they are few, else only the ones they starred. */
+      contactNames?: string[];
       screen: Screen;
     })
   /**
@@ -148,6 +152,13 @@ export type ClientMessage =
       acted?: boolean;
       screen: Screen;
     })
+  /**
+   * Whom the phone found for "find_contact", at most 3, or the one of the `choices` that they pressed. Each name is there
+   * only once. The numbers are not sent with them.
+   * `sure` is false when the names only sound alike, and `more` is true when even more people fit.
+   * `names` are the names of all contacts, if the server wanted them and nobody was surely found.
+   */
+  | (Question & { type: "contacts"; found: string[]; sure: boolean; more?: boolean; names?: string[]; screen: Screen })
   /** They pressed one of the two buttons under an `offer`. */
   | (Question & { type: "permission"; allowed: boolean; deviceState?: DeviceState; screen: Screen })
   /**
@@ -162,7 +173,7 @@ export type ClientMessage =
 export interface Offer {
   yes: string;
   write: string;
-  /** "task" approves autonomous execution for this task; "risky" approves one sensitive action. */
+  /** "task" lets a long task go on; "risky" approves one sensitive action. */
   kind?: "task" | "risky";
   /** False when approving does not need a screenshot of the current screen (e.g. opening another app or tapping a pre-verified risky control). */
   needsScreen?: boolean;
@@ -171,6 +182,7 @@ export interface Offer {
 export type AutoAction =
   | "open_app"
   | "open_chat"
+  /** Fills in the number of `app`, one of the saved people or of the contacts that the phone found. It calls nobody. */
   | "dial"
   | "open_setting"
   | "set_alarm"
@@ -186,7 +198,7 @@ export type AutoAction =
 export type SwipeDirection = "up" | "down" | "left" | "right";
 
 export type ServerMessage = { id?: number } & (
-  /** `allows` is true if this was a clear yes to an `offer`. */
+  /** `allows` is true if this was a clear yes to an `offer`, or a new wish in place of an answer to "shall I go on?". */
   | { type: "heard"; text: string; allows?: boolean }
   /**
    * Says back what they asked for. The first step follows by itself, unless `open` has a name.
@@ -220,6 +232,8 @@ export type ServerMessage = { id?: number } & (
       openPicker?: boolean;
       /** True when more article/page text exists below so the phone offers an "आगे पढ़ें" scroll-and-read button. */
       readMore?: boolean;
+      /** The contacts they are asked to choose from. The phone shows a button for each. */
+      choices?: string[];
     }
   /**
    * Writes `text` into the box with the number `target`. The phone does it only after they allowed it in this task, and
@@ -237,6 +251,7 @@ export type ServerMessage = { id?: number } & (
       audio: string;
       action: AutoAction;
       target?: number;
+      /** What to write or play. For "set_alarm", the name of the alarm. */
       text?: string;
       submit?: boolean;
       app?: string;
@@ -251,6 +266,12 @@ export type ServerMessage = { id?: number } & (
       /** True when opening the app fulfills the entire task, so the phone can send labels without capturing a screenshot. */
       openOnly?: boolean;
     }
+  /**
+   * Asks the phone to look for a person in its own contacts. `names` is one name as it may have been said, and `said` are
+   * their own words, because "new number" in them can tell two contacts apart. Only for a phone with `findsContacts`.
+   * With `wantsNames`, it sends the names of all contacts if nobody surely fits, to listen to the same words again.
+   */
+  | { type: "find_contact"; say: string; names: string[]; said: string; wantsNames?: boolean }
   /**
    * They asked about a paper. The phone says this and opens the camera, or goes back to it if the last photo was
    * not clear. Then it sends the photo that they take.
