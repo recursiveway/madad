@@ -11,6 +11,7 @@
     "eval:messages": "bun evals/messages.ts",
     "eval:papers": "bun evals/papers.ts",
     "eval:earlier": "bun evals/earlier.ts",
+    "eval:gate": "bun evals/gate.ts",
     "crawl-settings": "bun scripts/crawl-settings.ts"
   },
   "devDependencies": {

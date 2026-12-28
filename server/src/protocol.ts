@@ -171,7 +171,9 @@ export interface Offer {
 export type AutoAction =
   | "open_app"
   | "open_chat"
+  | "dial"
   | "open_setting"
+  | "set_alarm"
   | "play_media"
   | "tap"
   | "hold"
@@ -227,6 +229,7 @@ export type ServerMessage = { id?: number } & (
   /**
    * Executes one approved autonomous action on the phone, then sends the resulting screen with `acted`.
    * The phone itself verifies that the user approved the task (and for `risky` actions, that exact action).
+   * A "tap" without a `target` touches the middle of the screen, which brings back the hidden buttons of a video call.
    */
   | {
       type: "act";
@@ -240,6 +243,10 @@ export type ServerMessage = { id?: number } & (
       direction?: SwipeDirection;
       /** For "slide", desired percentage along the slider (0-100), or omitted to step in `direction`. */
       percent?: number;
+      /** For "set_alarm", target 24-hour clock hour (0-23), minute (0-59), and optional repeating days (1=Sun..7=Sat). */
+      hour?: number;
+      minute?: number;
+      days?: number[];
       risky?: boolean;
       /** True when opening the app fulfills the entire task, so the phone can send labels without capturing a screenshot. */
       openOnly?: boolean;

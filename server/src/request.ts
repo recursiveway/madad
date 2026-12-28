@@ -6,10 +6,24 @@ import { isSettingTopic, matchInstalledApp, resolveSettingGuide, SETTING_TOPICS,
 import type { DeviceContext, Earlier, Screen } from "./protocol.ts";
 import { askTwice, BadReply, chatJson } from "./sarvam.ts";
 import { asksAboutMessage, asksWhatItMeans, isBrowserOrNewsApp, wantsLinkOpened } from "./sms.ts";
-import { isInCall, type Turn } from "./steps.ts";
+import { isInCall, RIDE_APP, type Turn, type Vehicle, vehicleIn, vehiclesIn } from "./steps.ts";
 
 /** Explicit words for an address or copy/paste errand, so we still plan one even if the model missed it. */
 const ERRAND_HINT = /पता(?!\s+(?:नहीं|नही|चल|कर|लग))|पते|एड्रेस|अड्रेस|लोकेशन|कॉपी|कापी|पेस्ट|चिपका|\b(?:address|location|copy|paste)/iu;
+const RIDE_BOOK_CUE = /बुक|बुला|ले\s*चलो|जाना\s+है|जाने\s+के\s+लिए|राइड|\b(?:book|ride|cab|taxi|uber|ola|rapido)\b/iu;
+const SHARE_CUE = /\bshare\b|शेयर/iu;
+const CURRENT_CONTENT_CUE =
+  /(?:इस|यह|ये|अभी\s*जो).*(?:गाने|गाना|वीडियो|पोस्ट|फोटो|फ़ोटो|रील|पेज|आर्टिकल|खबर|song|video|post|photo|reel)|\bthis\s+(?:song|video|post|photo|reel|article)\b|\bcurrently\s+playing\b|बज\s+रहा|चल\s+रहा/iu;
+
+/** Parsed 24-hour alarm schedule: optional repeating weekdays (1=Sun..7=Sat) OR a specific one-time calendar date. */
+export interface AlarmSpec {
+  hour: number;
+  minute: number;
+  /** Android Calendar day constants (1=Sunday .. 7=Saturday) for repeating alarms (e.g. daily=[1..7]). */
+  days?: number[];
+  /** Specific one-time calendar date (e.g. "Friday, 1 January 2027") that must be scheduled via Clock's calendar picker. */
+  date?: string;
+}
 
 export interface Request {
   /** False when they only answered or commented, such as "आगे" or "नहीं मिला". Then the task goes on as it was. */
@@ -20,13 +34,19 @@ export interface Request {
   callOnly: string;
   /** One of the saved people whose WhatsApp chat this needs, or "". */
   chatWith: string;
+  /** One of the saved people to dial directly in the Phone app (normal voice call), or "". */
+  dialPerson: string;
   /** Saved people who fit equally well, so they must be asked which one they mean. Otherwise empty. */
   askWhich: string[];
+  /** Multiple installed ride apps when the user asked to book a ride without naming which app (e.g. ["Rapido", "Uber"]). */
+  askWhichApp: string[];
   /** True if this is about a paper in their hand. Then a photo of it is needed, and no step on the screen. */
   aboutPaper: boolean;
   /** Which setting of the phone this is about, or "". */
   setting: SettingTopic | "";
-  /** The page of the settings that the phone can open for it, or "". At most one of chatWith, openSetting and openApp is set. */
+  /** Parsed 24-hour alarm schedule (if setting === "alarms" and user specified a clear time). */
+  alarmTime?: AlarmSpec;
+  /** The page of the settings that the phone can open for it, or "". At most one of chatWith, dialPerson, openSetting and openApp is set. */
   openSetting: string;
   /** The package name of an app on the phone that they want, or "". */
   openApp: string;
@@ -34,8 +54,12 @@ export interface Request {
   targetApp: string;
   /** Display name of targetApp on the phone, or "". */
   targetAppName: string;
-  /** What to search or play inside the app, if stated (e.g. "Shubham", "Kesariya"). */
+  /** What to search or play inside the app, if stated (e.g. "Shubham", "Kesariya"). Always English/Latin first. */
   searchQuery: string;
+  /** Single Hindi/Devanagari fallback search term when `searchQuery` was transliterated from Hindi speech, or "". */
+  fallbackQuery: string;
+  /** The vehicle that they asked for in their own words, or "". "गाड़ी" is a car. */
+  vehicle: Vehicle | "";
   /** Exact message/reply/comment text dictated by the user to send, preserved verbatim, or "". */
   messageText: string;
   /** True when they want to play a song, artist, album or playlist on a music app. */
@@ -66,23 +90,29 @@ const SYSTEM = `A person in India pressed a voice assistant button on their phon
 
 Reply with JSON:
 - "only_going_on": true only if their last words carry no wish of their own, such as "आगे", "हाँ", "हो गया", "अब?" or "नहीं मिल रहा". False if they ask for something, or correct or change what they asked for, such as "नहीं, सिर्फ़ उसको" or "वीडियो वाला", or if they answer with a name.
-- "goal": what they want now, in English, in one short sentence, including the app and person/song/item if known. Use the whole conversation and the currently open app if they refer to it ("इसपे", "इसमें", "यहाँ"). If it is a call, say whether it is a voice or a video call, and whether it is to one person or to a group. If they did not say video, it is a voice call.
+- "goal": what they want now, in English, in one short sentence, including the app and person/song/item if known. Use the whole conversation and the currently open app if they refer to it ("इसपे", "इसमें", "यहाँ"). If it is a call, say whether it is a voice or a video call, and whether it is to one person or to a group. If they did not say video, it is a voice call. If it is a ride, say which vehicle they want: "गाड़ी" means a car (cab), never a bike.
 - "call": "voice" or "video" if they want to call somebody, otherwise "none".
 - "who": the name of the person or group to call, message, or view messages from, as they said it, otherwise "". A family word such as "पोते" or "छोटी बेटी" counts as a name. It is "" if they give neither, such as "इसको" or "इनको".
 - "is_group": true only if they clearly want a whole group, such as "पूरी फ़ैमिली को" or "ग्रुप में".
 - "is_about_person": true if the task is to call, message, or open/read the messages of "who". False for a group and for everything else.
 - "is_about_paper": true if they want to know what a real physical paper, document, or product package says, one that they hold or that came to their home, such as "यह कागज़ क्या कह रहा है", "चिट्ठी पढ़ दो", "पर्ची में क्या लिखा है", "बिजली का बिल आया है, कितना है", or "मेरे पास एक document है, हिंदी में बताओ". In Hindi, "मेरे पास एक document / कागज़ / बिल / चिट्ठी है" (without saying "फ़ोन में", "स्क्रीन पर", "WhatsApp पे", or "इसपे") means a real physical paper in their hand — set "is_about_paper" to true and "app_name" to "", EVEN IF WhatsApp or another app happens to be open on the phone screen! Keep "is_about_paper" false when they are clearly asking about something ON THE PHONE SCREEN (such as "यह न्यूज़ पेपर पढ़ दो", "स्क्रीन पे ये document पढ़ो", "WhatsApp पे जो document आया है", "यह article हिंदी में समझाओ", "यह blog पढ़कर सुनाओ"), or if they want to send or pay something.
 - "setting": the setting of the phone that this is about. Always choose one when they want something of the phone switched on or off, or made bigger, smaller, louder, quieter, brighter or darker: "ब्लूटूथ बंद कर दो" is "bluetooth", "हॉटस्पॉट चालू करो" is "hotspot", "टॉर्च जला दो" is "torch", "काली स्क्रीन कर दो" is "dark_mode". Often they only tell you the trouble:
-  - The phone does not ring, or too quietly: "ring_volume". It only shakes: "silent_or_vibrate". Another tune: "ringtone". Videos, songs or YouTube are too quiet or too loud: "media_volume".
+  - The phone does not ring, or too quietly: "ring_volume". It only shakes: "silent_or_vibrate". Another tune for incoming phone calls: "ringtone" (ONLY for phone call ringtone in Settings — NEVER say "in the Clock app" when setting is "ringtone"; changing an alarm's sound/tone inside Clock is "alarms"). Videos, songs or YouTube are too quiet or too loud: "media_volume".
   - The text is too small: "font_size". Everything on the screen is too small: "display_size". The screen is too dark or too bright: "brightness". It turns off too soon: "screen_timeout".
-  - The battery empties quickly: "battery_saver". The phone is full: "storage". To be woken or reminded at a time: "alarms". Do not ring at night: "dnd". No internet: "wifi", or "mobile_data" if they say so. The phone in another language: "language". The clock is wrong: "date_time".
+  - The battery empties quickly: "battery_saver". The phone is full: "storage". To be woken or reminded at a time, or to change an alarm's sound/schedule: "alarms". Do not ring at night: "dnd". No internet: "wifi", or "mobile_data" if they say so. The phone in another language: "language". The clock is wrong: "date_time".
   - It is "none" for calling or messaging somebody, for using an app such as Spotify, YouTube Music, Instagram or WhatsApp, for a message or a paper, and for trouble in a call that is running, such as "कैमरा उल्टा हो गया" or "उनकी आवाज़ नहीं आ रही".
 - "app_name": the app that they want to open or use, in English as it is called on the phone, such as "Instagram", "WhatsApp", "Spotify", "YouTube Music", "YouTube", "Chrome", "Google", "Rapido", "Camera" or "Clock". It is "Gallery" if they want to look at their photos.
   - ONLY set "app_name" to the currently open app if they actually refer to it ("इसपे", "इसमें", "यहाँ", "ये वीडियो", "इस पेज पे") OR ask for an action inside that app (like reading what is on screen or replying in an open chat).
+  - CRITICAL FOR SHARING ("Share X from App A to App B", e.g. "YouTube पे जो गाना बज रहा है वो WhatsApp पे आशु को share करो" or "इस गाने को WhatsApp पे share करो"): ALWAYS set "app_name" to the SOURCE app where the content lives (e.g. "YouTube" or the currently open content app), NEVER the destination messaging app ("WhatsApp")! Sharing on Android always starts from the Share button inside the source app.
   - NEVER default "app_name" to an open social, chat, or taxi app (such as Instagram, WhatsApp, or Rapido) when they ask for a general web, news, newspaper, or article search without naming that app (for example, "Trump के बारे में US के किसी newspaper ने कोई article publish किया है? Search करना" while Instagram is open -> set "app_name" to "Chrome" or "", NEVER "Instagram"!).
   - ALWAYS set "app_name" when they name an app together with a person (for example, "Instagram पे नेहा के मैसेज खोलो" -> "Instagram", "WhatsApp पे रोहन को मैसेज भेजो" -> "WhatsApp").
   - Leave it "" if they mean no certain app, if it is about a physical paper in hand, if something went wrong in a call (such as "कैमरा उल्टा हो गया"), or if they ask what a message on screen means ("यह मैसेज क्या है").
-- "search_query": the song, artist, playlist, person, destination/drop place (ALWAYS extract the destination for ride/taxi/maps apps like Rapido, Uber, Ola, or Google Maps — e.g. "D-Mart", "Neelam Bagh Palace", "Lal Qila"), or topic/item to search for inside the app, if they said it. Write clean search keywords: for English or mixed Hindi-English searches (news, articles, places, products), write the ENTIRE search_query in clean English (translate time words like "कल" -> "yesterday", "नया/ताज़ा" -> "latest", and drop Hindi fillers like "के बारे में", "अभी", "कुछ"). Only keep Hindi words if they specifically want Hindi content (like "भजन" or "हिंदी समाचार"). Otherwise "".
+- "search_query": the song, artist, playlist, person/contact name, destination/drop place (ALWAYS extract the destination for ride/taxi/maps apps like Rapido, Uber, Ola, or Google Maps — e.g. "D-Mart", "Neelam Bagh Palace", "Lal Qila"), or topic/item to search for inside the app, if they said it. ALWAYS write person/contact names (e.g. "निहाल" -> "Nihal", "शुभम" -> "Shubham", "प्रिया" -> "Priya"), places, products, news, and general searches in clean English/Latin letters first, because Android contacts and Indian apps are almost always indexed in English (translate time words like "कल" -> "yesterday", "नया/ताज़ा" -> "latest", and drop Hindi fillers like "के बारे में", "अभी", "कुछ"). Only keep Devanagari/Hindi words in "search_query" if they specifically want Hindi-script content (like "भजन", "हनुमान चालीसा हिंदी में", or "हिंदी समाचार"). Otherwise "".
+- "hindi_search_query": if "search_query" was transliterated into English from a Hindi/Devanagari word they spoke (such as "निहाल" -> "Nihal"), put only the short original Devanagari search word here (e.g. "निहाल") so Madad can try Hindi ONCE if English finds nothing. Otherwise "".
+- "alarm_hour": when "setting" is "alarms" and they stated a specific clock time, the 24-hour clock hour (0 to 23 — e.g. "सुबह 7 बजे" -> 7, "शाम 6:30" -> 18, "रात 10 बजे" -> 22, "सुबह 12 बजे" -> 0, "दोपहर 12 बजे" -> 12). Otherwise -1.
+- "alarm_minute": when "setting" is "alarms" and "alarm_hour" >= 0, the minute (0 to 59 — e.g. "7 बजे" -> 0, "7:30" -> 30). Otherwise -1.
+- "alarm_days": when "setting" is "alarms" and they asked for a REPEATING schedule (such as "हर रोज़"/"daily" -> [1,2,3,4,5,6,7], "weekdays"/"सोमवार से शुक्रवार" -> [2,3,4,5,6], "every Saturday"/"हर शनिवार" -> [7]), list the Android Calendar day numbers (1=Sun, 2=Mon, 3=Tue, 4=Wed, 5=Thu, 6=Fri, 7=Sat). Leave [] for one-time alarms or specific calendar dates.
+- "alarm_date": when "setting" is "alarms" and they asked for a specific one-time date or non-repeating upcoming day (e.g. "1 January", "7 January", "Saturday", "परसों"), write the exact upcoming date in English using today's date from context (e.g. "1 January 2027"). Leave "" for simple today/tomorrow next-occurrence or repeating alarms.
 - "message_text": ONLY when they want to send, write, reply, or comment with specific words to someone — write the EXACT message text they dictated, preserving their original words and English phrases verbatim (for example, "आप बहुत अच्छा काम कर रहे हो। Keep it up." or "All the best"), without wrapper words like "उन्हें बोलो कि" or "send a message saying". ALWAYS "" for unsending, deleting, opening, searching, or reading messages.
 - "is_asking_message_meaning": true ONLY if they want you to explain, read out, or check whether an SMS, WhatsApp message, or potential scam on screen is real or a fraud (such as "यह मैसेज क्या कह रहा है", "क्या यह मैसेज सच है", "इस मैसेज में लिखा है स्टोरेज भर गया, सच है?"). ALWAYS false for sending/unsending/opening messages, AND false for general Instagram/YouTube captions, English blogs, news articles, or webpages (use "is_reading_screen_text" for those).
 - "is_reading_screen_text": true if they want you to read, translate, summarize, or explain general text, a caption, a title, a post, an English blog, a news article, an e-paper/newspaper, or a webpage in Hindi — either what is already on screen ("ये क्या लिखा हुआ है video के नीचे?", "यह न्यूज़ पेपर पढ़ दो", "आगे पढ़ो") OR after navigating to a post/article ("Instagram पे The Tatva India का latest post खोल के पढ़ के सुनाओ"). ALWAYS false if they only want to open, search, send, or tap something without reading text aloud.
@@ -107,6 +137,11 @@ const SCHEMA = {
       setting: { type: "string", enum: [...SETTING_TOPICS, "none"] },
       app_name: { type: "string" },
       search_query: { type: "string" },
+      hindi_search_query: { type: "string" },
+      alarm_hour: { type: "integer" },
+      alarm_minute: { type: "integer" },
+      alarm_days: { type: "array", items: { type: "integer" } },
+      alarm_date: { type: "string" },
       message_text: { type: "string" },
       is_asking_message_meaning: { type: "boolean" },
       is_reading_screen_text: { type: "boolean" },
@@ -117,7 +152,8 @@ const SCHEMA = {
     },
     required: [
       "only_going_on", "goal", "call", "who", "is_group", "is_about_person", "is_about_paper",
-      "setting", "app_name", "search_query", "message_text", "is_asking_message_meaning", "is_reading_screen_text",
+      "setting", "app_name", "search_query", "hindi_search_query", "alarm_hour", "alarm_minute",
+      "message_text", "is_asking_message_meaning", "is_reading_screen_text",
       "play_media", "needs_other_app", "say", "confirm_say",
     ],
     additionalProperties: false,
@@ -149,7 +185,7 @@ const READ_OR_EXPLAIN_CUE = /समझ|बता|पढ|डिटेल|detail|�
 const saysPaper = (text: string) => PAPER_WORD.test(withoutDots(text).replace(DIGITAL_NEWS_TERM_ALL, " "));
 
 /** "कैमरा उल्टा हो गया" is said in a video call. The model took it for a wish to open the camera, which would leave the call. */
-const FLIPPED = /उल्ट|उलट|पलट|घूम|घुम|सीधा|सीधी|\b(?:flip|revers|upside|switch|turn(?:ed)? around)/iu;
+const FLIPPED = /उल्ट|उलट|पलट|घूम|घुम|सीधा|सीधी|बदल|शिफ्ट|स्विच|\b(?:flip|revers|upside|switch|shift|turn(?:ed)? around)/iu;
 
 interface Reply {
   only_going_on: boolean;
@@ -162,6 +198,11 @@ interface Reply {
   setting?: string;
   app_name?: string;
   search_query?: string;
+  hindi_search_query?: string;
+  alarm_hour?: number;
+  alarm_minute?: number;
+  alarm_days?: number[];
+  alarm_date?: string;
   message_text?: string;
   is_asking_message_meaning?: boolean;
   is_reading_screen_text?: boolean;
@@ -172,8 +213,199 @@ interface Reply {
 }
 
 const isWhatsApp = (pkg: string) => /whatsapp/i.test(pkg);
+const EXPLICIT_WHATSAPP = /whatsapp|व्हाट्सएप|वाट्सएप|व्हाट्सऐप/iu;
 /** Apps that can be launched directly for a call when the person is not in Madad's saved Family list. */
 const isCallCapableApp = (pkg: string) => /whatsapp|dialer|phone|telegram|signal/i.test(pkg);
+
+const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] as const;
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+] as const;
+
+const MONTHS_RE: [number, RegExp][] = [
+  [0, /\bjan(?:uary)?\b|जनवरी/iu],
+  [1, /\bfeb(?:ruary)?\b|फरवरी/iu],
+  [2, /\bmar(?:ch)?\b|मार्च/iu],
+  [3, /\bapr(?:il)?\b|अप्रैल/iu],
+  [4, /\bmay\b|मई/iu],
+  [5, /\bjun(?:e)?\b|जून/iu],
+  [6, /\bjul(?:y)?\b|जुलाई/iu],
+  [7, /\baug(?:ust)?\b|अगस्त/iu],
+  [8, /\bsep(?:t(?:ember)?)?\b|सितंबर|सितम्बर/iu],
+  [9, /\boct(?:ober)?\b|अक्टूबर|अक्तूबर/iu],
+  [10, /\bnov(?:ember)?\b|नवंबर|नवम्बर/iu],
+  [11, /\bdec(?:ember)?\b|दिसंबर|दिसम्बर/iu],
+];
+
+/** Android Calendar weekday numbers: 1=Sun, 2=Mon, 3=Tue, 4=Wed, 5=Thu, 6=Fri, 7=Sat. */
+const WEEKDAYS_RE: [number, RegExp][] = [
+  [1, /\bsun(?:day)?\b|रविवार|इतवार|संडे/iu],
+  [2, /\bmon(?:day)?\b|सोमवार|मंडे/iu],
+  [3, /\btue(?:s(?:day)?)?\b|मंगलवार|ट्यूज़डे|ट्यूसडे/iu],
+  [4, /\bwed(?:nesday)?\b|बुधवार|वेडनेसडे/iu],
+  [5, /\bthu(?:r(?:s(?:day)?)?)?\b|गुरुवार|बृहस्पतिवार|वीरवार|थर्सडे/iu],
+  [6, /\bfri(?:day)?\b|शुक्रवार|फ्राइडे/iu],
+  [7, /\bsat(?:urday)?\b|शनिवार|सैटरडे/iu],
+];
+
+const DAILY_CUE = /हर\s*(?:रोज|दिन)|रोजाना|प्रतिदिन|डेली|(?<![\p{L}\p{M}])रोज(?![\p{L}\p{M}])|\b(?:daily|every\s*day|everyday)\b/iu;
+const WEEKDAYS_CUE = /\bweekdays?\b|सोमवार\s*से\s*शुक्रवार|\bmon(?:day)?\s*(?:to|-)\s*fri(?:day)?\b/iu;
+const WEEKENDS_CUE = /\bweekends?\b|शनिवार\s*(?:और|एवं|,)\s*रविवार|\bsat(?:urday)?\s*(?:and|&|,)\s*sun(?:day)?\b/iu;
+const REPEAT_CUE = /हर\s+|(?<![\p{L}\p{M}])प्रत्येक(?![\p{L}\p{M}])|\b(?:every|each|repeat(?:ing)?)\b/iu;
+const DAY_AFTER_TOMORROW_CUE = /परसों|\bday\s+after\s+tomorrow\b/iu;
+const TOMORROW_CUE = /(?<![\p{L}\p{M}])कल(?![\p{L}\p{M}])|\btomorrow\b/iu;
+const TODAY_CUE = /(?<![\p{L}\p{M}])आज(?![\p{L}\p{M}])|\btoday\b/iu;
+
+function formatCalendarDate(d: Date): string {
+  return `${WEEKDAY_NAMES[d.getDay()]}, ${d.getDate()} ${MONTH_NAMES[d.getMonth()]} ${d.getFullYear()}`;
+}
+
+function sameCalendarDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+/** What Android's plain ACTION_SET_ALARM(hour, minute) schedules automatically: today if still ahead, else tomorrow. */
+function nextNaturalAlarmDate(hour: number, minute: number, now: Date): Date {
+  const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0, 0);
+  if (hour * 60 + minute <= now.getHours() * 60 + now.getMinutes()) {
+    target.setDate(target.getDate() + 1);
+  }
+  return target;
+}
+
+/** Parses an explicit calendar date (e.g. "1 January", "7 Jan", "15 फरवरी", "15 तारीख") into the next upcoming Date. */
+function parseExplicitCalendarDate(plain: string, now: Date): Date | undefined {
+  for (const [monthIndex, monthRe] of MONTHS_RE) {
+    const m = monthRe.exec(plain);
+    if (!m) continue;
+    const before = plain.slice(Math.max(0, m.index - 12), m.index);
+    const after = plain.slice(m.index + m[0].length, m.index + m[0].length + 12);
+    const dayStr =
+      /(\d{1,2})\s*(?:st|nd|rd|th|तारीख)?\s*$/iu.exec(before)?.[1] ??
+      /^\s*(?:की\s*)?(\d{1,2})(?:st|nd|rd|th)?\b/iu.exec(after)?.[1];
+    if (!dayStr) continue;
+    const day = Number(dayStr);
+    if (day < 1 || day > 31) continue;
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    let candidate = new Date(now.getFullYear(), monthIndex, day);
+    if (candidate.getMonth() !== monthIndex) continue; // Invalid date like Feb 31.
+    if (candidate < todayStart) candidate = new Date(now.getFullYear() + 1, monthIndex, day);
+    if (candidate.getMonth() !== monthIndex) continue;
+    return candidate;
+  }
+  const tarikh = /\b(\d{1,2})\s*(?:तारीख|tarikh)\b/iu.exec(plain);
+  if (tarikh) {
+    const day = Number(tarikh[1]);
+    if (day >= 1 && day <= 31) {
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      let candidate = new Date(now.getFullYear(), now.getMonth(), day);
+      if (candidate.getDate() !== day || candidate < todayStart) {
+        candidate = new Date(now.getFullYear(), now.getMonth() + 1, day);
+      }
+      if (candidate.getDate() === day) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves full alarm schedule (repeating EXTRA_DAYS or specific one-time calendar date) for an alarm time.
+ * Explicit calendar dates and non-next-occurrence single weekdays return `date` so Clock's Schedule Alarm UI sets them;
+ * daily / repeating weekdays return `days` (1=Sun..7=Sat) for instant native AlarmClock.EXTRA_DAYS.
+ */
+export function parseAlarmSchedule(
+  text: string,
+  time: { hour: number; minute: number },
+  now = new Date(),
+  llmDays?: number[],
+  llmDate?: string,
+): AlarmSpec {
+  const plain = withoutDots(text).normalize("NFC");
+  const { hour, minute } = time;
+  const natural = nextNaturalAlarmDate(hour, minute, now);
+
+  // 1) Explicit calendar date (e.g. "1 January", "7 January Monday", "15 फरवरी") always takes priority as a one-time date.
+  const explicitDate = parseExplicitCalendarDate(plain, now);
+  if (explicitDate) {
+    return sameCalendarDay(explicitDate, natural)
+      ? { hour, minute }
+      : { hour, minute, date: formatCalendarDate(explicitDate) };
+  }
+
+  // 2) Repeating schedules -> native AlarmClock.EXTRA_DAYS (1=Sun..7=Sat).
+  if (DAILY_CUE.test(plain)) return { hour, minute, days: [1, 2, 3, 4, 5, 6, 7] };
+  if (WEEKDAYS_CUE.test(plain)) return { hour, minute, days: [2, 3, 4, 5, 6] };
+  if (WEEKENDS_CUE.test(plain)) return { hour, minute, days: [1, 7] };
+
+  const mentionedDays = WEEKDAYS_RE.filter(([, re]) => re.test(plain)).map(([day]) => day);
+  if (mentionedDays.length >= 2 || (mentionedDays.length === 1 && REPEAT_CUE.test(plain))) {
+    return { hour, minute, days: [...new Set(mentionedDays)].sort((a, b) => a - b) };
+  }
+
+  // 3) Single non-repeating weekday (e.g. "Saturday का सुबह 7:30", "Friday का 1 बजे", "Tuesday का 1 बजे").
+  if (mentionedDays.length === 1) {
+    const jsDay = mentionedDays[0]! - 1; // Calendar (1=Sun..7=Sat) -> JS Date.getDay() (0=Sun..6=Sat).
+    let delta = (jsDay - now.getDay() + 7) % 7;
+    if (delta === 0 && hour * 60 + minute <= now.getHours() * 60 + now.getMinutes()) delta = 7;
+    const target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + delta);
+    return sameCalendarDay(target, natural)
+      ? { hour, minute }
+      : { hour, minute, date: formatCalendarDate(target) };
+  }
+
+  // 4) Relative day words ("परसों", "कल", "आज").
+  if (DAY_AFTER_TOMORROW_CUE.test(plain)) {
+    const target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2);
+    return { hour, minute, date: formatCalendarDate(target) };
+  }
+  if (TOMORROW_CUE.test(plain)) {
+    const target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    return sameCalendarDay(target, natural)
+      ? { hour, minute }
+      : { hour, minute, date: formatCalendarDate(target) };
+  }
+  if (TODAY_CUE.test(plain)) {
+    const target = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return sameCalendarDay(target, natural)
+      ? { hour, minute }
+      : { hour, minute, date: formatCalendarDate(target) };
+  }
+
+  // 5) Fallback to LLM-extracted repeat days or date if spoken in an unusual phrasing.
+  const validLlmDays = Array.isArray(llmDays)
+    ? [...new Set(llmDays.filter((d) => Number.isInteger(d) && d >= 1 && d <= 7))].sort((a, b) => a - b)
+    : [];
+  if (validLlmDays.length > 0) return { hour, minute, days: validLlmDays };
+  const cleanLlmDate = typeof llmDate === "string" ? llmDate.trim() : "";
+  if (cleanLlmDate) return { hour, minute, date: cleanLlmDate };
+
+  return { hour, minute };
+}
+
+/** Parses an explicit Hindi/English alarm clock time (e.g. "सुबह 7 बजे", "शाम 6:30", "7:15 AM") into 24-hour { hour, minute }. */
+export function parseAlarmTime(text: string): { hour: number; minute: number } | undefined {
+  const plain = withoutDots(text).normalize("NFC");
+  const isMorning = /सुबह|सवेरे|भोर|\bam\b|\ba\.m\./iu.test(plain);
+  const isEvening = /शाम|संध्या|रात|दोपहर|\bpm\b|\bp\.m\./iu.test(plain);
+  const m = /\b([01]?\d|2[0-3])(?::([0-5]\d))?\s*(?:बजे|am|a\.m\.|pm|p\.m\.)/iu.exec(plain)
+    ?? /(?:सुबह|सवेरे|शाम|रात|दोपहर)\s*(?:के\s*)?([01]?\d|2[0-3])(?::([0-5]\d))?/iu.exec(plain);
+  if (!m) return undefined;
+  let hour = Number(m[1]);
+  const minute = m[2] !== undefined ? Number(m[2]) : 0;
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23 || minute < 0 || minute > 59) return undefined;
+  if (hour <= 12) {
+    if (isEvening && !isMorning) {
+      if (hour < 12) hour += 12;
+    } else if (isMorning && !isEvening) {
+      if (hour === 12) hour = 0;
+    } else if (hour > 0 && hour <= 12 && !/\b(?:[01]\d|2[0-3]):[0-5]\d\b/.test(plain)) {
+      // Bare "7 बजे" without AM/PM or 24h notation is ambiguous (7 AM vs 7 PM) -> let UI or LLM decide.
+      return undefined;
+    }
+  }
+  return { hour, minute };
+}
 /** Explicit cues that the user is asking about a message/SMS or scam/fraud (not a social-media video caption). */
 const SMS_OR_SCAM_CUE = /(?<![\p{L}\p{M}])(?:मैसेज|मेसेज|संदेश|एसएमएस|लिंक|धोखा|फ्रॉड|फर्जी|ठगी|सच|सच्चा|असली|नकली|बैंक|messages?|sms|link|scam|fraud|fake|real|true|bank)(?![\p{L}\p{M}])/iu;
 /** General "read / translate / explain what is on screen" cues on non-messaging apps (captions, blogs, news, webpages). */
@@ -193,7 +425,7 @@ const REFERS_OPEN_APP = /(?<![\p{L}\p{M}])(?:इसपे|इस\s+पर|इस
 const HINDI_CONTENT_QUERY = /हिंदी|हिन्दी|भजन|गाने|गाना|गीत|कविता|कहानी|शायरी|समाचार|आज\s*तक/u;
 
 /** True when [text] explicitly names [app]/[appName] (in English or Hindi transliteration). */
-function mentionsApp(text: string, app: string, appName: string): boolean {
+export function mentionsApp(text: string, app: string, appName: string): boolean {
   if (!app || !appName) return false;
   const normalized = withoutDots(text).normalize("NFC");
   if (normalized.toLowerCase().includes(appName.toLowerCase())) return true;
@@ -337,7 +569,9 @@ export async function understand(
         goal: `Open ${plainOpen.name}.`,
         callOnly: "",
         chatWith: "",
+        dialPerson: "",
         askWhich: [],
+        askWhichApp: [],
         aboutPaper: false,
         setting: "",
         openSetting: "",
@@ -345,6 +579,8 @@ export async function understand(
         targetApp: plainOpen.app,
         targetAppName: plainOpen.name,
         searchQuery: "",
+        fallbackQuery: "",
+        vehicle: "",
         messageText: "",
         playMedia: false,
         openOnly: true,
@@ -365,11 +601,12 @@ export async function understand(
 
   const talk = turns.map((t) => `${t.who === "user" ? "Them" : "Helper"}: ${t.text}`).join("\n");
   const openNow = screen?.appName ? `\nThe app open on the screen right now: ${screen.appName.replace(/[<>]/g, " ").trim()}` : "";
+  const todayNow = `\nCurrent local date & time: ${formatCalendarDate(new Date())}, ${String(new Date().getHours()).padStart(2, "0")}:${String(new Date().getMinutes()).padStart(2, "0")}`;
   const raw = await askTwice(async () => {
     const reply = (await chatJson({
       model: config.stepModel,
       system: SYSTEM,
-      user: `${earlier.length ? goesOnWith(earlier) : ""}Conversation:\n${talk}${openNow}`,
+      user: `${earlier.length ? goesOnWith(earlier) : ""}Conversation:\n${talk}${openNow}${todayNow}`,
       schema: SCHEMA,
       maxTokens: 1000,
       signal,
@@ -436,6 +673,19 @@ export async function understand(
       regexReadScreen ||
       (inBrowserOrNews && DIGITAL_NEWS_TERM.test(plainLastWords) && !NON_READ_ACTION.test(plainLastWords)));
   const searchQuery = typeof raw.search_query === "string" ? cleanMixedSearchQuery(raw.search_query) : "";
+  const rawHindiQuery = typeof raw.hindi_search_query === "string" ? raw.hindi_search_query.replace(/\s+/g, " ").trim() : "";
+  const hasLatin = (s: string) => /[A-Za-z]/.test(s);
+  const hasDevanagari = (s: string) => /[\u0900-\u097F]/.test(s);
+  // Capture at most one Devanagari fallback when searchQuery is English/Latin (e.g. "Nihal" -> fallback "निहाल").
+  const inferredWhoFallback =
+    !rawHindiQuery && searchQuery && hasLatin(searchQuery) && raw.is_about_person && hasDevanagari(raw.who)
+      ? raw.who.trim()
+      : "";
+  const candidateFallback = rawHindiQuery || inferredWhoFallback;
+  const fallbackQuery =
+    candidateFallback && hasDevanagari(candidateFallback) && candidateFallback.toLowerCase() !== searchQuery.toLowerCase()
+      ? candidateFallback
+      : "";
   const asksMessageMeaning =
     wantsReadAnything && (inMessagingScreen || hasSmsOrScamCue || (raw.is_asking_message_meaning === true && !screen?.app));
   const wantsScreenRead = wantsReadAnything && !asksMessageMeaning;
@@ -455,8 +705,31 @@ export async function understand(
       !REFERS_OPEN_APP.test(plainLastWords) &&
       !mentionsApp(lastWords, screen.app, screen.appName),
   );
-  const effectiveAppName = hijackedByOpenApp ? "" : appName;
-  const effectiveMatchedApp = hijackedByOpenApp ? "" : matchedApp;
+  let effectiveAppName = hijackedByOpenApp ? "" : appName;
+  let effectiveMatchedApp = hijackedByOpenApp ? "" : matchedApp;
+  // Cross-app Share routing: "Share X from YouTube (or current video/post) to WhatsApp" MUST open/stay in the SOURCE app
+  // where the Share button lives, never jump to the destination messaging app (WhatsApp) first.
+  const isCrossAppShare = Boolean(isNew && raw.call === "none" && SHARE_CUE.test(plainLastWords) && device);
+  let shareSourceOverride = false;
+  if (isCrossAppShare && (!effectiveMatchedApp || isMessaging(effectiveMatchedApp))) {
+    const namedSource = device!.installedApps.find(
+      ({ app, name }) => !isMessaging(app) && mentionsApp(lastWords, app, name),
+    );
+    const openSource =
+      !namedSource &&
+      screen?.app &&
+      !isMessaging(screen.app) &&
+      !/launcher|home|systemui/i.test(screen.app) &&
+      CURRENT_CONTENT_CUE.test(plainLastWords)
+        ? { app: screen.app, name: screen.appName }
+        : undefined;
+    const source = namedSource ?? openSource;
+    if (source) {
+      effectiveMatchedApp = source.app;
+      effectiveAppName = source.name;
+      shareSourceOverride = true;
+    }
+  }
   // If the user asked to switch apps, search for an account/article, or open a post first ("Instagram पे X खोल के पढ़ो"),
   // navigate autonomously first and read once the target content is open — never hijack into reading the current screen!
   const needsNavigationFirst = Boolean(
@@ -480,12 +753,44 @@ export async function understand(
   // Calls, chats, papers and messages come first for settings. "इस मैसेज में लिखा है स्टोरेज भर गया,
   // सच है?" is about the message: opening the storage would take it away, and with it the fraud check.
   const isNonSetting = raw.call !== "none" || raw.is_about_person || aboutPaper || asksMessageMeaning || readsScreenText || readAfterNavigate;
-  const setting = !isNonSetting && isSettingTopic(raw.setting) ? raw.setting : "";
-  const chatWith = isNew ? saved : "";
+  let setting: SettingTopic | "" = !isNonSetting && isSettingTopic(raw.setting) ? raw.setting : "";
+  // Prevent Sound Settings vs Clock contradiction: if the goal or open Clock screen is about an alarm tone/sound
+  // (not explicitly the incoming phone ringtone), stay in Clock ("alarms") instead of jumping to Phone Sound Settings.
+  const isClockScreen = Boolean(screen?.app && /clock|alarm/i.test(screen.app));
+  const explicitPhoneRingtone = /\bphone\s*ringtone\b|फ़ोन\s+की\s+(?:रिंगटोन|घंटी)|कॉल\s+की\s+(?:रिंगटोन|घंटी)/iu.test(plainLastWords);
+  if (setting === "ringtone" && !explicitPhoneRingtone && (/\b(?:clock|alarm)\b|अलार्म/iu.test(raw.goal) || isClockScreen)) {
+    setting = "alarms";
+  }
+  const rawAlarmHour = typeof raw.alarm_hour === "number" && Number.isInteger(raw.alarm_hour) && raw.alarm_hour >= 0 && raw.alarm_hour <= 23 ? raw.alarm_hour : -1;
+  const rawAlarmMin = typeof raw.alarm_minute === "number" && Number.isInteger(raw.alarm_minute) && raw.alarm_minute >= 0 && raw.alarm_minute <= 59 ? raw.alarm_minute : 0;
+  const baseAlarmTime =
+    setting === "alarms"
+      ? rawAlarmHour >= 0
+        ? { hour: rawAlarmHour, minute: rawAlarmMin }
+        : parseAlarmTime(lastWords)
+      : undefined;
+  const alarmTime = baseAlarmTime ? parseAlarmSchedule(lastWords, baseAlarmTime, new Date(), raw.alarm_days, raw.alarm_date) : undefined;
+  // Calling channel policy:
+  // - Video call OR explicit WhatsApp voice call -> WhatsApp (open_chat for saved family, WhatsApp app otherwise).
+  // - Plain voice call / "normal call" -> Normal Phone Dialer (dial for saved family via ACTION_DIAL, Phone app otherwise).
+  const explicitWhatsAppCall =
+    raw.call === "video" ||
+    (raw.call === "voice" &&
+      (isWhatsApp(effectiveMatchedApp) ||
+        EXPLICIT_WHATSAPP.test(plainLastWords) ||
+        (Boolean(screen?.app) && isWhatsApp(screen!.app) && REFERS_OPEN_APP.test(plainLastWords))));
+  const wantsNormalCall = raw.call === "voice" && !explicitWhatsAppCall;
+  const dialPerson = isNew && saved !== "" && wantsNormalCall ? saved : "";
+  const chatWith = isNew && saved !== "" && !dialPerson && !shareSourceOverride ? saved : "";
   // Allow opening an explicitly named app for non-call tasks, AND allow opening a calling/messaging app
-  // (e.g. WhatsApp) when calling someone not saved in Madad's Family contacts (never Camera/unrelated apps).
+  // (e.g. WhatsApp or Phone dialer) when calling someone not saved in Madad's Family contacts (never Camera/unrelated apps).
+  const dialerFallbackApp =
+    isNew && wantsNormalCall && !dialPerson && !effectiveMatchedApp && device
+      ? matchInstalledApp("Phone", device.installedApps)
+      : "";
   const mayOpenApp =
     !chatWith &&
+    !dialPerson &&
     !aboutPaper &&
     !asksMessageMeaning &&
     !readsScreenText &&
@@ -507,9 +812,31 @@ export async function understand(
     (WEB_BRAND.test(effectiveAppName) || (WEB_SEARCH_CUE.test(plainLastWords) && (searchQuery !== "" || NON_READ_ACTION.test(plainLastWords))));
   const chromeApp = wantsWebInChrome ? matchInstalledApp("Chrome", device!.installedApps) : "";
   const openSetting = initialOpen.openSetting;
-  const openApp = initialOpen.openApp || chromeApp;
-  const targetApp = openApp || (mayOpenApp ? effectiveMatchedApp : "") || (chatWith ? "com.whatsapp" : "") || (screen && !setting && !aboutPaper ? screen.app : "");
-  const targetAppName = device?.installedApps.find(({ app }) => app === targetApp)?.name ?? (chatWith ? "WhatsApp" : screen?.app === targetApp ? screen.appName : "");
+  // When the user asks to book a cab/auto/bike/ride without naming a specific app, route directly if 1 ride app
+  // is installed on this phone, or ask which ride app to use if multiple (e.g. Rapido + Uber) are installed.
+  const latestVehicle = vehicleIn(turns.findLast(({ who, text }) => who === "user" && vehiclesIn(text).length > 0)?.text ?? "");
+  const inRideApp = Boolean(screen?.app && RIDE_APP.test(screen.app));
+  const wantsGenericRide =
+    isNew &&
+    mayOpenApp &&
+    !initialOpen.openSetting &&
+    !initialOpen.openApp &&
+    !chromeApp &&
+    !dialerFallbackApp &&
+    !effectiveMatchedApp &&
+    !inRideApp &&
+    raw.call === "none" &&
+    !raw.is_about_person &&
+    Boolean(device) &&
+    RIDE_BOOK_CUE.test(plainLastWords) &&
+    (latestVehicle !== "" || /\b(?:cab|taxi|auto|ride)\b|गाडी|गाड़ी|कैब|टैक्सी|ऑटो/iu.test(plainLastWords));
+  const installedRideApps = wantsGenericRide ? device!.installedApps.filter(({ app }) => RIDE_APP.test(app)) : [];
+  const rideFallbackApp = installedRideApps.length === 1 ? installedRideApps[0]!.app : "";
+  const askWhichApp = installedRideApps.length > 1 ? installedRideApps.map(({ name }) => name) : [];
+  const openApp = initialOpen.openApp || chromeApp || dialerFallbackApp || rideFallbackApp;
+  const dialerPkg = dialPerson && device ? matchInstalledApp("Phone", device.installedApps) : "";
+  const targetApp = openApp || (mayOpenApp ? effectiveMatchedApp : "") || (chatWith ? "com.whatsapp" : "") || dialerPkg || (screen && !setting && !aboutPaper ? screen.app : "");
+  const targetAppName = device?.installedApps.find(({ app }) => app === targetApp)?.name ?? (chatWith ? "WhatsApp" : dialPerson ? "Phone" : screen?.app === targetApp ? screen.appName : "");
   const rawMessageText = typeof raw.message_text === "string" ? raw.message_text.replace(/\s+/g, " ").trim() : "";
   const isDestructiveOrView = /\b(?:unsend|delete|remove)\b|अनसेंड|डिलीट|मिटा|हटा/iu.test(lastWords) && !/\b(?:send|reply|comment|write)\b|भेज|लिख|बोल/iu.test(lastWords);
   const messageText = isDestructiveOrView ? "" : rawMessageText;
@@ -569,14 +896,20 @@ export async function understand(
     goal,
     callOnly: isCall && !raw.is_group ? who : "",
     chatWith,
+    dialPerson,
     askWhich: isNew && different.length > 1 ? different : [],
+    askWhichApp,
     aboutPaper,
     setting,
+    ...(alarmTime && { alarmTime }),
     openSetting,
     openApp,
     targetApp,
     targetAppName,
     searchQuery,
+    fallbackQuery,
+    // The newest words with a vehicle in them count, also if they name two and so leave it open.
+    vehicle: latestVehicle,
     messageText,
     playMedia,
     openOnly,
@@ -600,6 +933,6 @@ export async function understand(
     say,
     confirmSay,
   };
-  console.log(`  understood: ${request.isNew ? "" : "(same task) "}${request.goal}${request.chatWith ? " [open chat]" : ""}${request.aboutPaper ? " [paper]" : ""}${setting ? ` [${setting}]` : ""}${openSetting || openApp ? ` [open ${openSetting || openApp}]` : ""}${searchQuery ? ` [query: ${searchQuery}]` : ""}${messageText ? ` [msg: ${messageText}]` : ""}${request.asksMessageMeaning ? " [explain sms]" : ""}${request.readsScreenText ? " [read screen]" : ""}${request.readAfterNavigate ? " [nav+read]" : ""}${request.askWhich.length ? " [ask which]" : ""}`);
+  console.log(`  understood: ${request.isNew ? "" : "(same task) "}${request.goal}${request.chatWith ? " [open chat]" : ""}${request.dialPerson ? " [dial]" : ""}${request.aboutPaper ? " [paper]" : ""}${setting ? ` [${setting}]` : ""}${alarmTime ? ` [alarm ${String(alarmTime.hour).padStart(2, "0")}:${String(alarmTime.minute).padStart(2, "0")}${alarmTime.days?.length ? ` days=${alarmTime.days.join(",")}` : ""}${alarmTime.date ? ` date=${alarmTime.date}` : ""}]` : ""}${openSetting || openApp ? ` [open ${openSetting || openApp}]` : ""}${searchQuery ? ` [query: ${searchQuery}]` : ""}${fallbackQuery ? ` [hi-fallback: ${fallbackQuery}]` : ""}${messageText ? ` [msg: ${messageText}]` : ""}${request.asksMessageMeaning ? " [explain sms]" : ""}${request.readsScreenText ? " [read screen]" : ""}${request.readAfterNavigate ? " [nav+read]" : ""}${request.askWhich.length ? " [ask which]" : ""}`);
   return request;
 }

@@ -17,6 +17,16 @@ export const fake = {
   /** The states that Prism got for that. */
   linked: [] as object[],
   /**
+   * What Prism says for the action confirmation gate ("gate" question).
+   * Defaults to irreversible_commit (0.9) so risky buttons ask unless a test sets intermediate/continuation.
+   * A number is an HTTP error.
+   */
+  gate: { choice: "irreversible_commit", probabilities: { irreversible_commit: 0.9, intermediate_step: 0.05, already_confirmed_continuation: 0.03, user_preference_choice: 0.02 } } as
+    | { choice: string; probabilities: Record<string, number> }
+    | number,
+  /** The states that Prism got for action-gate checks. */
+  gated: [] as object[],
+  /**
    * What the model says about words that an app needs, and about where these are in a message. They are asked for beside
    * the other questions, so they are not in `replies`. A number is an HTTP error.
    */
@@ -58,6 +68,12 @@ const server = Bun.serve({
         if (fake.goesOn > 1) return new Response("no", { status: fake.goesOn });
         const probabilities = { goes_on: fake.goesOn, new_wish: 1 - fake.goesOn };
         return Response.json({ answers: { link: { choice: fake.goesOn > 0.5 ? "goes_on" : "new_wish", probabilities } } });
+      }
+      if ("gate" in questions) {
+        fake.gated.push(state);
+        await fake.beforePrism();
+        if (typeof fake.gate === "number") return new Response("no", { status: fake.gate });
+        return Response.json({ answers: { gate: fake.gate } });
       }
       fake.checked.push(state);
       await fake.beforePrism();
@@ -103,6 +119,8 @@ export function resetFake(): void {
   fake.checked = [];
   fake.goesOn = 0;
   fake.linked = [];
+  fake.gate = { choice: "irreversible_commit", probabilities: { irreversible_commit: 0.9, intermediate_step: 0.05, already_confirmed_continuation: 0.03, user_preference_choice: 0.02 } };
+  fake.gated = [];
   fake.errand = {};
   fake.found = {};
   fake.planned = [];

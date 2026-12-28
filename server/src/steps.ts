@@ -1,6 +1,6 @@
 import { config } from "./config.ts";
 import { aboutErrand, type Errand, goalNow, isWritable, mayType } from "./errand.ts";
-import { type Named, whoFits } from "./names.ts";
+import { type Named, whoFits, withoutDots } from "./names.ts";
 import { describeState, describeStateChanges, diagnoseSetting, resolveSettingGuide } from "./playbooks.ts";
 import type { DeviceContext, DeviceState, Label, Screen, SwipeDirection } from "./protocol.ts";
 import { askTwice, BadReply, chatJson } from "./sarvam.ts";
@@ -43,6 +43,10 @@ export interface Decision {
   risky?: boolean;
   /** Short Hindi permission question when `risky` is true. */
   confirmSay?: string;
+  /** Short English observation from the model about screen and next item. */
+  note?: string;
+  /** True for a tap in the middle of the screen, which brings back the hidden buttons of a video call. */
+  showsCallButtons?: boolean;
 }
 
 export interface Question {
@@ -84,6 +88,16 @@ export interface Question {
   readScreenTextIntent?: boolean;
   /** What to search or play inside the app, if known. */
   searchQuery?: string;
+  /** Search queries already tried in this task (never type these again). */
+  triedQueries?: string[];
+  /** Optional single Hindi/Devanagari fallback search term if English returned no results. */
+  fallbackQuery?: string;
+  /** Specific one-time calendar date still to be picked in Clock's "Schedule alarm" UI, if any. */
+  alarmDate?: string;
+  /** Optional extra corrective prompt (e.g. after a UI cycle miss) to force choosing a different element. */
+  extraHint?: string;
+  /** The vehicle that they asked for, for a ride. */
+  vehicle?: Vehicle;
   /** Exact verbatim message text dictated by the user to type/send, if any. */
   messageText?: string;
   /** Compact log of autonomous actions already executed in this task. */
@@ -137,11 +151,17 @@ function appHint(app: string): string {
   if (/youtube\.music/i.test(app)) {
     return "App hint (YouTube Music): Tap the Search magnifying glass icon at the top right, enter the song/artist/playlist and submit, then tap the matching track or Play button. Once the requested song is playing (a Pause button or Now Playing bar for that song), use \"done\". Trust the screenshot.";
   }
+  if (/google\.android\.youtube$/i.test(app)) {
+    return "App hint (YouTube): On the Home screen, tap the Search magnifying-glass icon at the top right, type the query with submit=true, then tap the matching video. While a video is playing, player controls (Settings gear icon for Quality/Speed/Captions, Pause, Fullscreen) auto-hide after a few seconds — tap the video player area near the top of the screen first to reveal the Settings gear icon, then tap Settings -> Quality -> Advanced (or Higher picture quality). NEVER tap 'More actions' (three dots) on recommended videos below the player for playback quality! Once you tap the requested resolution (e.g. 2160p50 / 1080p) and the quality sheet closes back to the video player, the quality change is COMPLETE — return \"done\" immediately (NEVER try to change volume unless they explicitly asked for volume/आवाज़). To share a playing video, tap the 'Share' button directly below the video title/channel row (scroll up slightly if scrolled down). Trust the screenshot.";
+  }
   if (/whatsapp/i.test(app)) {
     return "App hint (WhatsApp): On the Chats screen, tap the person's row if visible, or tap the Search bar / magnifying glass at the top to search their name. Inside an open chat, type into the Message box with submit=false, and mark tapping Send as risky=true so the user confirms first. Trust the screenshot.";
   }
   if (/rapido|uber|olacabs/i.test(app)) {
-    return "App hint (Ride app): BEFORE selecting a vehicle or tapping Book/Confirm, verify the visible drop destination on screen matches the user's requested destination. If an earlier ride's checkout/fare screen for a different destination is still open, press Back (or tap the drop address field) to enter the requested destination first — NEVER tap Book for a stale destination. Once the right destination and vehicle are selected, stop on the final Book button with risky=true and confirm_say naming the destination and fare. Trust the screenshot.";
+    return "App hint (Ride app): BEFORE selecting a vehicle or tapping Book/Confirm, verify the visible drop destination on screen matches the user's requested destination. If an earlier ride's checkout/fare screen for a different destination is still open, press Back (or tap the drop address field) to enter the requested destination first — NEVER tap Book for a stale destination. If the app shows an error popup like 'don't service your drop location' or 'unavailable', DO NOT tap Okay and re-enter the same destination — immediately use kind=\"ask\" to tell the user in Hindi and ask for another location. During checkout after tapping Book, Rapido may show a pickup-pin screen ('Update pickup' / 'Confirm pickup') or a fare confirmation sheet for the same destination & fare — DO NOT press Back on pickup or same-fare sheets (Back cancels checkout); tap Confirm/Update pickup or proceed unless the destination or fare is wrong. Trust the screenshot.";
+  }
+  if (/clock|alarm|deskclock/i.test(app)) {
+    return "App hint (Clock): NEVER tap the alarm time digits (like '09:56' or '5:00 AM') to expand an alarm card — tapping the time opens the Time Picker dialog! To expand a collapsed alarm card and reveal 'Schedule alarm' (calendar icon), tap the Expand / down-arrow button ('Expand alarm' or the chevron icon on the right side of that alarm's card). Once expanded, tap 'Schedule alarm', use the next-month arrow '>' if the target month isn't shown, tap the exact day number, tap 'OK', and tap 'Save' if shown. NEVER return 'done' for a specific-date alarm while the card still says 'Tomorrow' or 'Today'. Trust the screenshot.";
   }
   return "";
 }
@@ -154,14 +174,14 @@ Reply with JSON:${needsCallFields ? `
 - "reaches_right": true only if "call_reaches" is exactly the one person they want to call, and nobody else.
 - "starts_call": true only if the target starts a call immediately when pressed.
 - "who_fits": the names of all items in the list that could be the person they asked for, if choosing between multiple people. Otherwise [].` : ""}
-- "note": in English, under 8 words: screen and next item.
+- "note": in English, under 12 words: screen state (including any error/empty message) and next item.
 - "kind": one of the kinds below.
 - "action": for "step": "tap", "hold", ${aboutSettings ? '"slide", ' : ""}"type", "swipe", "back", "home", or "other". Otherwise "other".
 - "target": 1-based number of the item to tap, hold, ${aboutSettings ? "slide, " : ""}or type into, or 0 for swipe/back/home/non-steps.
 - "write": for "type", the exact text to type into the target input box. Otherwise "".
 - "submit": for "type", true to trigger keyboard search/enter right after typing (use true for search boxes, FALSE for chat message boxes so sending is a separate confirmed step). Otherwise false.
 - "direction": for "swipe": "up" (scroll down to see items below), "down" (scroll up), "left", or "right". ${aboutSettings ? 'For "slide": "right" (more/louder/brighter/bigger) or "left" (less/quieter/darker/smaller). ' : ""}Otherwise "up".${aboutSettings ? '\n- "percent": for "slide", desired integer level 0 to 100 along the slider (100 for full/max, 0 for min, 50 for half, or current +/- 25 for a little more/less; -1 if not sliding or unsure).' : ""}
-- "risky": true if executing this step sends/communicates with someone, books/confirms a ride or order, unsends/deletes/changes data, posts, likes, follows, subscribes, comments, replies, shares, buys, pays, or starts a call. Examples of risky=true: tapping Send on a message/comment, tapping Unsend/Delete, tapping Book Auto / Book Bike / Confirm ride, tapping Voice/Video call, tapping Post/Share/Forward/Block/Report/Buy/Pay/Follow/Like/Subscribe, or tapping an unnamed send/heart/call icon. Examples of risky=false: tapping tabs/menus/DMs, opening a chat to view messages, long-pressing a message to open its menu, tapping Search, typing in a search box, typing a draft in a chat box (without sending), scrolling, going back, playing/pausing/skipping music.
+- "risky": true if executing this step sends/communicates with someone, books/confirms a ride or order, unsends/deletes/changes data, posts, likes, follows, subscribes, comments, replies, shares, buys, pays, or starts a call. Examples of risky=true: tapping Send on a message/comment, tapping Unsend/Delete, tapping Book Auto / Book Bike / Confirm ride, tapping Voice/Video call, tapping Post/Share/Forward/Block/Report/Buy/Pay/Follow/Like/Subscribe, or tapping an unnamed send/heart/call icon. Examples of risky=false: removing a stop or changing the drop before a ride is booked, tapping tabs/menus/DMs, opening a chat to view messages, long-pressing a message to open its menu, tapping Search, typing in a search box, typing a draft in a chat box (without sending), scrolling, going back, playing/pausing/skipping music.
 - "confirm_say": when risky=true, one short polite Hindi question in Devanagari (at most 12 words) asking permission before doing that exact action, naming the person/fare/message if relevant (e.g. "शुभम को 'मैं आ रहा हूँ' भेज दूँ?", "₹59 में नीलम बाग पैलेस के लिए ऑटो बुक कर दूँ?", or "आशु को वीडियो कॉल लगा दूँ?"). Otherwise "".
 - "say": in Hindi (Devanagari script, polite "आप" form). For "step": 2 to 4 words (e.g. "मैसेज खोल रहा हूँ।", "शुभम खोज रहा हूँ।"). For "done": confirm completion ending with "हो गया।". For "ask": one short clarifying question. Empty "" for "wait" and "explain_message".
 
@@ -176,7 +196,8 @@ Kinds:
 ${hasPicture ? WITH_PICTURE : WITHOUT_PICTURE}
 
 How to operate apps:
-- Check <history> so you don't repeat an action that just ran or failed. If an action failed or didn't change the screen, try a different item, scroll, or ask.
+- Check <history> so you don't repeat an action or search query that just ran or failed. If an action failed or didn't change the screen, try a different item, scroll, or ask.
+- CRITICAL ERROR RULE: If the screen shows an error popup, refusal, "don't service your drop location", "unavailable", or "No results" for what you just tried: NEVER dismiss it and retry the exact same input or search query! Immediately use kind="ask" to tell the user clearly in Hindi what the app said and ask what alternative they want. (Only exception: if an English search returned "No results" and a Hindi fallback query is explicitly provided below and has not been tried yet, you may try that Hindi fallback ONCE.)
 - If an App Locker, PIN, Pattern, Password, or Fingerprint screen blocks opening an app, NEVER tap "Use PIN" and NEVER go Home — immediately use "ask" telling the user to unlock the app themselves.
 - NEVER tap an [input] box before typing: if an [input] box (such as "Message..." or a Search [input] box marked "type directly") is ALREADY visible on screen, use action="type" DIRECTLY with its target number — typing automatically focuses and clicks the box. Only tap a Search icon/tab/button when no [input] box is visible yet.
 - If a list has multiple different people matching the requested name (e.g. "Shubham Verma" and "Shubham Jain"), NEVER guess: use "ask" and say both names.
@@ -400,7 +421,7 @@ const SKINS: Record<string, string> = {
 };
 
 /** What the phone says about itself. A ringtone or a phone can have any name, so all of it is cleaned. */
-function aboutDevice({ device, deviceState, initialState, setting = "" }: Question): string {
+function aboutDevice({ device, deviceState, initialState, setting = "", screen, moved }: Question): string {
   const state = deviceState ?? device?.state;
   if (!device && !state) return "";
   const lines: string[] = [];
@@ -409,10 +430,13 @@ function aboutDevice({ device, deviceState, initialState, setting = "" }: Questi
     lines.push(`Phone: ${manufacturer} ${model}, ${SKINS[osSkin] ?? osSkin}, Android ${androidVersion}, language ${locale}`);
     if (device.info.navigation === "gestures") lines.push("They go home and back by swiping from the edge of the screen. This phone has no buttons for that at the bottom, so never mention one.");
   }
-  if (state) lines.push(`Set now: ${describeState(state)}`);
-  const notes = diagnoseSetting(setting, state);
+  // Only expose device settings state (volume, brightness, fontScale, etc.) for settings tasks or Settings/System UI screens
+  // so it never distracts the model on YouTube/Instagram/WhatsApp/Rapido tasks into inventing volume/brightness steps.
+  const showState = Boolean(setting || /settings/i.test(screen.app) || screen.app === SYSTEM_UI || moved);
+  if (state && showState) lines.push(`Set now: ${describeState(state)}`);
+  const notes = showState ? diagnoseSetting(setting, state) : [];
   if (notes.length) lines.push(`About what they asked: ${notes.join(". ")}.`);
-  const changes = describeStateChanges(initialState, state);
+  const changes = showState ? describeStateChanges(initialState, state) : [];
   if (changes.length) lines.push(`Changed since they asked: ${changes.join("; ")}.`);
   else if (setting && initialState && state) lines.push("Changed since they asked: nothing yet.");
   return `<device>\n${lines.map(clean).join("\n")}\n</device>`;
@@ -448,6 +472,17 @@ function settingGuide({ setting = "", device, deviceState }: Question): string {
 const nameAndOthers = ({ name, alsoCalled = [] }: Named) =>
   clean(name) + (alsoCalled.length ? ` (they also say: ${alsoCalled.map(clean).join(", ")})` : "");
 
+/**
+ * Only in autonomous mode, and only where a call may be running. The system prompt for that mode says nothing about
+ * calls, so the model pressed their own small picture again and again to turn the camera around.
+ */
+const ABOUT_CALL = `If a video call is running on this screen:
+- The buttons of the call hide by themselves. If none of them is in the list, use "tap" with "target" 0. That touches the middle of the screen, and they come back.
+- To change between the front and the back camera, tap the button for it. It is usually called "Switch camera", and its icon is a camera with turning arrows. Never tap their own small picture ("You") for that.
+- That button works both ways. If <history> shows that it was just tapped, never tap it again: it is "done".`;
+
+const VEHICLE_NAMES: Record<Vehicle, string> = { car: "a car (cab)", bike: "a bike", auto: "an auto" };
+
 function buildPrompt(question: Question, extra: string): string {
   const { turns, screen, people, opened, stuck, didNotOpen, errand, autonomous, searchQuery, messageText, history } = question;
   const goal = errand && question.goal ? goalNow(errand, question.goal) : question.goal;
@@ -467,7 +502,14 @@ function buildPrompt(question: Question, extra: string): string {
     })
     .map(({ label, i }) => describe(label, i, Boolean(autonomous)))
     .join("\n");
-  const hint = !question.setting ? appHint(screen.app) : "";
+  const hint = !question.setting || question.setting === "alarms" ? appHint(screen.app) : "";
+  const isClockContext = question.setting === "alarms" || /clock|alarm|deskclock/i.test(screen.app);
+  const nowLine = isClockContext
+    ? `Current date & time: ${new Date().toLocaleString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}`
+    : "";
+  const alarmDateLine = question.alarmDate
+    ? `Required one-time alarm date to schedule in Clock: ${clean(question.alarmDate)}. To expand a collapsed alarm card, tap its Expand down-arrow button on the right — NEVER tap the time digits (that opens the time picker). Then tap "Schedule alarm", navigate to the target month if needed, tap the exact day number, tap OK, and tap Save if shown. Do NOT return "done" while the alarm still says "Tomorrow" or "Today"!`
+    : "";
   return [
     `<conversation>\n${talk}\n</conversation>`,
     people.length ? `<family_names>${people.map(nameAndOthers).join(", ")}</family_names>` : "",
@@ -476,9 +518,18 @@ function buildPrompt(question: Question, extra: string): string {
     `The first line at the top of the screen: ${clean(topOf(screen).join(", ")) || "(no text)"}. In an open chat, this is its title.`,
     scrolling(screen),
     screen.screenshot ? "The picture shows the same screen." : "There is no picture this time.",
+    nowLine,
+    alarmDateLine,
     goal ? `What they want now: ${clean(goal)}` : "The last thing they said is what they want now.",
     searchQuery ? `Search/query from their request: "${clean(searchQuery)}"` : "",
+    question.triedQueries?.length
+      ? question.fallbackQuery && !RIDE_APP.test(screen.app)
+        ? `Already tried searching: ${question.triedQueries.map((q) => `"${clean(q)}"`).join(", ")} (do NOT type those again). If results were empty, you may try the single Hindi fallback "${clean(question.fallbackQuery)}" ONCE; otherwise use "ask".`
+        : `Already tried searching: ${question.triedQueries.map((q) => `"${clean(q)}"`).join(", ")}. Do NOT re-type or re-search these — if results were empty or unserviceable, use "ask" to tell the user.`
+      : "",
     messageText ? `Exact message text to type (preserve verbatim): "${clean(messageText)}"` : "",
+    question.vehicle ? `The vehicle they want: ${VEHICLE_NAMES[question.vehicle]}. If the app has chosen another one by itself, tap the right one before anything is booked.` : "",
+    autonomous && mayBeCall(screen) ? ABOUT_CALL : "",
     hint,
     isAboutMessage(question) ? ABOUT_MESSAGE : "",
     question.readScreenTextIntent ? (autonomous ? ABOUT_SCREEN_TEXT_AUTO : ABOUT_SCREEN_TEXT) : "",
@@ -500,13 +551,14 @@ function buildPrompt(question: Question, extra: string): string {
 /**
  * Buttons that send, book, call, post, follow, like, delete, pay, or otherwise take an external/irreversible action.
  * Plain code forces risky=true on these even if the model leaves risky=false.
+ * "Remove stop" only changes the way of a ride that is not booked yet. The phone has the same list, in AppGuard.kt.
  */
 export const RISKY_BUTTON = new RegExp(
-  "^(?:send|भेजें|भेजो|post|पोस्ट|share|शेयर|forward|फ़ॉरवर्ड|comment|कमेंट|टिप्पणी|reply|जवाब|" +
+  "^(?:send|भेजें|भेजो|post|पोस्ट|share\\s+(?:now|post|to\\s+story|publicly)|forward|फ़ॉरवर्ड|comment|कमेंट|टिप्पणी|reply|जवाब|" +
     "follow|फ़ॉलो|unfollow|like|लाइक|subscribe|सब्सक्राइब|submit|सबमिट|" +
-    "book|बुक|confirm|पुष्टि|buy|खरीदें|pay|भुगतान|checkout|order|place order|schedule|" +
-    "unsend|अनसेंड|delete|मिटाएं|मिटाओ|remove|हटाएं|block|ब्लॉक|report|रिपोर्ट|uninstall|log ?out|sign ?out|leave group|exit group|cancel (?:ride|order|booking))" +
-    "(?:\\b|\\s|$)|\\bsend\\s+(?:message|now|photo|video|voice)|\\b(?:book|confirm|request)\\s+(?:auto|bike|cab|ride|car|now|order|pickup)|\\b(?:unsend|delete|remove)\\s+(?:for|chat|message|post)|\\b(?:proceed|continue)\\s+to\\s+pay",
+    "book|बुक|confirm(?!\\s+(?:pickup|pick[- ]up|location|drop|address)\\b)|पुष्टि|buy|खरीदें|pay|भुगतान|checkout|order|place order|schedule(?!\\s+alarm\\b)|" +
+    "unsend|अनसेंड|delete|मिटाएं|मिटाओ|remove(?!\\s+stops?\\b)|हटाएं|block|ब्लॉक|report|रिपोर्ट|uninstall|log ?out|sign ?out|leave group|exit group|cancel (?:ride|order|booking))" +
+    "(?:\\b|\\s|$)|\\bsend\\s+(?:message|now|photo|video|voice)|\\b(?:book|confirm|request)\\s+(?:auto|bike|cab|ride|car|now|order)|\\b(?:unsend|delete|remove)\\s+(?:for|chat|message|post)|\\b(?:proceed|continue)\\s+to\\s+pay",
   "iu",
 );
 
@@ -549,6 +601,13 @@ const HANG_UP = /^(end call|hang up|leave call|कॉल काटें)$/i;
 
 /** True while a call is running or ringing, as far as the screen shows it. */
 export const isInCall = ({ app, labels }: Screen) => /incallui/i.test(app) || labels.some(({ text }) => HANG_UP.test(text.trim()));
+
+/**
+ * True where a call may be running. A video call hides its buttons, and then hardly anything is left on the screen:
+ * neither a box to write in nor a list of chats.
+ */
+export const mayBeCall = (screen: Screen) =>
+  isInCall(screen) || (/whatsapp|telegram|signal/i.test(screen.app) && screen.labels.length <= 8 && screen.labels.every(({ role }) => role !== "input"));
 
 /** What else stands next to a chat's title. */
 const NOT_A_TITLE = /^(back|navigate up|more options|menu|search|close|वापस जाएं|ज़्यादा विकल्प|खोजें)$/i;
@@ -608,10 +667,46 @@ function wholeMessage(item: Label, { labels }: Screen): number {
 const opensLink = (item: Label | undefined, { app }: Screen) =>
   Boolean(item && item.role !== "input" && LINK.test(item.text) && !BROWSER.test(app));
 
-const RIDE_APP = /rapido|uber|olacabs/i;
-const RIDE_BOOK_BUTTON = /\b(?:book|confirm|request)\b|बुक|पुष्टि/iu;
+export const RIDE_APP = /rapido|uber|olacabs/i;
+const RIDE_BOOK_BUTTON = /\b(?:book|confirm(?!\s+(?:pickup|pick[- ]up|location|drop|address)\b)|request)\b|बुक|पुष्टि/iu;
 const RIDE_VEHICLE_ONLY = /^(?:auto|bike|cab|car|moto|mini|sedan|suv|parcel|rickshaw|ऑटो|बाइक|कैब)\b/iu;
 const compact = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+/** "Neelam Bagh" and "Nilambag" are the same place, written differently. Numbers count, because Sector 18 is not Sector 21. */
+export const placeSound = (text: string) =>
+  compact(text)
+    .replace(/ee+/g, "i").replace(/oo+/g, "u").replace(/aa+/g, "a").replace(/w/g, "v")
+    .replace(/([bcdgjkpt])h/g, "$1")
+    .replace(/([a-z])\1+/g, "$1");
+
+export type Vehicle = "car" | "bike" | "auto";
+
+const VEHICLES: [Vehicle, RegExp][] = [
+  ["car", /(?<![\p{L}\p{M}])(?:गाडी|गाडियां|कार|कैब|टैक्सी|cab|car|taxi|gaa?di|sedan|suv)(?![\p{L}\p{M}])/iu],
+  ["bike", /(?<![\p{L}\p{M}])(?:बाइक|मोटरसाइकिल|स्कूटी|bike|scooty|motorcycle|moto)(?![\p{L}\p{M}])/iu],
+  ["auto", /(?<![\p{L}\p{M}])(?:ऑटो|रिक्शा|auto|rickshaw)(?![\p{L}\p{M}])/iu],
+];
+
+/** Every vehicle that these words name. In India "गाड़ी" is a car. */
+export function vehiclesIn(text: string): Vehicle[] {
+  const plain = withoutDots(text).normalize("NFC");
+  return VEHICLES.filter(([, words]) => words.test(plain)).map(([vehicle]) => vehicle);
+}
+
+/** The one vehicle that these words name, or "". With two in it, as in "bike नहीं, गाड़ी", only the model can tell. */
+export function vehicleIn(text: string): Vehicle | "" {
+  const named = vehiclesIn(text);
+  return named.length === 1 ? named[0]! : "";
+}
+
+/** The vehicle on a button that books it, if that is not the one they want. Ride apps choose one by themselves. */
+function otherVehicle({ autonomous, vehicle, screen }: Question, { kind, action, target }: Decision): Vehicle | "" {
+  if (!autonomous || !vehicle || !RIDE_APP.test(screen.app) || kind !== "step" || action !== "tap") return "";
+  const label = screen.labels[target - 1];
+  const text = `${label?.text ?? ""} ${label?.more ?? ""}`;
+  const offered = RIDE_BOOK_BUTTON.test(text) ? vehicleIn(text) : "";
+  return offered === vehicle ? "" : offered;
+}
 
 /**
  * True when an autonomous ride-app step tries to tap a final Book/Confirm button for a requested destination
@@ -627,10 +722,10 @@ function needsDestinationCheck(question: Question, decision: Decision): boolean 
   const dest = (question.searchQuery || question.errand?.words || "").trim();
   if (!dest) return false;
 
-  const destTokens = dest.split(/\s+/).map(compact).filter((token) => token.length >= 2);
-  const fullDest = compact(dest);
+  const destTokens = dest.split(/\s+/).map(placeSound).filter((token) => token.length >= 2);
+  const fullDest = placeSound(dest);
   const matchesDest = (haystack: string) => {
-    const c = compact(haystack);
+    const c = placeSound(haystack);
     if (!c) return false;
     if (fullDest.length >= 3 && c.includes(fullDest)) return true;
     return destTokens.length > 0 && destTokens.every((token) => c.includes(token));
@@ -639,11 +734,40 @@ function needsDestinationCheck(question: Question, decision: Decision): boolean 
   if (question.screen.labels.some(({ text, more = "" }) => matchesDest(`${text} ${more}`))) return false;
   const navigatedDestination = (question.history ?? []).some((entry) => {
     if (entry.startsWith("Typed ") && !entry.includes("failed on device")) return true;
-    const tapped = /^Tapped "(.+)"$/.exec(entry)?.[1];
+    if (entry.includes("failed on device")) return false;
+    const tapped = /^Tapped "([^"]+)"/.exec(entry)?.[1];
     if (!tapped) return false;
     return matchesDest(tapped) || !RIDE_VEHICLE_ONLY.test(tapped.trim());
   });
   return !navigatedDestination;
+}
+
+/** App error, refusal, or empty-search phrases surfaced into <history> and used to trigger reasoning/escalation. */
+const SCREEN_BLOCKER = new RegExp(
+  "don'?t service|not service(?:d|able)|do not service|cannot service|outside .*service area|" +
+    "please select (?:a )?different location|try (?:a )?different location|" +
+    "no results?(?: found)?|no chats? found|no matches? found|couldn'?t find|nothing found|" +
+    "currently unavailable|out of stock|something went wrong|" +
+    "कोई परिणाम नहीं|कोई चैट नहीं मिली|सर्विस में नहीं|उपलब्ध नहीं",
+  "iu",
+);
+
+/** Returns the first visible app error/empty-state text on screen, or "". */
+export function detectScreenBlocker(screen: Screen): string {
+  for (const label of screen.labels) {
+    const combined = [label.text, label.more].filter(Boolean).join(" — ");
+    if (SCREEN_BLOCKER.test(combined)) return clean(combined).slice(0, 120);
+  }
+  return "";
+}
+
+/** Bump reasoning effort from "none" to "low" only on stuck/error/blocker/corrective screens so happy paths stay fast. */
+export function shouldUseReasoning(question: Question): boolean {
+  if (!question.autonomous) return false;
+  if (question.stuck || question.extraHint) return true;
+  if (detectScreenBlocker(question.screen)) return true;
+  const last = question.history?.at(-1) ?? "";
+  return last.includes("failed on device") || last.includes("→ Screen showed:");
 }
 
 export async function decide(question: Question, signal: AbortSignal): Promise<Decision> {
@@ -659,7 +783,23 @@ export async function decide(question: Question, signal: AbortSignal): Promise<D
     action === "back" || action === "home" || LEAVES.test(question.screen.labels[target - 1]?.text ?? "");
   const isWrong = (d: Decision) => d.kind === "step" && ((d.startsCall && !isRight(d)) || (somebodyElse !== "" && !leaves(d)));
   const reached = (d: Decision) => (somebodyElse ? [somebodyElse] : d.callReaches);
-  const decision = await choose(question, somebodyElse && notTheirChat(callOnly!, somebodyElse), signal);
+  const initialExtra = [somebodyElse && notTheirChat(callOnly!, somebodyElse), question.extraHint].filter(Boolean).join("\n\n");
+  let decision = await choose(question, initialExtra, signal);
+  if (
+    question.autonomous &&
+    decision.kind === "step" &&
+    decision.action === "tap" &&
+    decision.target === 0 &&
+    !decision.showsCallButtons &&
+    question.screen.labels.length > 0
+  ) {
+    console.log("  autonomous tap returned target=0, re-asking for a valid numbered item or ask");
+    decision = await choose(
+      question,
+      "STOP: You returned action=\"tap\" with target=0, which cannot tap anything. Choose the exact 1-based number of the visible button from <screen> (or use kind=\"ask\" if no clickable button matches).",
+      signal,
+    );
+  }
   if (callOnly && isWrong(decision)) {
     // The one mistake that must not happen: the whole family, or a stranger, gets a call.
     console.log(`  that could call ${reached(decision).join(" + ") || "somebody unknown"}, so choosing again`);
@@ -671,15 +811,21 @@ export async function decide(question: Question, signal: AbortSignal): Promise<D
     const say = "यहाँ से किसी और को भी कॉल लग जाएगा। पहले पीछे जाइए।";
     return { ...second, action: "back", target: backButton(question.screen), startsCall: false, say };
   }
+  const offered = otherVehicle(question, decision);
+  const wrongVehicle = offered && `STOP: That button books ${VEHICLE_NAMES[offered]}, but they asked for ${VEHICLE_NAMES[question.vehicle!]}. Tap the right one in the list of vehicles first. Scroll that list if it is not there. If this place has none, use "ask" and say so.`;
   if (needsDestinationCheck(question, decision)) {
     const dest = clean(question.searchQuery || question.errand?.words || "");
     const targetName = clean(question.screen.labels[decision.target - 1]?.text ?? "Book");
     console.log(`  "${targetName}" chosen before confirming destination "${dest}", verifying`);
     return choose(
       question,
-      `STOP: You chose "${targetName}", but you have NOT entered or selected "${dest}" yet in this task and "${dest}" is not visible in the screen labels. Look carefully at the screenshot: if an old ride screen for a DIFFERENT destination is open (or the visible drop location is not "${dest}"), do NOT tap "${targetName}" — press Back or tap the drop/destination location to change it to "${dest}". Only tap "${targetName}" if the screenshot clearly confirms "${dest}" is already set as the drop destination.`,
+      `STOP: You chose "${targetName}", but you have NOT entered or selected "${dest}" yet in this task and "${dest}" is not visible in the screen labels. Look carefully at the screenshot: if an old ride screen for a DIFFERENT destination is open (or the visible drop location is not "${dest}"), do NOT tap "${targetName}" — press Back or tap the drop/destination location to change it to "${dest}". Only tap "${targetName}" if the screenshot clearly confirms "${dest}" is already set as the drop destination.${wrongVehicle ? `\n${wrongVehicle}` : ""}`,
       signal,
     );
+  }
+  if (wrongVehicle) {
+    console.log(`  that books a ${offered}, but they want a ${question.vehicle}, so choosing again`);
+    return choose(question, wrongVehicle, signal);
   }
   return decision;
 }
@@ -700,7 +846,14 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
   // A voice note in a chat has a slider too, and a call from there must be asked for as always.
   const aboutSettings = Boolean(question.setting) || (!question.callOnly && screen.labels.some(isSlider));
   const holds = autonomous || question.errand?.stage === "copy" || question.errand?.stage === "paste";
-  const writes = autonomous ? screen.labels.some(({ role, canWrite }) => role === "input" || canWrite) : !question.callOnly && screen.labels.some(({ canWrite }) => canWrite);
+  // In autonomous mode, keep "type" enabled whenever an input/search/destination box or text to enter exists,
+  // because Android's writeAutonomous() also handles wrapped/custom search fields (e.g. Rapido Drop Location, X, IG).
+  const hasSearchOrInputLabel = screen.labels.some(
+    (label) => label.role === "input" || label.canWrite || SEARCH_INPUT_TEXT.test(label.text),
+  );
+  const writes = autonomous
+    ? hasSearchOrInputLabel || Boolean(question.searchQuery || question.messageText || question.errand?.words)
+    : !question.callOnly && screen.labels.some(({ canWrite }) => canWrite);
   const needsCallFields = Boolean(question.callOnly) || !autonomous;
   const actions = ACTIONS.filter((action) => (action !== "slide" || aboutSettings) && (action !== "hold" || holds) &&
     (action !== "type" || (autonomous ? writes : !question.errand || mayType(question.errand, screen))));
@@ -713,6 +866,7 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
     image: screen.screenshot,
     schema: schemaFor(kinds, actions, writes, autonomous, needsCallFields, aboutSettings),
     maxTokens: 2000,
+    ...(shouldUseReasoning(question) && { reasoningEffort: "low" }),
     signal,
   });
 
@@ -720,17 +874,40 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
   // A ring around the wrong thing is worse than no ring, so the target must be something it could know.
   const item = screen.labels[decision.target - 1];
   const seen = item && (item.text || item.more || screen.screenshot || isSlider(item));
-  // Defense in depth: in autonomous mode, tapping an already-editable [input] box wastes a full round-trip because
-  // writeAutonomous() focuses and clicks the box itself. Upgrade directly to "type" when the text to enter is known.
-  const lastHistoryFailedType = Boolean(question.history?.at(-1)?.startsWith("Typed ") && question.history.at(-1)?.includes("failed on device"));
-  if (autonomous && decision.kind === "step" && decision.action === "tap" && item?.role === "input" && !lastHistoryFailedType) {
-    if (isChatComposeLabel(item) && question.messageText && isWritable(question.messageText) && !item.text.includes(question.messageText)) {
+  // Defense in depth: in autonomous mode, tapping an already-editable [input] box (or a search/drop wrapper that
+  // the model already tried to type into or just tapped) wastes a round-trip because writeAutonomous() focuses and
+  // clicks the box itself. Upgrade directly to "type" when the text to enter is known.
+  const lastHistory = question.history?.at(-1) ?? "";
+  const lastHistoryFailedType = Boolean(lastHistory.startsWith("Typed ") && lastHistory.includes("failed on device"));
+  const justTappedSameItem = Boolean(
+    item?.text && lastHistory.startsWith(`Tapped "${item.text}"`) && !lastHistory.includes("failed on device"),
+  );
+  const isSearchWrapper = Boolean(item && SEARCH_INPUT_TEXT.test(item.text) && !isChatComposeLabel(item));
+  const isNonRiskyTarget = Boolean(
+    item &&
+      !RISKY_BUTTON.test(item.text.trim()) &&
+      !(item.more && RISKY_BUTTON.test(item.more.trim())) &&
+      !CALL_BUTTON.test(item.text) &&
+      !isUnnamedRiskyIcon(item, screen),
+  );
+  // The model also fills "write" when it presses a suggestion under the box. That one must be pressed, or the words
+  // would only be typed once more. So this is for boxes alone, and never for something that already shows the words.
+  const isBox = Boolean(item && (item.role === "input" || item.canWrite || isSearchWrapper || justTappedSameItem));
+  const shown = placeSound(`${item?.text ?? ""} ${item?.more ?? ""}`);
+  const words = item?.role === "input" || item?.canWrite ? [decision.write ?? ""] : (decision.write ?? "").split(/\s+/).filter((word) => word.length >= 4);
+  const showsWords = words.map(placeSound).some((word) => word !== "" && shown.includes(word));
+  if (autonomous && decision.kind === "step" && decision.action === "tap" && item && !lastHistoryFailedType) {
+    if (decision.write && isWritable(decision.write) && isNonRiskyTarget && isBox && !showsWords) {
+      console.log(`  upgraded tap #${decision.target} with write="${decision.write}" directly to type`);
+      decision.action = "type";
+      decision.submit = !isChatComposeLabel(item);
+    } else if (item.role === "input" && isChatComposeLabel(item) && question.messageText && isWritable(question.messageText) && !item.text.includes(question.messageText)) {
       console.log(`  upgraded tap #${decision.target} on chat input directly to type`);
       decision.action = "type";
       decision.write = question.messageText;
       decision.submit = false;
     } else if (
-      isSearchInputLabel(item) &&
+      (isSearchInputLabel(item) || (isSearchWrapper && justTappedSameItem)) &&
       question.searchQuery &&
       isWritable(question.searchQuery) &&
       !item.text.toLowerCase().includes(question.searchQuery.toLowerCase())
@@ -752,6 +929,10 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
     decision.action === "hold" ||
     (decision.action === "slide" && isSlider(item)) ||
     (autonomous && hasBox && decision.action === "tap");
+  // Only if the model meant it. A number that is dropped below becomes 0 too, and must not press anything.
+  if (autonomous && decision.kind === "step" && decision.action === "tap" && decision.target === 0 && mayBeCall(screen) && !isInCall(screen)) {
+    decision.showsCallButtons = true;
+  }
   if (!seen || !pressable) {
     if (decision.target > 0) console.log(`  dropped target ${decision.target} (seen=${Boolean(seen)}, pressable=${Boolean(pressable)})`);
     decision.target = 0;
@@ -767,6 +948,8 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
     console.log("  blocked submit=true in chat compose box");
     decision.submit = false;
   }
+  // The places to choose from come while typing. Enter would close them, or take one that nobody has looked at.
+  if (RIDE_APP.test(screen.app)) decision.submit = false;
   if (item?.tappable && presses && CALL_BUTTON.test(item.text)) decision.startsCall = true;
   if (autonomous && hasBox && presses && item && CALL_BUTTON.test(item.text)) decision.startsCall = true;
   const riskyLabel = Boolean(
@@ -825,7 +1008,8 @@ function check(raw: Record<string, unknown>, kinds: Kind[], autonomous = false):
   if (!say && kind !== "wait" && kind !== "explain_message" && kind !== "explain_text") {
     throw new BadReply(`Nothing to say in reply: ${JSON.stringify(raw)}`);
   }
-  console.log(`  decided: ${kind} ${action} ${target}${startsCall ? `, calls ${callReaches.join(" + ")}` : ""} (${String(raw.note)})`);
+  const note = typeof raw.note === "string" ? raw.note.trim() : "";
+  console.log(`  decided: ${kind} ${action} ${target}${startsCall ? `, calls ${callReaches.join(" + ")}` : ""} (${note})`);
   const write = typeof raw.write === "string" ? raw.write.replace(/\s+/g, " ").trim() : "";
   const submit = raw.submit === true;
   const direction = DIRECTIONS.find((d) => d === raw.direction);
@@ -837,6 +1021,7 @@ function check(raw: Record<string, unknown>, kinds: Kind[], autonomous = false):
   const confirmSay = typeof raw.confirm_say === "string" ? raw.confirm_say.trim() : "";
   return {
     kind, action, target, callReaches, reachesRight: raw.reaches_right === true, startsCall, say,
+    ...(note && { note }),
     ...(write && { write }),
     ...(submit && { submit }),
     ...(direction && { direction }),

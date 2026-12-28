@@ -1,13 +1,14 @@
 import { whatItGoesOnWith } from "./earlier.ts";
 import { COPY_BUTTON, type Errand, errandFor, findWords, isMessaging, isWritable, mayNeedWords, opensMessagesDirectly, type Plan, planErrand, yesOrNo } from "./errand.ts";
+import { checkActionGate } from "./gate.ts";
 import { type Named, withoutDots } from "./names.ts";
 import { explainPaper, readPaper } from "./paper.ts";
 import type { AutoAction, ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage, SwipeDirection } from "./protocol.ts";
 import { record } from "./recordings.ts";
-import { matchPlainOpenAppUtterance, READ_MORE_CUE, type Request, understand } from "./request.ts";
+import { type AlarmSpec, matchPlainOpenAppUtterance, mentionsApp, READ_MORE_CUE, type Request, understand } from "./request.ts";
 import { synthesize, transcribe } from "./sarvam.ts";
 import { asksWhatItMeans, explainMessage, explainScreenImage, explainScreenText, extractPageText, isBrowserOrNewsApp, wantsLinkOpened } from "./sms.ts";
-import { type Decision, decide, isChatComposeLabel, isInCall, type Question, titlesOf, topOf, type Turn } from "./steps.ts";
+import { type Decision, decide, detectScreenBlocker, isChatComposeLabel, isInCall, placeSound, type Question, RIDE_APP, titlesOf, topOf, type Turn, type Vehicle, vehiclesIn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
 const MAX_TURNS = 24;
@@ -15,8 +16,44 @@ const MAX_TURNS = 24;
 /** Maximum autonomous actions in one task before pausing to ask the user. */
 const MAX_AUTO_STEPS = 12;
 
+/** Number of recent autonomous steps tracked to detect multi-step cycles (e.g. A -> B -> A). */
+const MAX_RECENT_AUTO = 12;
+
 /** Maximum consecutive swipes before stopping to avoid endless chat/list scrolling. */
-const MAX_CONSECUTIVE_SWIPES = 2;
+const MAX_CONSECUTIVE_SWIPES = 3;
+
+/** Maximum consecutive autonomous wait turns before forcing an action or asking the user. */
+const MAX_CONSECUTIVE_WAITS = 3;
+
+const HAS_DEVANAGARI = /\p{Script=Devanagari}/u;
+const HAS_LATIN = /[a-z]/i;
+const SAVE_OR_PERMISSION_BTN = /^(?:save|ok|allow|सेव|अनुमति दें)$/iu;
+
+function formatAlarmTime({ hour, minute }: { hour: number; minute: number }): string {
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+/** Action-scoped key for repeat and multi-step cycle detection (ignores irrelevant schema fields like direction on tap). */
+function autoStepKey(decision: Decision, item: Label | undefined): string {
+  const target = item ? nameOf(item) : 0;
+  if (decision.action === "type") return `type:${target}:${(decision.write ?? "").trim().toLowerCase()}`;
+  if (decision.action === "swipe") return `swipe:${decision.direction ?? "up"}`;
+  if (decision.action === "slide") return `slide:${target}:${decision.direction ?? "right"}:${decision.percent ?? ""}`;
+  return `${decision.action}:${target}`;
+}
+
+function blockerPrompt(blocker: string): string {
+  if (/service|deliver|unavailable|outside|area|उपलब्ध नहीं|सेवा नहीं/iu.test(blocker)) {
+    return "ऐप बता रहा है कि यह लोकेशन अभी उपलब्ध नहीं है। क्या कोई दूसरी जगह बताइए?";
+  }
+  if (/no result|not found|couldn'?t find|no chat|कोई परिणाम नहीं|नहीं मिला/iu.test(blocker)) {
+    return "यह नाम या जगह यहाँ नहीं मिल रही। क्या कोई और नाम या स्पेलिंग बताइए?";
+  }
+  if (blocker) {
+    return "ऐप में रुकावट आ रही है और यह आगे नहीं बढ़ पा रहा। क्या कुछ और आज़माना है?";
+  }
+  return "यह कदम बार-बार वही आ रहा है। कृपया बताइए आगे क्या करना है?";
+}
 
 /** Words indicating the user explicitly asked to scroll or look at older items. */
 const WANTS_SCROLL = /स्क्रॉल|scroll|पुराने|पुरानी|older|earlier|नीचे जाओ|ऊपर जाओ/iu;
@@ -92,13 +129,17 @@ interface Asked {
   opensApp: boolean;
 }
 
-/** First entry action waiting for task-level permission in autonomous mode. */
+/** First entry action for an autonomous task. */
 interface PendingTask {
+  dialPerson: string;
   openChat: string;
   openSetting: string;
   openApp: string;
   openAppName: string;
+  /** True if they named that app themselves during a call. Then it may be opened, although that leaves the call's screen. */
+  evenInCall: boolean;
   playMedia?: { app: string; query: string; appName: string };
+  alarmTime?: AlarmSpec;
 }
 
 /** Risky action bound to the exact app and UI item shown under the orange ring when asking permission. */
@@ -106,6 +147,22 @@ interface PendingRisky {
   decision: Decision;
   app: string;
   item?: Label;
+}
+
+/** In a call these words are about the call itself: "कैमरा उल्टा है", "फ़ोन की आवाज़ कम है". */
+const PART_OF_A_CALL = /camera|dialer|phone|telecom|incallui|contacts/i;
+
+/** "Switch camera", "Switch to back camera". A second press undoes the first. */
+const FLIP_CAMERA = /\b(?:switch|flip|rotate|change)\b.*\bcamera\b|कैमरा\s*(?:बदल|पलट|घुमा)/iu;
+/** With such a word in it, the button has another name after it was pressed. */
+const SAYS_WHICH_CAMERA = /\b(?:back|rear|front)\b/i;
+
+const wordsOf = (text: string) => text.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
+
+/** "आशुतोष" and "आशुतोष चौधरी" can be one person, but "राम" and "रामेश" are not. */
+function mayBeSamePerson(a: string, b: string): boolean {
+  const [short, long] = [new Set(wordsOf(a)), new Set(wordsOf(b))].sort((one, other) => one.size - other.size) as [Set<string>, Set<string>];
+  return short.size > 0 && short.isSubsetOf(long);
 }
 
 /** A step that was spoken, and the screen it was spoken for. */
@@ -226,9 +283,15 @@ export class Session {
   private pendingTask: PendingTask | null = null;
   private pendingRisky: PendingRisky | null = null;
   private searchQuery = "";
+  private fallbackQuery = "";
+  private usedFallbackQuery = false;
+  private triedQueries = new Set<string>();
+  private lastTypedQuery = "";
+  private vehicle: Vehicle | "" = "";
   private messageText = "";
   private asksMessageMeaning = false;
   private readsScreenText = false;
+  private hasReadScreenText = false;
   private readAfterNavigate = false;
   private readDetail: "summary" | "full" = "summary";
   private readQuestion = "";
@@ -238,10 +301,20 @@ export class Session {
   private history: string[] = [];
   private autoSteps = 0;
   private consecutiveSwipes = 0;
+  private swipeReversals = 0;
+  private consecutiveWaits = 0;
   private lastSwipeDir: SwipeDirection | "" = "";
+  private recentEarlier: Earlier[] = [];
   private lastAutoKey = "";
   private lastAutoScreen: Screen | null = null;
   private repeatedAuto = 0;
+  private recentAutoSteps: { key: string; screen: Screen }[] = [];
+  private lastBlocker = "";
+  private approvedCommits: string[] = [];
+  private pendingAlarm: AlarmSpec | null = null;
+  private alarmDate = "";
+  /** True while the phone looks whether the button that turns the camera around has done it. */
+  private awaitsFlip = false;
   private work: AbortController | null = null;
   /** The question being answered, and the replies to it so far. */
   private question: number | undefined;
@@ -286,8 +359,18 @@ export class Session {
         this.latestState = message.deviceState ?? this.latestState;
         if (message.written !== undefined) this.wrote(message.written);
         if (message.acted !== undefined) console.log(`  acted: ${message.acted ? "ok" : "failed"}`);
+        if (message.acted === false && this.lastTypedQuery) {
+          // A transient accessibility typing failure should not permanently burn this search query.
+          this.triedQueries.delete(this.lastTypedQuery);
+        }
+        this.lastTypedQuery = "";
         if (message.acted === false && this.history.length) {
           this.history[this.history.length - 1] += " (failed on device — try another way)";
+        }
+        if (this.pendingAlarm) {
+          const alarm = this.pendingAlarm;
+          this.pendingAlarm = null;
+          if (await this.afterAlarmIntent(alarm, message.screen, message.acted, work.signal)) return;
         }
         await this.look(message.screen, message.why, work.signal);
       }
@@ -326,9 +409,11 @@ export class Session {
     const isFirst = this.turns.length === 0;
     this.remember({ who: "user", text });
     if (answer !== undefined) return this.answered(answer, screen, signal);
+    const refused = this.asked?.kind === "risky" ? this.pendingRisky : null;
     this.asked = null;
     this.pendingTask = null;
     this.pendingRisky = null;
+    this.pendingAlarm = null;
     this.opening = null;
     this.leaving = null;
     this.didNotOpen = false;
@@ -342,14 +427,20 @@ export class Session {
       return this.send({ type: "read_scroll" });
     }
 
+    if (earlier.length) this.recentEarlier = earlier;
     // Skip Prism for self-contained "<App> खोलो" commands so earlier tasks never hijack a fresh app launch.
     const isPlainAppOpen =
       isFirst && !isInCall(screen) && matchPlainOpenAppUtterance(text, this.device?.installedApps ?? []) !== null;
     // Prism takes about 0.1 seconds, and only if they asked for something in the last hour.
+    // On follow-up clarifications (e.g. "वो जिसका गाना अभी बज रहा है"), also include the last 2 recent tasks from the past 5 minutes.
+    const recentForClarification =
+      !isFirst && this.awaitingClarification
+        ? this.recentEarlier.filter(({ secondsAgo, asked }) => secondsAgo <= 300 && yesOrNo(asked) === undefined).slice(-2)
+        : [];
     const before =
       isFirst && !isPlainAppOpen
         ? await whatItGoesOnWith(text, earlier.filter(({ asked }) => yesOrNo(asked) === undefined), signal)
-        : [];
+        : recentForClarification;
     // In a task, the conversation tells the rest. Only the words for the app must not stick to a new wish.
     const keepsErrand = this.errand !== null && !isFirst && (await whatItGoesOnWith(text, [this.soFar(this.errand)], signal)).length > 0;
     // Not left to the model that understands the request: while there is an errand, a message is not checked for fraud.
@@ -358,13 +449,15 @@ export class Session {
     signal.throwIfAborted();
     const plan = await this.planFor(request, before.length > 0 || keepsErrand, before, text, screen, signal);
     signal.throwIfAborted();
-    const { openSetting, openApp } = this.stillToOpen(request, screen);
+    const namesApp = this.namesAnotherApp(text, screen, request.openApp);
+    const { openSetting, openApp } = this.stillToOpen(request, screen, namesApp);
     // If they want something else instead, such as a call, then this is no longer about the paper.
     const stillPaper = this.aboutPaper && (request.aboutPaper || !request.isNew);
     if (stillPaper && ENOUGH.test(withoutDots(text))) return this.say(PAPER_LEFT, { done: true }, signal);
 
     // If Madad just asked a clarifying question (e.g. "which Shubham?") during an already-approved autonomous task,
     // keep the task approval when the user's answer stays in the same app/task instead of asking permission twice.
+    const wasAwaitingClarification = this.awaitingClarification;
     const answersClarification =
       this.autonomous &&
       this.taskApproved &&
@@ -375,17 +468,36 @@ export class Session {
       !request.readsScreenText &&
       (!request.openApp || request.openApp === this.targetApp || request.openApp === screen.app);
     this.awaitingClarification = false;
+    const corrects = refused !== null && this.correctsOnly(request, text, refused, screen);
+    // The task is allowed already. What they refused is asked again anyway, because it is a risky step.
+    const goesOnAllowed = answersClarification || corrects;
+    if (!request.isNew && wasAwaitingClarification) {
+      // User spoke after a cycle-breaker or clarification pause with a continuation utterance -> clear old loop history.
+      this.autoSteps = 0;
+      this.lastAutoKey = "";
+      this.lastAutoScreen = null;
+      this.repeatedAuto = 0;
+      this.recentAutoSteps = [];
+      this.lastBlocker = "";
+    }
 
     if (request.isNew || !this.goal) {
+      const prevSearchQuery = this.searchQuery;
+      const prevCallOnly = this.callOnly;
+      const prevVehicle = this.vehicle;
       this.goal = request.goal;
       this.callOnly = request.callOnly;
-      this.opened = undefined;
+      if (!corrects) this.opened = undefined;
       this.aboutPaper = request.aboutPaper;
       this.badPhotos = 0;
-      this.searchQuery = request.searchQuery || (answersClarification ? this.searchQuery : "");
-      this.messageText = request.messageText || (answersClarification ? this.messageText : "");
+      this.searchQuery = request.searchQuery || (goesOnAllowed ? this.searchQuery : "");
+      this.fallbackQuery = request.fallbackQuery || (goesOnAllowed && !request.searchQuery ? this.fallbackQuery : "");
+      this.alarmDate = request.alarmTime?.date || (goesOnAllowed && !request.alarmTime ? this.alarmDate : "");
+      this.messageText = request.messageText || (goesOnAllowed ? this.messageText : "");
+      this.vehicle = request.vehicle;
       this.asksMessageMeaning = request.asksMessageMeaning;
       this.readsScreenText = request.readsScreenText;
+      this.hasReadScreenText = false;
       this.readAfterNavigate = request.readAfterNavigate;
       if (request.readsScreenText || request.readAfterNavigate) {
         this.readDetail = request.readDetail;
@@ -396,7 +508,7 @@ export class Session {
           this.lastSpokenHindi = "";
         }
       }
-      if (!answersClarification) {
+      if (!goesOnAllowed) {
         this.targetApp = request.targetApp;
         this.openOnly = request.openOnly;
         this.taskOpensMessages = opensMessagesDirectly(text);
@@ -405,12 +517,47 @@ export class Session {
         this.history = [];
         this.autoSteps = 0;
         this.consecutiveSwipes = 0;
+        this.swipeReversals = 0;
+        this.consecutiveWaits = 0;
         this.lastSwipeDir = "";
         this.lastAutoKey = "";
         this.lastAutoScreen = null;
         this.repeatedAuto = 0;
+        this.recentAutoSteps = [];
+        this.lastBlocker = "";
+        this.triedQueries.clear();
+        this.usedFallbackQuery = false;
+        this.lastTypedQuery = "";
+        this.approvedCommits = [];
       } else {
         this.taskWantsScroll = this.taskWantsScroll || WANTS_SCROLL.test(text);
+        // Any user clarification or correction earns a fresh autonomous step budget and clears old loop state.
+        this.autoSteps = 0;
+        this.consecutiveSwipes = 0;
+        this.swipeReversals = 0;
+        this.consecutiveWaits = 0;
+        this.lastSwipeDir = "";
+        this.lastAutoKey = "";
+        this.lastAutoScreen = null;
+        this.repeatedAuto = 0;
+        this.recentAutoSteps = [];
+        this.lastBlocker = "";
+        this.lastTypedQuery = "";
+        if (this.searchQuery.toLowerCase() !== prevSearchQuery.toLowerCase()) {
+          this.triedQueries.clear();
+          this.usedFallbackQuery = false;
+        }
+        if (
+          this.searchQuery.toLowerCase() !== prevSearchQuery.toLowerCase() ||
+          this.callOnly !== prevCallOnly ||
+          this.vehicle !== prevVehicle
+        ) {
+          this.approvedCommits = [];
+        }
+      }
+      if (corrects) {
+        console.log("  only a correction of the last question, so not asking for the task again");
+        this.history.push(`They said no to "${refused.item?.text || "that step"}", and corrected it`);
       }
       // In a call, "the sound is too low" is about the call. The way through the settings would lead out of it.
       const setting = isInCall(screen) ? "" : request.setting;
@@ -428,7 +575,11 @@ export class Session {
     if (request.askWhich.length) {
       return this.say(`${request.askWhich.join(" या ")}, इनमें से कौन?`, { listen: true }, signal);
     }
-    if (!request.say || answersClarification) {
+    if (request.askWhichApp.length) {
+      this.awaitingClarification = true;
+      return this.say(`${request.askWhichApp.slice(0, 3).join(" या ")}, किसमें बुक करूँ?`, { listen: true }, signal);
+    }
+    if (!request.say || goesOnAllowed) {
       const decision = await this.choose(screen, false, false, signal);
       return this.autonomous && this.taskApproved
         ? this.actAutonomous(decision, screen, signal)
@@ -459,7 +610,8 @@ export class Session {
       return this.act(decision, screen, "changed", signal);
     }
 
-    // Autonomous mode: ask permission once before doing anything on the phone (except pure read-only message explanations).
+    // Autonomous mode: start safe navigation and preparation immediately — no upfront task confirmation nag.
+    // Irreversible external/financial/destructive commits are gated at the exact final step via Sarvam Prism + hard rules.
     if (this.autonomous && request.isNew && !request.asksMessageMeaning) {
       const isErrandFind = Boolean(plan && (this.errand?.stage === "find" || this.errand?.stage === "copy") && !request.chatWith);
       if (isErrandFind && !plan!.source) return this.say(WHERE_IS_IT, { listen: true }, signal);
@@ -468,24 +620,27 @@ export class Session {
         request.playMedia && request.searchQuery && isMusicApp(request.targetApp)
           ? { app: request.targetApp, query: request.searchQuery, appName: request.targetAppName || "Music" }
           : undefined;
-      this.pendingTask = {
+      // The plan for the words can know the app although the request itself names none. Without it, the model has to
+      // look for the app on the home screen, and gives up there.
+      const needed =
+        !errandSource && !openApp && !openSetting && !playMedia && !request.chatWith && !request.dialPerson && this.errand?.stage === "use" && this.errand.app !== screen.app
+          ? this.errand
+          : undefined;
+      if (needed) this.targetApp = needed.app;
+      this.taskApproved = true;
+      const entry: PendingTask = {
+        dialPerson: request.dialPerson,
         openChat: request.chatWith,
         openSetting,
-        openApp: errandSource || openApp,
+        openApp: errandSource || openApp || needed?.app || "",
         openAppName: errandSource
           ? this.device?.installedApps.find(({ app }) => app === errandSource)?.name ?? "मैसेज"
-          : request.targetAppName,
+          : needed?.appName || request.targetAppName,
+        evenInCall: namesApp || (needed !== undefined && this.namesAnotherApp(text, screen, needed.app)),
         playMedia,
+        alarmTime: request.setting === "alarms" ? request.alarmTime : undefined,
       };
-      this.asked = {
-        kind: "task",
-        opensApp: Boolean(this.pendingTask.openChat || this.pendingTask.openSetting || this.pendingTask.openApp || playMedia),
-      };
-      const question = request.confirmSay || `${request.say.replace(/[।.?]+$/u, "")} — कर दूँ?`;
-      return this.say(question, {
-        listen: true,
-        offer: { yes: "हाँ, कर दो", write: "", kind: "task", needsScreen: !this.asked.opensApp },
-      }, signal);
+      return this.startAutonomousTask(entry, screen, signal);
     }
 
     // The message with the words comes first, and the app that needs them later.
@@ -503,6 +658,13 @@ export class Session {
       // The phone opens the chat and then sends it, so there is nothing to choose on this screen.
       return this.sayBack(request.say, { open: request.chatWith }, signal);
     }
+    if (request.dialPerson && !isInCall(screen)) {
+      const phoneApp = this.device?.installedApps.find(({ app }) => /dialer|phone|contacts/i.test(app))?.app ?? "";
+      if (phoneApp && phoneApp !== screen.app) {
+        this.leaving = screen;
+        return this.sayBack(request.say, { openApp: phoneApp }, signal);
+      }
+    }
     if (openSetting || openApp) {
       this.leaving = screen;
       return this.sayBack(request.say, { openSetting, openApp }, signal);
@@ -516,7 +678,7 @@ export class Session {
 
   /** What must be written somewhere for this, and what the wish is together with the earlier ones. Null if that is no question. */
   private async planFor(request: Request, goesOn: boolean, before: Earlier[], text: string, screen: Screen, signal: AbortSignal): Promise<Plan | null> {
-    if (!request.isNew || !request.mayBeErrand || isInCall(screen)) return null;
+    if (!request.isNew || !request.mayBeErrand || (isInCall(screen) && !this.namesAnotherApp(text, screen))) return null;
     // In autonomous mode, only plan a cross-app errand when info actually comes from another app (or explicit address/copy/paste).
     if (this.autonomous && !request.needsOtherApp && !mayNeedWords(text)) return null;
     const isNeeded = goesOn || request.openApp !== "" || request.searchQuery !== "" || mayNeedWords(text);
@@ -528,6 +690,107 @@ export class Session {
     const said = this.turns.slice(0, -1); // Without what they said right now.
     const asked = said.filter(({ who }) => who === "user").map(({ text }) => text).join(" ");
     return { secondsAgo: 0, asked, appName, answer: said.findLast(({ who }) => who === "madad")?.text ?? "" };
+  }
+
+  /** Starts an autonomous task's first navigation/shortcut step (or chooses directly on the current screen). */
+  private async startAutonomousTask(pending: PendingTask, screen: Screen, signal: AbortSignal) {
+    if (pending.alarmTime && !isInCall(screen)) {
+      this.pendingAlarm = pending.alarmTime;
+      this.alarmDate = pending.alarmTime.date ?? "";
+      this.leaving = screen;
+      const daysTag = pending.alarmTime.days?.length ? ` (days=${pending.alarmTime.days.join(",")})` : "";
+      const dateTag = pending.alarmTime.date ? ` (schedule date=${pending.alarmTime.date})` : "";
+      this.history.push(`Requested alarm for ${formatAlarmTime(pending.alarmTime)}${daysTag}${dateTag}`);
+      this.autoSteps++;
+      return this.sendAct(
+        "set_alarm",
+        "अलार्म लगा रहा हूँ।",
+        {
+          hour: pending.alarmTime.hour,
+          minute: pending.alarmTime.minute,
+          ...(pending.alarmTime.days?.length && { days: pending.alarmTime.days }),
+        },
+        signal,
+      );
+    }
+    if (pending.playMedia && !isInCall(screen)) {
+      const { app, query, appName } = pending.playMedia;
+      this.leaving = screen;
+      this.history.push(`Launched ${appName} to play "${query}"`);
+      this.autoSteps++;
+      return this.sendAct("play_media", `${appName} पर ${query} चला रहा हूँ।`, { app, text: query }, signal);
+    }
+    if (pending.dialPerson && !isInCall(screen)) {
+      this.leaving = screen;
+      this.history.push(`Opened Phone dialer for ${pending.dialPerson}`);
+      this.autoSteps++;
+      return this.sendAct("dial", `${pending.dialPerson} का नंबर खोल रहा हूँ।`, { app: pending.dialPerson }, signal);
+    }
+    if (pending.openChat && !isInCall(screen)) {
+      this.opening = { name: pending.openChat, before: topOf(screen) };
+      this.history.push(`Opened WhatsApp chat with ${pending.openChat}`);
+      this.autoSteps++;
+      return this.sendAct("open_chat", `${pending.openChat} की चैट खोल रहा हूँ।`, { app: pending.openChat }, signal);
+    }
+    if (pending.openSetting && !isInCall(screen)) {
+      this.leaving = screen;
+      this.history.push(`Opened ${pending.openSetting} settings`);
+      this.autoSteps++;
+      return this.sendAct("open_setting", "सेटिंग्स खोल रहा हूँ।", { app: pending.openSetting }, signal);
+    }
+    if (pending.openApp && pending.openApp !== screen.app && (pending.evenInCall || !isInCall(screen))) {
+      this.leaving = screen;
+      const name = pending.openAppName || "ऐप";
+      this.history.push(`Opened ${name}`);
+      this.autoSteps++;
+      return this.sendAct("open_app", `${name} खोल रहा हूँ।`, { app: pending.openApp, ...(this.openOnly && { openOnly: true }) }, signal);
+    }
+    const decision = await this.choose(screen, false, false, signal);
+    return this.actAutonomous(decision, screen, signal);
+  }
+
+  /**
+   * Handles the screen returned after `set_alarm` intent: fast-paths completion when Clock confirmed a simple
+   * or repeating (`EXTRA_DAYS`) alarm, continues into Clock UI when a specific calendar date still needs to be
+   * picked via "Schedule alarm", or falls back to opening Alarms / Clock UI if the OEM refused the direct intent.
+   */
+  private async afterAlarmIntent(
+    alarm: AlarmSpec,
+    screen: Screen,
+    acted: boolean | undefined,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (acted === true && !isAppLockerScreen(screen)) {
+      // Android ACTION_SET_ALARM has no calendar-date extra; keep going in Clock UI to pick the exact date!
+      if (alarm.date) {
+        console.log(`  alarm time ${formatAlarmTime(alarm)} created; continuing in Clock UI to schedule date "${alarm.date}"`);
+        this.history.push(`Alarm time ${formatAlarmTime(alarm)} is open in Clock; now tap Schedule alarm and pick ${alarm.date}`);
+        return false;
+      }
+      const needsConfirmButton = screen.labels.some(({ text }) => SAVE_OR_PERMISSION_BTN.test(text.trim()));
+      if (!needsConfirmButton) {
+        console.log(`  fast-path done: alarm set for ${formatAlarmTime(alarm)}${alarm.days?.length ? ` (days=${alarm.days.join(",")})` : ""}`);
+        await this.say("अलार्म लग गया है। हो गया।", { done: true }, signal);
+        return true;
+      }
+      return false;
+    }
+    if (acted === false && !isInCall(screen)) {
+      if (this.device?.availableSettings.includes("alarms")) {
+        this.leaving = screen;
+        this.history.push("Direct alarm intent failed, opening Alarms settings");
+        await this.sendAct("open_setting", "अलार्म खोल रहा हूँ।", { app: "alarms" }, signal);
+        return true;
+      }
+      const clockApp = this.device?.installedApps.find(({ app, name }) => /clock|alarm/i.test(app) || /^clock$/i.test(name))?.app ?? "";
+      if (clockApp && clockApp !== screen.app) {
+        this.leaving = screen;
+        this.history.push("Direct alarm intent failed, opening Clock app");
+        await this.sendAct("open_app", "Clock खोल रहा हूँ।", { app: clockApp }, signal);
+        return true;
+      }
+    }
+    return false;
   }
 
   /** They said yes or no to what Madad asked to do itself. */
@@ -542,32 +805,7 @@ export class Session {
       console.log(`  task permission: ${allowed ? "yes" : "no"}`);
       if (!allowed) return this.say(ALL_RIGHT, { done: true }, signal);
       this.taskApproved = true;
-      if (pending?.playMedia && !isInCall(screen)) {
-        const { app, query, appName } = pending.playMedia;
-        this.leaving = screen;
-        this.history.push(`Launched ${appName} to play "${query}"`);
-        this.autoSteps++;
-        return this.sendAct("play_media", `${appName} पर ${query} चला रहा हूँ।`, { app, text: query }, signal);
-      }
-      if (pending?.openChat && !isInCall(screen)) {
-        this.opening = { name: pending.openChat, before: topOf(screen) };
-        this.history.push(`Opened WhatsApp chat with ${pending.openChat}`);
-        this.autoSteps++;
-        return this.sendAct("open_chat", `${pending.openChat} की चैट खोल रहा हूँ।`, { app: pending.openChat }, signal);
-      }
-      if (pending?.openSetting && !isInCall(screen)) {
-        this.leaving = screen;
-        this.history.push(`Opened ${pending.openSetting} settings`);
-        this.autoSteps++;
-        return this.sendAct("open_setting", "सेटिंग्स खोल रहा हूँ।", { app: pending.openSetting }, signal);
-      }
-      if (pending?.openApp && pending.openApp !== screen.app && !isInCall(screen)) {
-        this.leaving = screen;
-        const name = pending.openAppName || "ऐप";
-        this.history.push(`Opened ${name}`);
-        this.autoSteps++;
-        return this.sendAct("open_app", `${name} खोल रहा हूँ।`, { app: pending.openApp, ...(this.openOnly && { openOnly: true }) }, signal);
-      }
+      if (pending) return this.startAutonomousTask(pending, screen, signal);
       const decision = await this.choose(screen, false, false, signal);
       return this.actAutonomous(decision, screen, signal);
     }
@@ -590,6 +828,14 @@ export class Session {
         }
         decision = { ...decision, target: index + 1 };
       }
+      const approvalNote = [
+        pending.decision.confirmSay || "",
+        pending.item?.text ? `button "${pending.item.text}"` : "",
+        screen.appName || screen.app ? `in ${screen.appName || screen.app}` : "",
+      ]
+        .filter(Boolean)
+        .join(" — ");
+      if (approvalNote) this.approvedCommits.push(approvalNote);
       return this.executeDecision(decision, screen, true, signal);
     }
 
@@ -631,11 +877,42 @@ export class Session {
     this.send({ type: "fill", say, audio, target, text });
   }
 
-  /** What the phone should open for this, unless that is on the screen already or would take them out of a call. */
-  private stillToOpen({ setting, openSetting, openApp }: Request, screen: Screen): Pick<Request, "openSetting" | "openApp"> {
-    // "और बड़ा" on the page with the slider must not lead them away from it.
-    const isThere = setting !== "" && setting === this.setting && screen.app === this.settingApp;
-    if (isThere || isInCall(screen) || openApp === screen.app) return { openSetting: "", openApp: "" };
+  /**
+   * True if their own words name [app], or any app when it is left out, that is not the one on the screen. During a call
+   * that is a clear wish to go there, while "आवाज़ कम है" is about the call.
+   */
+  private namesAnotherApp(text: string, screen: Screen, app?: string): boolean {
+    return (this.device?.installedApps ?? []).some((one) =>
+      (app === undefined || one.app === app) && one.app !== screen.app && !PART_OF_A_CALL.test(one.app) && mentionsApp(text, one.app, one.name));
+  }
+
+  /**
+   * True if they only correct the question that they just heard: the other kind of call to the same person, or another
+   * vehicle to the same place. Anything else, such as another place or other words to write, is asked for as always.
+   */
+  private correctsOnly(request: Request, text: string, refused: PendingRisky, screen: Screen): boolean {
+    if (!this.autonomous || !this.taskApproved || !request.isNew || refused.app !== screen.app) return false;
+    if (request.openApp && request.openApp !== screen.app) return false;
+    if (request.chatWith && request.chatWith !== this.opened?.name) return false;
+    if (request.askWhich.length || request.aboutPaper || request.setting || request.playMedia) return false;
+    if (request.asksMessageMeaning || request.readsScreenText || request.readAfterNavigate) return false;
+    if (request.messageText && request.messageText !== this.messageText) return false;
+    if (request.callOnly || this.callOnly) return mayBeSamePerson(request.callOnly, this.callOnly);
+    if (!RIDE_APP.test(screen.app) || !this.searchQuery) return false;
+    return request.searchQuery ? placeSound(request.searchQuery) === placeSound(this.searchQuery) : vehiclesIn(text).length > 0;
+  }
+
+  /**
+   * What the phone should open for this, unless that is on the screen already or would take them out of a call. An app
+   * that they name themselves is opened in a call too, and the call goes on beside it.
+   */
+  private stillToOpen({ setting, openSetting, openApp }: Request, screen: Screen, namesApp: boolean): Pick<Request, "openSetting" | "openApp"> {
+    // "और बड़ा" on the page with the slider must not lead them away from it; same when Clock is already open for alarms.
+    const isThere =
+      (setting !== "" && setting === this.setting && screen.app === this.settingApp) ||
+      (openSetting === "alarms" && /clock|alarm|deskclock/i.test(screen.app));
+    if (isThere || openApp === screen.app) return { openSetting: "", openApp: "" };
+    if (isInCall(screen)) return { openSetting: "", openApp: namesApp ? openApp : "" };
     return { openSetting, openApp };
   }
 
@@ -671,11 +948,31 @@ export class Session {
       this.leaving = null;
     }
     if (isMessaging(screen.app)) this.wasAtMessages = true;
+    // In read-only screen reading mode, user-initiated reading arrives via "pick" or "speak"; ignore passive UI updates
+    // (such as an Instagram video/scroll firing "screen interrupted") so Madad never restarts reading the same post.
+    if (this.hasReadScreenText && this.readsScreenText && !this.readAfterNavigate) {
+      console.log("  ignoring passive screen event during read-only text mode");
+      return this.send({ type: "wait", target: 0 });
+    }
+    // Clear stale clarification flag once the screen progresses on its own so a later task isn't treated as an answer.
+    this.awaitingClarification = false;
     // Plain-code App Locker check: whenever an app asks for PIN/pattern/password/fingerprint, immediately pause cleanly
     // and tell the user to unlock the app and press Madad again — never tap "Use PIN" or loop back to Home.
     if (this.autonomous && this.taskApproved && isAppLockerScreen(screen)) {
       console.log(`  app locker detected (${screen.app}), asking user to unlock and press Madad again`);
       return this.say(APP_LOCKER_SAY, { done: true }, signal);
+    }
+    // Record visible error/blocker messages (e.g. "We don't service your drop location", "No results") into history
+    // so subsequent turns remember the blocker even after a popup is dismissed.
+    const blocker = this.autonomous && this.taskApproved ? detectScreenBlocker(screen) : "";
+    if (blocker) {
+      this.lastBlocker = blocker;
+      const last = this.history.length - 1;
+      if (last >= 0 && !this.history[last]!.includes(blocker)) {
+        this.history[last] += ` → Screen showed: "${blocker}"`;
+      } else if (last < 0) {
+        this.history.push(`Screen showed: "${blocker}"`);
+      }
     }
     // Fast-path pure "open <App>" tasks once the target app is open (skipping an extra ~1.3-2.2s vision call).
     if (
@@ -764,17 +1061,28 @@ export class Session {
     return before && slider && { slider, before };
   }
 
-  private async choose(screen: Screen, mayWait: boolean, stuck: boolean, signal: AbortSignal) {
-    const { turns, people, goal, callOnly, opened, device, initialState, latestState: deviceState, setting, didNotOpen, autonomous, taskApproved, searchQuery, messageText, asksMessageMeaning, readsScreenText, readAfterNavigate, history } = this;
+  private async choose(screen: Screen, mayWait: boolean, stuck: boolean, signal: AbortSignal, extraHint = "") {
+    const {
+      turns, people, goal, callOnly, opened, device, initialState, latestState: deviceState, setting, didNotOpen,
+      autonomous, taskApproved, searchQuery, fallbackQuery, usedFallbackQuery, triedQueries, alarmDate, vehicle, messageText,
+      asksMessageMeaning, readsScreenText, readAfterNavigate, history,
+    } = this;
     const isAutoActive = autonomous && taskApproved;
     const question: Question = {
-      turns: [...turns], screen, people, goal, callOnly, opened, mayWait, stuck,
+      turns: [...turns], screen, people, goal, callOnly, opened,
+      mayWait: mayWait && (!isAutoActive || this.consecutiveWaits < MAX_CONSECUTIVE_WAITS),
+      stuck,
       device, deviceState, initialState, setting, didNotOpen, moved: this.movedSlider(screen),
       ...(this.errand && { errand: { ...this.errand } }),
       ...(isAutoActive && { autonomous: true }),
       explainMessageIntent: asksMessageMeaning,
       readScreenTextIntent: readsScreenText || readAfterNavigate,
       ...(searchQuery && { searchQuery }),
+      ...(triedQueries.size > 0 && { triedQueries: [...triedQueries] }),
+      ...(!usedFallbackQuery && fallbackQuery && { fallbackQuery }),
+      ...(alarmDate && { alarmDate }),
+      ...(extraHint && { extraHint }),
+      ...(vehicle && { vehicle }),
       ...(messageText && { messageText }),
       ...(history.length && { history: [...history] }),
     };
@@ -820,11 +1128,13 @@ export class Session {
         detail: this.readDetail,
         alreadyRead,
       });
+      this.hasReadScreenText = true;
       this.lastSpokenHindi = [this.lastSpokenHindi, say].filter(Boolean).join(" ").slice(-500);
       return this.say(say, { target: 0, pickText: true, readMore: screen.canScrollDown === true }, signal);
     }
     // Scrolled to bottom and every visible paragraph was already read.
     if (mode === "more" && !extracted.text) {
+      this.hasReadScreenText = true;
       return this.say("यहाँ तक सब पढ़ लिया है, नीचे और नया टेक्स्ट नहीं है।", { target: 0, pickText: true, readMore: false }, signal);
     }
     const say = await explainScreenText(extracted.text, question, signal, {
@@ -835,6 +1145,7 @@ export class Session {
     for (const line of extracted.lines) this.readLines.add(line.replace(/\s+/g, " ").trim().toLowerCase());
     this.lastReadExcerpt = extracted.lines.slice(-2).join(" ").slice(0, 300);
     this.lastSpokenHindi = [this.lastSpokenHindi, say].filter(Boolean).join(" ").slice(-500);
+    this.hasReadScreenText = true;
     return this.say(say, { target: 0, pickText: true, readMore: screen.canScrollDown === true }, signal);
   }
 
@@ -842,6 +1153,7 @@ export class Session {
     const label = target > 0 ? screen.labels[target - 1] : undefined;
     const content = label ? `${label.text} ${label.more ?? ""}`.trim() : "";
     if (!label || !content) {
+      this.hasReadScreenText = true;
       return this.say(PICK_TEXT_SAY, { target: 0, pickText: true, openPicker: true }, signal);
     }
     // Run Prism fraud check + OTP warning on messaging apps, explicit scam questions, or links outside browser/news apps.
@@ -853,18 +1165,22 @@ export class Session {
     if (needsFraudCheck) {
       const sender = titlesOf(screen).filter((title) => title !== screen.appName).join(", ");
       const { say, verdict } = await explainMessage(content, sender, signal);
+      this.hasReadScreenText = true;
       return this.say(say, { target, callHome: verdict === "fraud", pickText: true }, signal);
     }
     const say = await explainScreenText(content, question, signal, { scope: "block", detail: this.readDetail });
     this.readLines.add(content.replace(/\s+/g, " ").trim().toLowerCase());
     this.lastReadExcerpt = content.slice(0, 300);
+    this.hasReadScreenText = true;
     return this.say(say, { target, pickText: true, readMore: isBrowserOrNewsApp(screen.app, screen.appName) && screen.canScrollDown === true }, signal);
   }
 
   /** Executes an approved autonomous decision, pausing for confirmation on risky actions or loops. */
-  private async actAutonomous(decision: Decision, screen: Screen, signal: AbortSignal) {
+  private async actAutonomous(decision: Decision, screen: Screen, signal: AbortSignal, retriedCycle = false): Promise<void> {
+    if (decision.kind !== "wait") this.consecutiveWaits = 0;
     switch (decision.kind) {
       case "wait":
+        this.consecutiveWaits++;
         this.stayedQuiet = true;
         return this.send({ type: "wait", target: 0 });
       case "explain_text": {
@@ -876,9 +1192,20 @@ export class Session {
         return this.readPickedOrExplain(decision.target, screen, question, signal);
       }
       case "explain_message": {
-        const { text, more = "" } = screen.labels[decision.target - 1]!;
+        const label = screen.labels[decision.target - 1];
+        const content = label ? `${label.text} ${label.more ?? ""}`.trim() : "";
+        const needsFraudCheck = isMessaging(screen.app) || this.asksMessageMeaning || LINK_IN_TEXT.test(content);
+        if (!needsFraudCheck) {
+          // Never emit bank-SMS / OTP boilerplate on YouTube, Clock, or other non-messaging apps.
+          const question = this.turns.findLast(({ who }) => who === "user")?.text || this.goal;
+          if (content) {
+            const say = await explainScreenText(content, question, signal, { scope: "block", detail: "summary" });
+            return this.say(say, { done: true }, signal);
+          }
+          return this.readWholePage(screen, question, "page", signal);
+        }
         const sender = titlesOf(screen).filter((title) => title !== screen.appName).join(", ");
-        const { say, verdict } = await explainMessage(`${text} ${more}`.trim(), sender, signal);
+        const { say, verdict } = await explainMessage(content, sender, signal);
         return this.say(say, { done: true, callHome: verdict === "fraud" }, signal);
       }
       case "ask":
@@ -891,20 +1218,59 @@ export class Session {
         const item = screen.labels[decision.target - 1];
         const needsTarget =
           decision.action === "tap" || decision.action === "hold" || decision.action === "slide" || decision.action === "type";
-        const actionable = decision.action !== "other" && (!needsTarget || decision.target > 0);
+        const actionable = decision.action !== "other" && (!needsTarget || decision.target > 0 || decision.showsCallButtons === true);
         if (!actionable) {
-          // Never speak the model's "दबा रहा हूँ" status when we aren't actually executing an action.
+          // Never speak the model's "दबा रहा हूँ" / "टाइप कर रहा हूँ" progress status when nothing is actually executed.
+          const soundsLikeProgress = /रहा\s+हूँ|रही\s+हूँ/u.test(decision.say);
           const fallback =
-            decision.action === "other"
+            decision.action === "other" && !soundsLikeProgress
               ? decision.say
               : "यह विकल्प अपने आप नहीं हो पा रहा। आप एक बार देखकर कर दीजिए।";
           return this.say(fallback, { target: decision.target }, signal);
         }
         if (decision.action === "type") {
-          const words = decision.write ?? "";
+          const isComposeBox = Boolean(item && isChatComposeLabel(item));
+          let words = (decision.write ?? "").trim();
           if (!isWritable(words)) {
             console.log("  refusing to type unsafe or empty words autonomously");
             return this.say("मैं यह सुरक्षित रूप से नहीं लिख सकता। कृपया ख़ुद देख लीजिए।", { target: decision.target }, signal);
+          }
+          // Enforce search-language policy in code: English/Latin first, then at most 1 Hindi/Devanagari fallback (non-ride apps).
+          if (!isComposeBox) {
+            const englishFirst =
+              HAS_DEVANAGARI.test(words) &&
+              HAS_LATIN.test(this.searchQuery) &&
+              !HAS_DEVANAGARI.test(this.searchQuery) &&
+              !this.triedQueries.has(this.searchQuery.trim().toLowerCase()) &&
+              isWritable(this.searchQuery);
+            if (englishFirst) {
+              console.log(`  enforcing English-first search: "${this.searchQuery}" instead of "${words}"`);
+              words = this.searchQuery.trim();
+              decision = { ...decision, write: words };
+            }
+            const normalized = words.toLowerCase();
+            if (this.triedQueries.has(normalized)) {
+              const canTryHindiOnce =
+                !this.usedFallbackQuery &&
+                Boolean(this.fallbackQuery) &&
+                isWritable(this.fallbackQuery) &&
+                !this.triedQueries.has(this.fallbackQuery.trim().toLowerCase()) &&
+                !RIDE_APP.test(screen.app);
+              if (canTryHindiOnce) {
+                console.log(`  "${words}" already tried; trying single Hindi fallback "${this.fallbackQuery}"`);
+                words = this.fallbackQuery.trim();
+                decision = { ...decision, write: words };
+                this.usedFallbackQuery = true;
+                this.searchQuery = words;
+              } else {
+                console.log(`  query "${words}" already tried and no fallback left, asking user`);
+                this.awaitingClarification = true;
+                const askText = RIDE_APP.test(screen.app)
+                  ? "यह जगह यहाँ नहीं मिल रही। क्या कोई और नाम या पास की जगह बताइए?"
+                  : "यह नाम यहाँ नहीं मिला। क्या फ़ोन में यह किसी और नाम या स्पेलिंग से सेव है?";
+                return this.say(askText, { listen: true }, signal);
+              }
+            }
           }
         }
         if (decision.action === "swipe") {
@@ -922,8 +1288,11 @@ export class Session {
             (this.lastSwipeDir === "down" && dir === "up") ||
             (this.lastSwipeDir === "left" && dir === "right") ||
             (this.lastSwipeDir === "right" && dir === "left");
-          if (isOpposite || this.consecutiveSwipes >= MAX_CONSECUTIVE_SWIPES) {
-            console.log(`  stopping autonomous swipe loop (consecutive=${this.consecutiveSwipes}, dir=${dir}, last=${this.lastSwipeDir})`);
+          const nextReversals = isOpposite ? this.swipeReversals + 1 : this.swipeReversals;
+          // Allow 1 overshoot reversal (e.g. scrolled past YouTube's Share button and scrolling back up);
+          // stop on true oscillation (up -> down -> up) or MAX_CONSECUTIVE_SWIPES.
+          if (nextReversals >= 2 || this.consecutiveSwipes >= MAX_CONSECUTIVE_SWIPES) {
+            console.log(`  stopping autonomous swipe loop (consecutive=${this.consecutiveSwipes}, reversals=${nextReversals}, dir=${dir}, last=${this.lastSwipeDir})`);
             const say = this.taskOpensMessages
               ? "मैसेज खुल गए हैं। आप ऊपर-नीचे स्क्रॉल करके देख सकते हैं। हो गया।"
               : "मैंने स्क्रॉल कर दिया है। आगे आप देखकर चुन लीजिए।";
@@ -934,7 +1303,20 @@ export class Session {
           console.log("  reached autonomous step limit, handing back to user");
           return this.say("आगे अपने आप नहीं हो पा रहा। आप एक बार देखकर दबा दीजिए।", { target: decision.target }, signal);
         }
-        const key = `${decision.action}:${item ? nameOf(item) : 0}:${decision.write ?? ""}:${decision.direction ?? ""}:${decision.percent ?? ""}`;
+        // The phone can be asked before the button has got its new name. A second press would turn the camera back.
+        const lastHist = this.history.at(-1) ?? "";
+        if (decision.action === "tap" && item && FLIP_CAMERA.test(item.text) && lastHist.startsWith(`Tapped "${item.text}"`) && !lastHist.includes("failed on device")) {
+          if (!SAYS_WHICH_CAMERA.test(item.text)) {
+            console.log("  the camera was just switched, so not pressing that again");
+            return this.say("कैमरा बदल दिया है। हो गया।", { done: true }, signal);
+          }
+          if (!this.awaitsFlip) {
+            console.log("  the camera was just switched, so looking again first");
+            this.awaitsFlip = true;
+            return this.send({ type: "wait", target: 0 });
+          }
+        }
+        const key = autoStepKey(decision, item);
         const sliderMoved = decision.action === "slide" && Boolean(this.lastAutoScreen && otherwise(item, this.lastAutoScreen));
         if (key === this.lastAutoKey && this.lastAutoScreen && sameView(this.lastAutoScreen, screen) && !sliderMoved) {
           if (++this.repeatedAuto >= 2) {
@@ -947,8 +1329,50 @@ export class Session {
           }
         } else {
           this.repeatedAuto = 0;
+          // Multi-step cycle breaker (catches 2-, 3-, 4-step loops like Tap D-Mart -> Tap Okay -> Tap D-Mart).
+          const isCycle = this.recentAutoSteps.some((entry) => {
+            if (entry.key !== key) return false;
+            if (decision.action === "slide") return sameView(entry.screen, screen) && !otherwise(item, entry.screen);
+            if (decision.action === "swipe") return sameView(entry.screen, screen);
+            return samePage(entry.screen, screen);
+          });
+          if (isCycle) {
+            // If there is no app blocker (just a UI exploration miss, e.g. wrong menu or time picker),
+            // give the model ONE reasoned corrective retry to pick a different element before giving up.
+            if (!this.lastBlocker && !retriedCycle) {
+              const triedDesc = item?.text ? `${decision.action} on "${item.text}"` : decision.action;
+              console.log(`  multi-step cycle detected (${key}) with no blocker; retrying once with corrective guidance`);
+              const retryDecision = await this.choose(
+                screen,
+                false,
+                true,
+                signal,
+                `STOP: You already tried ${triedDesc} on this screen and it led back here without achieving the goal (see <history>). Do NOT repeat ${triedDesc}! Look closely at the screenshot and pick a DIFFERENT element on screen (e.g. an expand arrow instead of time digits, the video player area instead of a recommended video's menu, or another button/tab). Only use "ask" if no other valid UI element exists.`,
+              );
+              return this.actAutonomous(retryDecision, screen, signal, true);
+            }
+            console.log(`  multi-step cycle detected (${key}), asking user`);
+            this.awaitingClarification = true;
+            return this.say(blockerPrompt(this.lastBlocker), { listen: true }, signal);
+          }
         }
         if (decision.risky) {
+          const gate = await checkActionGate(
+            {
+              goal: this.goal,
+              screen,
+              item,
+              note: decision.note ?? "",
+              confirmSay: decision.confirmSay ?? "",
+              startsCall: decision.startsCall,
+              approvedSummary: this.approvedCommits.join("; "),
+            },
+            signal,
+          );
+          if (!gate.ask) {
+            console.log(`  gate skipped confirmation (${gate.reason}) for "${item?.text || "item"}"`);
+            return this.executeDecision(decision, screen, false, signal);
+          }
           this.pendingRisky = { decision, app: screen.app, item };
           this.asked = { kind: "risky", opensApp: false };
           const yes = decision.startsCall
@@ -975,26 +1399,53 @@ export class Session {
   private async executeDecision(decision: Decision, screen: Screen, risky: boolean, signal: AbortSignal) {
     const item = screen.labels[decision.target - 1];
     const labelName = item?.text || `item ${decision.target}`;
+    this.awaitsFlip = false;
     const slideDir: SwipeDirection = decision.direction === "left" ? "left" : "right";
     const note =
-      decision.action === "tap" ? `Tapped "${labelName}"`
+      decision.action === "tap" ? (decision.target ? `Tapped "${labelName}"` : "Touched the middle of the screen, so that the buttons of the call come back")
       : decision.action === "hold" ? `Held "${labelName}"`
       : decision.action === "slide" ? `Slid "${labelName}" ${slideDir}${decision.percent !== undefined ? ` to ${decision.percent}%` : ""}`
       : decision.action === "type" ? `Typed "${decision.write}" into "${labelName}"${decision.submit ? " and submitted" : ""}`
       : decision.action === "swipe" ? `Swiped ${decision.direction ?? "up"}`
       : decision.action === "back" ? "Went back"
       : "Went to home screen";
-    this.history.push(note);
+    const briefNote = decision.note ? ` (${decision.note.replace(/\s+/g, " ").trim().slice(0, 90)})` : "";
+    this.history.push(`${note}${briefNote}`);
     this.autoSteps++;
     if (decision.action === "swipe") {
+      const dir = decision.direction ?? "up";
+      const reversed =
+        (this.lastSwipeDir === "up" && dir === "down") ||
+        (this.lastSwipeDir === "down" && dir === "up") ||
+        (this.lastSwipeDir === "left" && dir === "right") ||
+        (this.lastSwipeDir === "right" && dir === "left");
+      if (reversed) this.swipeReversals++;
       this.consecutiveSwipes++;
-      this.lastSwipeDir = decision.direction ?? "up";
+      this.lastSwipeDir = dir;
     } else {
       this.consecutiveSwipes = 0;
+      this.swipeReversals = 0;
       this.lastSwipeDir = "";
     }
-    this.lastAutoKey = `${decision.action}:${item ? nameOf(item) : 0}:${decision.write ?? ""}:${decision.direction ?? ""}:${decision.percent ?? ""}`;
-    this.lastAutoScreen = { ...screen, screenshot: undefined };
+    const stepKey = autoStepKey(decision, item);
+    const snapshot: Screen = { ...screen, screenshot: undefined };
+    this.lastAutoKey = stepKey;
+    this.lastAutoScreen = snapshot;
+    this.recentAutoSteps.push({ key: stepKey, screen: snapshot });
+    if (this.recentAutoSteps.length > MAX_RECENT_AUTO) {
+      this.recentAutoSteps.splice(0, this.recentAutoSteps.length - MAX_RECENT_AUTO);
+    }
+    if (decision.action === "type" && decision.write && !(item && isChatComposeLabel(item))) {
+      const normalized = decision.write.trim().toLowerCase();
+      this.triedQueries.add(normalized);
+      this.lastTypedQuery = normalized;
+      if (this.fallbackQuery && normalized === this.fallbackQuery.trim().toLowerCase()) {
+        this.usedFallbackQuery = true;
+      }
+      this.lastBlocker = "";
+    } else {
+      this.lastTypedQuery = "";
+    }
     return this.sendAct(
       decision.action as AutoAction,
       decision.say,
@@ -1007,6 +1458,7 @@ export class Session {
         ...(risky && { risky: true }),
       },
       signal,
+      item ? `${nameOf(item).slice(0, 40)}, ${item.role}` : "",
     );
   }
 
@@ -1020,10 +1472,15 @@ export class Session {
       app?: string;
       direction?: "up" | "down" | "left" | "right";
       percent?: number;
+      hour?: number;
+      minute?: number;
+      days?: number[];
       risky?: boolean;
       openOnly?: boolean;
     },
     signal: AbortSignal,
+    /** What it is done to, for the log. The numbers alone do not tell afterwards what was pressed. */
+    on = "",
   ) {
     // Only block on TTS for risky confirmations; intermediate and launch acts execute immediately while showing text on the card.
     const speak = more.risky === true;
@@ -1033,7 +1490,7 @@ export class Session {
       this.lastSaidAt = Date.now();
     }
     console.log(
-      `  act: ${action}${more.target ? ` #${more.target}` : ""}${more.app ? ` ${more.app}` : ""}${more.text ? ` "${more.text}"` : ""}${more.submit ? " [submit]" : ""}${more.direction ? ` ${more.direction}` : ""}${more.percent !== undefined ? ` ${more.percent}%` : ""}${more.risky ? " [risky]" : ""}`,
+      `  act: ${action}${more.target ? ` #${more.target}` : ""}${on ? ` (${on})` : ""}${more.app ? ` ${more.app}` : ""}${more.text ? ` "${more.text}"` : ""}${more.submit ? " [submit]" : ""}${more.direction ? ` ${more.direction}` : ""}${more.percent !== undefined ? ` ${more.percent}%` : ""}${more.hour !== undefined && more.minute !== undefined ? ` ${formatAlarmTime({ hour: more.hour, minute: more.minute })}` : ""}${more.days?.length ? ` days=[${more.days.join(",")}]` : ""}${more.risky ? " [risky]" : ""}`,
     );
     this.stayedQuiet = false;
     this.send({ type: "act", say, audio, action, ...more });
@@ -1050,9 +1507,20 @@ export class Session {
         return this.readPickedOrExplain(decision.target, screen, lastUser, signal);
       }
       case "explain_message": {
-        const { text, more = "" } = screen.labels[decision.target - 1]!;
+        const label = screen.labels[decision.target - 1];
+        const content = label ? `${label.text} ${label.more ?? ""}`.trim() : "";
+        const needsFraudCheck = isMessaging(screen.app) || this.asksMessageMeaning || LINK_IN_TEXT.test(content);
+        if (!needsFraudCheck) {
+          // Never emit bank-SMS / OTP boilerplate on YouTube, Clock, or other non-messaging apps.
+          const question = this.turns.findLast(({ who }) => who === "user")?.text || this.goal;
+          if (content) {
+            const say = await explainScreenText(content, question, signal, { scope: "block", detail: "summary" });
+            return this.say(say, { done: true }, signal);
+          }
+          return this.readWholePage(screen, question, "page", signal);
+        }
         const sender = titlesOf(screen).filter((title) => title !== screen.appName).join(", ");
-        const { say, verdict } = await explainMessage(`${text} ${more}`.trim(), sender, signal);
+        const { say, verdict } = await explainMessage(content, sender, signal);
         return this.say(say, { done: true, callHome: verdict === "fraud" }, signal);
       }
       case "ask":
@@ -1159,10 +1627,19 @@ export class Session {
     this.taskWantsScroll = false;
     this.pendingTask = null;
     this.pendingRisky = null;
+    this.pendingAlarm = null;
+    this.alarmDate = "";
     this.searchQuery = "";
+    this.fallbackQuery = "";
+    this.usedFallbackQuery = false;
+    this.triedQueries.clear();
+    this.lastTypedQuery = "";
+    this.vehicle = "";
+    this.awaitsFlip = false;
     this.messageText = "";
     this.asksMessageMeaning = false;
     this.readsScreenText = false;
+    this.hasReadScreenText = false;
     this.readAfterNavigate = false;
     this.readDetail = "summary";
     this.readQuestion = "";
@@ -1172,10 +1649,16 @@ export class Session {
     this.history = [];
     this.autoSteps = 0;
     this.consecutiveSwipes = 0;
+    this.swipeReversals = 0;
+    this.consecutiveWaits = 0;
     this.lastSwipeDir = "";
+    this.recentEarlier = [];
     this.lastAutoKey = "";
     this.lastAutoScreen = null;
     this.repeatedAuto = 0;
+    this.recentAutoSteps = [];
+    this.lastBlocker = "";
+    this.approvedCommits = [];
   }
 
   private remember(turn: Turn) {

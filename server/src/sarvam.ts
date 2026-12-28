@@ -74,10 +74,31 @@ async function send<T>(
 const PHONE_WORDS = [
   "Settings", "Brightness", "Font", "Text size", "Ringtone", "Volume", "Silent", "Wi-Fi", "Hotspot", "Bluetooth",
   "Alarm", "YouTube", "YouTube Music", "YT Music", "Spotify", "Instagram", "Reels", "Playlist", "Camera", "Gallery",
-  "अक्षर", "आवाज़", "घंटी", "रोशनी", "सेटिंग्स",
+  "अक्षर", "आवाज़", "घंटी", "रोशनी", "सेटिंग्स", "अलार्म", "टाइमर",
 ];
 
-/** Speech to text. The REST endpoint takes up to 30 seconds of audio. */
+/**
+ * On noise, such as the sound of a call, the model can make up a sentence out of the words it was given to listen for:
+ * "अक्षर, आवाज़, घंटी, रोशनी, Camera, Gallery, YouTube, ...". They come in any order, with a word of its own among them.
+ * Nobody asks for something like that, and a real request has other words too.
+ */
+export function isKeytermEcho(text: string, keyterms: string[]): boolean {
+  const plain = (words: string) => ` ${words.toLowerCase().normalize("NFC").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim()} `;
+  const said = plain(text);
+  let rest = said;
+  let found = 0;
+  // The longest first, so that "YouTube Music" is not taken for "YouTube".
+  for (const term of keyterms.map(plain).sort((a, b) => b.length - a.length)) {
+    if (term.trim() === "" || !rest.includes(term)) continue;
+    found++;
+    rest = rest.replaceAll(term, "  ");
+  }
+  const letters = (words: string) => words.replace(/\s+/g, "").length;
+  const other = letters(rest) / Math.max(letters(said), 1);
+  return found >= 6 ? other <= 0.25 : found >= 4 && other === 0;
+}
+
+/** Speech to text. The REST endpoint takes up to 30 seconds of audio. Empty if nothing was said. */
 export async function transcribe(wav: Uint8Array<ArrayBuffer>, names: string[], signal: AbortSignal): Promise<string> {
   const form = new FormData();
   form.set("file", new File([wav], "request.wav", { type: "audio/wav" }));
@@ -90,10 +111,16 @@ export async function transcribe(wav: Uint8Array<ArrayBuffer>, names: string[], 
   const plain = (name: string) => name.replace(/[^\p{L}\p{M}\p{N}.'-]+/gu, " ").trim();
   const terms = ["WhatsApp", ...names, ...PHONE_WORDS].map(plain).filter((term) => term && term.length <= 64);
   const keyterms = [...new Map(terms.map((term) => [term.toLowerCase(), term])).values()];
-  form.set("keyterms", JSON.stringify(keyterms.slice(0, 50)));
+  const sent = keyterms.slice(0, 50);
+  form.set("keyterms", JSON.stringify(sent));
 
   const res = await post<{ transcript: string }>(config.sarvam, "/speech-to-text", form, signal);
-  return res.transcript.trim();
+  const transcript = res.transcript.trim();
+  if (isKeytermEcho(transcript, sent)) {
+    console.log(`  only the words to listen for came back, so nothing was said: ${transcript.slice(0, 80)}`);
+    return "";
+  }
+  return transcript;
 }
 
 const TTS_CACHE_MAX = 128;
@@ -185,6 +212,8 @@ interface ChatOptions {
   image?: string;
   schema?: { name: string; schema: object };
   maxTokens: number;
+  /** Optional per-call override (e.g. bump to "low" on stuck/error screens while keeping "none" on happy paths). */
+  reasoningEffort?: string;
   signal: AbortSignal;
 }
 
@@ -209,10 +238,11 @@ export async function chat(o: ChatOptions): Promise<string> {
   };
   // Each model turns reasoning off in its own way. gemma4 only reasons if this field is sent.
   // qwen38-27b puts its JSON in the wrong place unless reasoning is off.
+  const effort = o.reasoningEffort ?? config.reasoningEffort;
   if (o.model.startsWith("qwen")) {
     body.reasoning_effort = "none";
   } else if (!o.model.startsWith("gemma")) {
-    body.reasoning_effort = config.reasoningEffort === "null" ? null : config.reasoningEffort;
+    body.reasoning_effort = effort === "null" ? null : effort;
   }
   if (o.schema) {
     body.response_format = { type: "json_schema", json_schema: { ...o.schema, strict: true } };

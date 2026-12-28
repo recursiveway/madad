@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { opensMessagesDirectly } from "./errand.ts";
+import { opensMessagesDirectly, yesOrNo } from "./errand.ts";
 import { fake, request, resetFake, step } from "./fake-sarvam.ts";
 import type { ClientMessage, DeviceContext, Earlier, Label, Screen, ServerMessage } from "./protocol.ts";
-import { cleanMixedSearchQuery, isPureOpenAppRequest, matchPlainOpenAppUtterance } from "./request.ts";
+import { cleanMixedSearchQuery, isPureOpenAppRequest, matchPlainOpenAppUtterance, parseAlarmSchedule, parseAlarmTime, understand } from "./request.ts";
+import { isKeytermEcho } from "./sarvam.ts";
 import { isAppLockerScreen, isFillerNoise, Session } from "./session.ts";
 import { asksAboutMessage, extractPageText, isBrowserOrNewsApp } from "./sms.ts";
+import { placeSound, RISKY_BUTTON, vehicleIn } from "./steps.ts";
 
 type Speak = Extract<ClientMessage, { type: "speak" }>;
 type Of<T extends ServerMessage["type"]> = Extract<ServerMessage, { type: T }>;
@@ -96,19 +98,10 @@ describe("Instagram messages regression (exact failure cases from server log)", 
     // Understand received the open screen app ("Instagram"), and planErrand never ran.
     expect(fake.asked[0]).toContain("The app open on the screen right now: Instagram");
     expect(fake.planned).toEqual([]);
-    // Must ask permission first, and NEVER open Messages or ask "WhatsApp में या मैसेज में?".
-    expect(all("act")).toEqual([]);
+    // Starts safe navigation immediately (no upfront task confirmation nag, and never hijacks to Messages).
     expect(all("understood")).toEqual([]);
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं Instagram में शुभम के मैसेज खोल दूँ?",
-      listen: true,
-      offer: { yes: "हाँ, कर दो", kind: "task" },
-    });
-
-    // User approves -> autonomously taps Messages icon -> taps Shubham -> done.
-    await session.handle(permit(true, IG_HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
+
     await session.handle(screenMsg(IG_INBOX, true));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
     expect(fake.asked.at(-1)).toContain("Tapped");
@@ -131,16 +124,6 @@ describe("Instagram messages regression (exact failure cases from server log)", 
 
     await session.handle(speak({ screen: SMS_LIST, earlier: [OPENED_IG] }));
     expect(fake.planned).toEqual([]);
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं Instagram खोलकर शुभम के मैसेज खोल दूँ?",
-      offer: { kind: "task" },
-    });
-
-    // User says "हाँ" by voice!
-    fake.heard = "हाँ";
-    await session.handle(speak({ screen: SMS_LIST }));
-    expect(all("heard").at(-1)).toMatchObject({ allows: true });
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: INSTAGRAM });
   });
 
@@ -165,7 +148,7 @@ describe("Instagram messages regression (exact failure cases from server log)", 
 });
 
 describe("Spotify and YouTube Music autonomous playback", () => {
-  test("asks first, then triggers play_media on Spotify", async () => {
+  test("triggers play_media directly on Spotify without upfront permission nag", async () => {
     fake.heard = "Spotify पे Kesariya गाना चलाओ";
     fake.replies = [
       appWish({
@@ -176,10 +159,6 @@ describe("Spotify and YouTube Music autonomous playback", () => {
     ];
 
     await session.handle(speak());
-    expect(all("act")).toEqual([]);
-    expect(sent.at(-1)).toMatchObject({ type: "say", say: "मैं Spotify पर Kesariya चला दूँ?", offer: { kind: "task" } });
-
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "play_media", app: SPOTIFY, text: "Kesariya" });
 
     await session.handle(screenMsg(page(SPOTIFY, "Spotify", label("Kesariya", 700), label("Pause", 850)), true));
@@ -196,19 +175,17 @@ describe("Spotify and YouTube Music autonomous playback", () => {
     ];
 
     await session.handle(speak());
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "play_media", app: YT_MUSIC, text: "Arijit Singh" });
   });
 });
 
-describe("Ask-first and risky-action confirmation gates", () => {
-  test("declining task confirmation (button or voice) performs zero actions", async () => {
+describe("Risky-action confirmation gates", () => {
+  test("safe app launches execute immediately without upfront task confirmation", async () => {
     fake.heard = "Spotify खोलो";
-    fake.replies = [appWish({ goal: "Open Spotify", app_name: "Spotify", confirm_say: "मैं Spotify खोल दूँ?" })];
+    fake.replies = [];
     await session.handle(speak());
-    await session.handle(permit(false, HOME));
-    expect(all("act")).toEqual([]);
-    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "ठीक है, रहने देते हैं।" });
+    expect(all("say")).toEqual([]);
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: SPOTIFY, openOnly: true });
   });
 
   test("WhatsApp message: auto-types draft, then forces a fresh risky confirmation on Send (even if model marks risky=false)", async () => {
@@ -231,7 +208,6 @@ describe("Ask-first and risky-action confirmation gates", () => {
     ];
 
     await session.handle(speak({ openable: [] }));
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: WHATSAPP });
 
     await session.handle(screenMsg(WA_CHAT, true));
@@ -263,7 +239,6 @@ describe("Ask-first and risky-action confirmation gates", () => {
       step({ action: "tap", target: 2, risky: true, confirm_say: "शुभम को यह मैसेज भेज दूँ?" }),
     ];
     await session.handle(speak({ screen: WA_CHAT, openable: [] }));
-    await session.handle(permit(true, WA_CHAT));
     expect(sent.at(-1)).toMatchObject({ type: "say", say: "शुभम को यह मैसेज भेज दूँ?", offer: { kind: "risky" } });
     await session.handle(permit(false, WA_CHAT));
     expect(all("act")).toEqual([]);
@@ -279,7 +254,6 @@ describe("Ask-first and risky-action confirmation gates", () => {
       step({ action: "tap", target: 2, say: "Messages खोल रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: IG_HOME }));
-    await session.handle(permit(true, IG_HOME));
     expect(all("act")).toHaveLength(1);
     await session.handle(screenMsg(IG_HOME, false));
     expect(fake.asked.at(-1)).toContain("failed on device");
@@ -298,7 +272,6 @@ describe("Ask-first and risky-action confirmation gates", () => {
       step({ action: "tap", target: 1, say: "लिंक खोल रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: LINK_CHAT }));
-    await session.handle(permit(true, LINK_CHAT));
     expect(all("act")).toEqual([]);
     expect(sent.at(-1)).toMatchObject({ type: "say", done: true, callHome: true });
 
@@ -312,7 +285,6 @@ describe("Ask-first and risky-action confirmation gates", () => {
       step({ action: "type", target: 1, write: "OTP 482913", say: "लिख रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: IG_INBOX }));
-    await session.handle(permit(true, IG_INBOX));
     expect(all("act")).toEqual([]);
     expect(sent.at(-1)).toMatchObject({ type: "say", say: expect.stringContaining("सुरक्षित") });
   });
@@ -342,7 +314,6 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
       step({ action: "tap", target: 2, risky: true, confirm_say: "शुभम को यह मैसेज भेज दूँ?" }),
     ];
     await session.handle(speak({ screen: BEFORE, openable: [] }));
-    await session.handle(permit(true, BEFORE));
     expect(sent.at(-1)).toMatchObject({ type: "say", target: 2, offer: { kind: "risky" } });
 
     // Screen changed so item 2 is now "Delete chat" -> MUST refuse and emit zero acts!
@@ -360,7 +331,6 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
       step({ action: "tap", target: 2, risky: true, confirm_say: "भेज दूँ?" }),
     ];
     await session.handle(speak({ screen: BEFORE, openable: [] }));
-    await session.handle(permit(true, BEFORE));
     // Send shifted from index 2 to index 3 -> must tap index 3!
     await session.handle(permit(true, SHIFTED));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3, risky: true });
@@ -374,7 +344,6 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
       step({ action: "tap", target: 2, risky: true, confirm_say: "भेज दूँ?" }),
     ];
     await session.handle(speak({ screen: BEFORE, openable: [] }));
-    await session.handle(permit(true, BEFORE));
     await session.handle(permit(true, IG_HOME));
     expect(all("act")).toEqual([]);
   });
@@ -391,7 +360,6 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
       step({ action: "tap", target: 2, risky: false, say: "ऑटो बुक कर रहा हूँ।" }),
     ];
     await session.handle(speak({ device, screen: RAPIDO_RIDE }));
-    await session.handle(permit(true, RAPIDO_RIDE));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 1 });
 
     await session.handle(screenMsg(RAPIDO_RIDE, true));
@@ -414,7 +382,6 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
       step({ action: "tap", target: 2, risky: false, say: "भेज रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: UNNAMED_SEND }));
-    await session.handle(permit(true, UNNAMED_SEND));
     expect(all("act")).toEqual([]);
     expect(sent.at(-1)).toMatchObject({ type: "say", target: 2, offer: { kind: "risky" } });
   });
@@ -426,7 +393,6 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
       step({ action: "type", target: 2, write: "आ रहा हूँ", submit: true, risky: false, say: "लिख रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: WA_CHAT, openable: [] }));
-    await session.handle(permit(true, WA_CHAT));
     const act = all("act").at(-1)!;
     expect(act).toMatchObject({ action: "type", target: 2, text: "आ रहा हूँ" });
     expect(act.submit).toBeUndefined();
@@ -439,11 +405,10 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
       step({ action: "swipe", target: 0, direction: "down", say: "पुराने मैसेज देख रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: IG_CHAT }));
-    await session.handle(permit(true, IG_CHAT));
     expect(all("act")).toEqual([]);
     expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: expect.stringContaining("मैसेज खुल गए हैं") });
 
-    // Non-chat screen: reversing swipe direction stops the loop.
+    // Non-chat screen: allows 1 overshoot reversal (up -> down), stops on true oscillation (up -> down -> up).
     resetFake();
     sent = [];
     session = new Session((m) => sent.push(m));
@@ -452,16 +417,18 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
       appWish({ goal: "Browse posts on Instagram", app_name: "Instagram", confirm_say: "खोल दूँ?" }),
       step({ action: "swipe", target: 0, direction: "up", say: "नीचे स्क्रॉल कर रहा हूँ।" }),
       step({ action: "swipe", target: 0, direction: "down", say: "ऊपर स्क्रॉल कर रहा हूँ।" }),
+      step({ action: "swipe", target: 0, direction: "up", say: "नीचे स्क्रॉल कर रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: IG_HOME }));
-    await session.handle(permit(true, IG_HOME));
     expect(all("act")).toHaveLength(1);
     await session.handle(screenMsg(IG_HOME, true));
-    expect(all("act")).toHaveLength(1);
+    expect(all("act")).toHaveLength(2); // Single overshoot recovery allowed!
+    await session.handle(screenMsg(IG_HOME, true));
+    expect(all("act")).toHaveLength(2); // Oscillation (up -> down -> up) stopped!
     expect(sent.at(-1)).toMatchObject({ type: "say", done: true });
   });
 
-  test("does not re-ask task permission after the user answers Madad's own clarifying question", async () => {
+  test("continues seamlessly after the user answers Madad's own clarifying question", async () => {
     fake.heard = "Instagram पे शुभम के मैसेज खोलो";
     fake.replies = [
       appWish({ goal: "Open Shubham's messages on Instagram", app_name: "Instagram", confirm_say: "खोल दूँ?" }),
@@ -470,13 +437,12 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
       step({ action: "tap", target: 2, say: "पहला शुभम खोल रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: IG_INBOX }));
-    await session.handle(permit(true, IG_INBOX));
     expect(sent.at(-1)).toMatchObject({ type: "say", listen: true, say: "कई शुभम मिले हैं, कौन सा शुभम है?" });
 
-    // User answers clarification -> immediately taps Shubham without asking task permission a 2nd time!
+    // User answers clarification -> immediately taps Shubham!
     fake.heard = "पहला वाला शुभम अमरेलिया";
     await session.handle(speak({ screen: IG_INBOX }));
-    expect(all("say").filter(({ offer }) => offer?.kind === "task")).toHaveLength(1);
+    expect(all("say").filter(({ offer }) => offer?.kind === "task")).toHaveLength(0);
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
   });
 
@@ -531,11 +497,7 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
     ];
 
     await session.handle(speak({ screen: PROFILE }));
-    // Must ask autonomous task permission instead of dropping into guide-only mode!
-    expect(sent.at(-1)).toMatchObject({ type: "say", offer: { kind: "task" } });
-
-    await session.handle(permit(true, PROFILE));
-    // Intermediate tap executes autonomously without blocking on TTS synthesis (audio: "").
+    // Intermediate tap executes autonomously immediately without blocking on TTS synthesis (audio: "").
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2, audio: "" });
 
     await session.handle(screenMsg(CHAT, true));
@@ -576,10 +538,7 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
     ];
 
     await session.handle(speak({ screen: SENT_CHAT }));
-    expect(sent.at(-1)).toMatchObject({ type: "say", offer: { kind: "task" } });
-
-    await session.handle(permit(true, SENT_CHAT));
-    // Must execute hold #2, NOT hijack into explain_message / fraud check!
+    // Must execute hold #2 directly, NOT hijack into explain_message / fraud check!
     expect(fake.checked).toEqual([]);
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "hold", target: 2 });
 
@@ -595,19 +554,12 @@ describe("P0/P1 safety & reliability fixes from live test and review", () => {
 });
 
 describe("Speed & latency optimizations", () => {
-  test("pure 'open <App>' skips both understand() and post-open vision LLM calls, asks cleanly, and sets needsScreen=false / openOnly=true", async () => {
+  test("pure 'open <App>' skips both understand() and post-open vision LLM calls and opens immediately with openOnly=true", async () => {
     fake.heard = "Instagram खोलो।";
     fake.replies = []; // Zero LLM calls needed!
 
     await session.handle(speak({ screen: HOME }));
     expect(fake.asked).toHaveLength(0);
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं Instagram खोल दूँ?",
-      offer: { kind: "task", needsScreen: false },
-    });
-
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({
       type: "act",
       action: "open_app",
@@ -640,7 +592,6 @@ describe("Speed & latency optimizations", () => {
     fake.replies = []; // Zero LLM calls!
 
     await session.handle(speak({ screen: HOME }));
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: WHATSAPP, openOnly: true });
     await session.handle(screenMsg(LOCKER, true));
     expect(fake.asked).toHaveLength(0);
@@ -702,7 +653,6 @@ describe("Speed & latency optimizations", () => {
       step({ action: "tap", target: 1, risky: false, say: "प्रोफ़ाइल खोल रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: HOME }));
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: INSTAGRAM });
     expect((sent.at(-1) as Of<"act">).openOnly).toBeUndefined();
 
@@ -725,7 +675,6 @@ describe("Speed & latency optimizations", () => {
       step({ action: "tap", target: 4, risky: false, say: "मैसेज बॉक्स खोल रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: IG_CHAT }));
-    await session.handle(permit(true, IG_CHAT));
     const chatAct = all("act").at(-1)!;
     expect(chatAct).toMatchObject({ action: "type", target: 4, text: "मैं आ रहा हूँ" });
     expect(chatAct.submit).toBeUndefined();
@@ -745,7 +694,6 @@ describe("Speed & latency optimizations", () => {
       step({ action: "tap", target: 1, risky: false, say: "सर्च बॉक्स दबा रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: IG_INBOX }));
-    await session.handle(permit(true, IG_INBOX));
     expect(all("act").at(-1)).toMatchObject({ action: "type", target: 1, text: "Sarvam AI", submit: true });
     // Autonomous prompt labels [input] as "type directly" so the model avoids tapping first.
     expect(fake.asked.at(-1)).toContain("[input, top centre, type directly] Search");
@@ -774,13 +722,6 @@ describe("Speed & latency optimizations", () => {
     await session.handle(speak({ screen: HOME, earlier: [PREV_DM] }));
     expect(fake.linked).toEqual([]);
     expect(fake.asked).toEqual([]);
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं Instagram खोल दूँ?",
-      offer: { kind: "task", needsScreen: false },
-    });
-
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: INSTAGRAM, openOnly: true });
     await session.handle(screenMsg(IG_HOME, true));
     expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "Instagram खुल गया है। हो गया।" });
@@ -805,7 +746,6 @@ describe("Speed & latency optimizations", () => {
     ];
 
     await session.handle(speak({ screen: HOME }));
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_setting", app: "display" });
 
     await session.handle(screenMsg(SLIDER_46, true));
@@ -832,7 +772,6 @@ describe("Speed & latency optimizations", () => {
       step({ action: "slide", target: 1, direction: "right", percent: 100, say: "ब्राइटनेस बढ़ा रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: HOME }));
-    await session.handle(permit(true, HOME));
     await session.handle(screenMsg(SLIDER_46, true));
     await session.handle(screenMsg(SLIDER_46, false));
     await session.handle(screenMsg(SLIDER_46, false));
@@ -926,7 +865,7 @@ describe("Speed & latency optimizations", () => {
     });
   });
 
-  test("unsaved-contact WhatsApp call opens WhatsApp directly after task permission", async () => {
+  test("unsaved-contact explicit WhatsApp call opens WhatsApp directly", async () => {
     fake.heard = "WhatsApp पे स्वरूप को call करो।";
     fake.replies = [
       appWish({
@@ -940,18 +879,10 @@ describe("Speed & latency optimizations", () => {
     ];
 
     await session.handle(speak({ screen: HOME, names: ["Shubham"], openable: ["Shubham"] }));
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं WhatsApp पर स्वरूप को कॉल करूँ?",
-      offer: { kind: "task", needsScreen: false },
-    });
-
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: WHATSAPP });
   });
 
   test("fallback confirmSay uses searchQuery instead of vague 'यह कर दूँ?'", async () => {
-    fake.heard = "YouTube पे Sarvam AI search करो।";
     fake.replies = [
       appWish({
         goal: "Search Sarvam AI on YouTube",
@@ -961,13 +892,15 @@ describe("Speed & latency optimizations", () => {
         confirm_say: "",
       }),
     ];
-
-    await session.handle(speak({ screen: HOME }));
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं YouTube पर Sarvam AI खोज दूँ?",
-      offer: { kind: "task", needsScreen: false },
-    });
+    const req = await understand(
+      [{ who: "user", text: "YouTube पे Sarvam AI search करो।" }],
+      [],
+      new AbortController().signal,
+      DEVICE,
+      [],
+      HOME,
+    );
+    expect(req.confirmSay).toBe("मैं YouTube पर Sarvam AI खोज दूँ?");
   });
 
   test("English blog/newspaper reading in Chrome reads whole visible article, skips bank-SMS/OTP on URLs, never opens Paper camera, and scrolls with 'आगे पढ़ो'", async () => {
@@ -1146,16 +1079,8 @@ describe("Speed & latency optimizations", () => {
     ];
 
     await session.handle(speak({ screen: BBC_CHROME }));
-    // Must NOT hijack into reading BBC Chrome! Must ask permission to open Instagram first.
+    // Must NOT hijack into reading BBC Chrome! Opens Instagram directly!
     expect(fake.asked).toHaveLength(1);
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं Instagram पर The Tatva India खोलकर पढ़ दूँ?",
-      offer: { kind: "task", needsScreen: false },
-    });
-
-    // User approves -> opens Instagram directly!
-    await session.handle(permit(true, BBC_CHROME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: INSTAGRAM });
 
     // Once on Tatva's latest post, autonomous VLM has explain_text enabled and translates the post caption!
@@ -1200,13 +1125,6 @@ describe("Speed & latency optimizations", () => {
     ];
 
     await session.handle(speak({ screen: HOME, device: WITH_CHROME }));
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं BBC पर Trump का article ढूंढूँ?",
-      offer: { kind: "task", needsScreen: false },
-    });
-
-    await session.handle(permit(true, HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: CHROME });
   });
 
@@ -1227,7 +1145,6 @@ describe("Speed & latency optimizations", () => {
     ];
 
     await session.handle(speak({ device, screen: RAPIDO_CHECKOUT }));
-    await session.handle(permit(true, RAPIDO_CHECKOUT));
     expect(sent.at(-1)).toMatchObject({
       type: "say",
       target: 2,
@@ -1277,7 +1194,6 @@ describe("Speed & latency optimizations", () => {
     ];
 
     await session.handle(speak({ device, screen: STALE_RAPIDO }));
-    await session.handle(permit(true, STALE_RAPIDO));
     // Must have re-prompted with destination verification warning and executed Back instead of offering Book Auto!
     expect(fake.asked.at(-1)).toContain('have NOT entered or selected \\"D-Mart\\"');
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "back", target: 1 });
@@ -1312,13 +1228,6 @@ describe("Speed & latency optimizations", () => {
     ];
 
     await session.handle(speak({ screen: IG_HOME, device: WITH_CHROME }));
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं Chrome पर Trump US newspaper article खोज दूँ?",
-      offer: { kind: "task", needsScreen: false },
-    });
-
-    await session.handle(permit(true, IG_HOME));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: CHROME });
 
     // Conversely, explicitly saying "इसपे" while on Instagram MUST stay in Instagram!
@@ -1333,13 +1242,10 @@ describe("Speed & latency optimizations", () => {
         search_query: "Trump article",
         confirm_say: "मैं Instagram पर Trump article खोज दूँ?",
       }),
+      step({ action: "tap", target: 3, risky: false, say: "सर्च खोल रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: IG_HOME, device: WITH_CHROME }));
-    expect(sent.at(-1)).toMatchObject({
-      type: "say",
-      say: "मैं Instagram पर Trump article खोज दूँ?",
-      offer: { kind: "task", needsScreen: true },
-    });
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
   });
 
   test("'मेरे पास एक document है' opens Paper camera on turn 1 even when WhatsApp is open, unless WhatsApp/phone is mentioned", async () => {
@@ -1370,6 +1276,7 @@ describe("Speed & latency optimizations", () => {
         is_about_paper: false,
         confirm_say: "मैं WhatsApp पर document समझा दूँ?",
       }),
+      step({ action: "tap", target: 2, risky: false, say: "चैट खोल रहा हूँ।" }),
     ];
     await session.handle(speak({ screen: WA_HOME }));
     expect(all("photo")).toEqual([]);
@@ -1384,5 +1291,918 @@ describe("Speed & latency optimizations", () => {
     expect(cleanMixedSearchQuery("Arijit Singh के गाने")).toBe("Arijit Singh के गाने");
     expect(cleanMixedSearchQuery("Modi आज तक")).toBe("Modi आज तक");
     expect(cleanMixedSearchQuery("लाल किला")).toBe("लाल किला");
+  });
+
+  test("Rapido Drop Location wrapper (role='button', no 'input') still keeps 'type' in schema, upgrades tap-with-write / repeat tap to type, and never speaks fake progress on 'other'", async () => {
+    const RAPIDO_DROP = page(
+      RAPIDO,
+      "Rapido",
+      label("Back", 40),
+      label("Your Current Location", 140),
+      label("Select on map", 220),
+      label("Drop location", 280), // role: "button", canWrite: undefined (wrapped EditText!)
+    );
+    const device = { ...DEVICE, installedApps: [...DEVICE.installedApps, { app: RAPIDO, name: "Rapido" }] };
+    fake.heard = "अह Rapido पे D Mart जाने के लिए book करो।";
+    fake.replies = [
+      appWish({
+        goal: "Book a Rapido ride to D-Mart.",
+        app_name: "Rapido",
+        search_query: "D-Mart",
+        confirm_say: "मैं Rapido पर D-Mart के लिए बुक कर दूँ?",
+      }),
+      // 1) Model outputs action="tap" WITH write="D-Mart" -> must upgrade directly to type!
+      step({ action: "tap", target: 4, write: "D-Mart", risky: false, say: "डी-मार्ट लिख रहा हूँ।" }),
+      // 2) Model outputs action="other" with fake progress text -> must hand off honestly, NOT say "डी-मार्ट टाइप कर रहा हूँ।"!
+      step({ action: "other", target: 4, risky: false, say: "डी-मार्ट टाइप कर रहा हूँ।" }),
+    ];
+
+    await session.handle(speak({ device, screen: RAPIDO_DROP }));
+    const schemaActions = JSON.parse(fake.asked.at(-1)!).response_format.json_schema.schema.properties.action.enum;
+    expect(schemaActions).toContain("type");
+    const act = sent.at(-1) as Of<"act">;
+    expect(act).toMatchObject({ type: "act", action: "type", target: 4, text: "D-Mart" });
+    expect(act.submit).toBeUndefined(); // Ride apps keep autocomplete suggestions open.
+
+    // Next screen: model mistakenly outputs action="other" with progress wording -> honest handoff.
+    await session.handle(screenMsg(RAPIDO_DROP, true));
+    expect(sent.at(-1)).toMatchObject({
+      type: "say",
+      target: 4,
+      say: "यह विकल्प अपने आप नहीं हो पा रहा। आप एक बार देखकर कर दीजिए।",
+    });
+
+    // Repeat tap on a "Drop location" button wrapper (without write field) also upgrades to type on the 2nd tap!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    fake.heard = "Rapido पे D Mart जाना है।";
+    fake.replies = [
+      appWish({
+        goal: "Book a Rapido ride to D-Mart.",
+        app_name: "Rapido",
+        search_query: "D-Mart",
+        confirm_say: "मैं Rapido पर D-Mart के लिए बुक कर दूँ?",
+      }),
+      step({ action: "tap", target: 4, risky: false, say: "ड्रॉप लोकेशन दबा रहा हूँ।" }),
+      step({ action: "tap", target: 4, risky: false, say: "डी-मार्ट टाइप कर रहा हूँ।" }),
+    ];
+    await session.handle(speak({ device, screen: RAPIDO_DROP }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 4 });
+    await session.handle(screenMsg(RAPIDO_DROP, true));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "type", target: 4, text: "D-Mart" });
+  });
+
+  test("passive 'screen interrupted' / 'screen changed' events never restart reading during read-only screen readout", async () => {
+    const IG_POST: Screen = {
+      app: INSTAGRAM,
+      appName: "Instagram",
+      title: "thetatvaindia",
+      canScrollDown: true,
+      labels: [
+        label("thetatvaindia", 80),
+        label(
+          "A 40-year-old US national was re-arrested in Tamil Nadu after a five-hour search involving police teams, drones, and villagers.",
+          500,
+          { role: "text", tappable: false },
+        ),
+      ],
+    };
+    fake.heard = "पूरा पढ़ो।";
+    fake.replies = [
+      appWish({
+        goal: "Read the full text of the Instagram post.",
+        app_name: "Instagram",
+        is_reading_screen_text: true,
+        say: "मैं पूरा पढ़कर सुनाता हूँ।",
+      }),
+      "तमिलनाडु में 40 वर्षीय अमेरिकी नागरिक को पाँच घंटे की तलाश के बाद फिर गिरफ्तार किया गया।",
+    ];
+
+    await session.handle(speak({ screen: IG_POST }));
+    expect(sent.at(-1)).toMatchObject({ type: "say", pickText: true, done: false });
+    const callsAfterRead = fake.asked.length;
+
+    // Passive screen interrupted / changed while speaking MUST be ignored (0 LLM calls, wait only)!
+    await session.handle({ type: "screen", why: "interrupted", screen: IG_POST });
+    await session.handle({ type: "screen", why: "changed", screen: IG_POST });
+    expect(fake.asked.length).toBe(callsAfterRead);
+    expect(sent.at(-1)).toMatchObject({ type: "wait", target: 0 });
+
+    // Explicit user follow-up ("आगे पढ़ो") still works normally!
+    fake.heard = "आगे पढ़ो।";
+    await session.handle(speak({ screen: IG_POST }));
+    expect(sent.at(-1)).toMatchObject({ type: "read_scroll" });
+  });
+});
+
+describe("live session of 2026-12-27, 23:16 to 23:22", () => {
+  const TAXI_DEVICE = { ...DEVICE, installedApps: [...DEVICE.installedApps, { app: RAPIDO, name: "Rapido" }, { app: "com.nothing.camera", name: "Camera" }] };
+  const say = (heard: string, screen: Screen, more: Partial<Speak> = {}) => {
+    fake.heard = heard;
+    return session.handle(speak({ device: TAXI_DEVICE, names: [], openable: [], screen, ...more }));
+  };
+  const RIDES = page(
+    RAPIDO, "Rapido",
+    label("Nilambag Palace Hotel", 100), label("Bike", 400), label("Cab Economy", 500), label("Double tap to book Bike", 900),
+  );
+  const CAB_CHOSEN = page(
+    RAPIDO, "Rapido",
+    label("Nilambag Palace Hotel", 100), label("Bike", 400), label("Cab Economy", 500), label("Double tap to book Cab Economy", 900),
+  );
+  const rideWish = (changes: object = {}) =>
+    appWish({ goal: "Book a Rapido ride to Neelam Bagh Palace.", app_name: "Rapido", search_query: "Neelam Bagh Palace", confirm_say: "मैं Rapido बुक कर दूँ?", ...changes });
+
+  describe("the words to listen for come back as if they were said", () => {
+    const TERMS = [
+      "WhatsApp", "Ashutosh", "Settings", "Brightness", "Font", "Text size", "Ringtone", "Volume", "Silent", "Wi-Fi", "Hotspot", "Bluetooth", "Alarm", "YouTube",
+      "YouTube Music", "YT Music", "Spotify", "Instagram", "Reels", "Playlist", "Camera", "Gallery", "अक्षर", "आवाज़", "घंटी", "रोशनी", "सेटिंग्स",
+    ];
+    // Exactly as in the log. "Battery" is not one of the words, and the order is another one.
+    const ECHO =
+      "अक्षर, आवाज़, घंटी, रोशनी, Camera, Gallery, YouTube, YouTube Music, Spotify, Instagram, Reels, Playlist, Settings, Wi-Fi, Bluetooth, Hotspot, Battery, Volume, Text size, Brightness, Silent,";
+
+    test.each([[ECHO, true], ["Settings, Brightness, Font, Text size", true], ["", false], ["WhatsApp", false], ["Camera", false],
+      ["Ashutosh को WhatsApp पे call करो।", false], ["YouTube Music खोलो", false], ["Wi-Fi, Bluetooth और Hotspot बंद करो", false],
+      ["Wi-Fi Bluetooth Hotspot Volume बंद करो", false], ["Brightness और Volume बढ़ा दो, Text size भी", false]] as [string, boolean][])("%s: %p", (text, isEcho) => {
+      expect(isKeytermEcho(text, TERMS)).toBe(isEcho);
+    });
+
+    test("nothing is understood or offered then", async () => {
+      await say(ECHO, HOME);
+      expect(sent).toMatchObject([{ type: "error", reason: "not_heard" }]);
+      expect(fake.asked).toEqual([]);
+    });
+  });
+
+  describe("another app during a video call", () => {
+    const HIDDEN = page(WHATSAPP, "WhatsApp", label("Ashutosh", 60), label("You", 700));
+    const SHOWN = page(WHATSAPP, "WhatsApp", label("Ashutosh", 60), label("You", 700), label("End call", 900));
+    const RIDE = "Rapido पे नीलम बाग Palace के लिए गाड़ी।";
+
+    test("opens the app that only the plan for the words has found", async () => {
+      fake.errand = { goal: "Book a Rapido ride", app_name: "Rapido", words: "नीलम बाग Palace" };
+      fake.replies = [rideWish({ app_name: "", needs_other_app: true })];
+      await say(RIDE, HIDDEN);
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: RAPIDO });
+    });
+
+    test("opens it too when the call's buttons are there, because they name it", async () => {
+      fake.errand = { goal: "Book a Rapido ride", app_name: "Rapido", words: "नीलम बाग Palace" };
+      fake.replies = [rideWish({ app_name: "", needs_other_app: true })];
+      await say(RIDE, SHOWN);
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: RAPIDO });
+    });
+
+    test("opens an app that they name, although the call's buttons are there", async () => {
+      fake.replies = [rideWish()];
+      await say(RIDE, SHOWN);
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: RAPIDO });
+    });
+
+    test.each(["कैमरा shift करो", "Camera खोलो", "आवाज़ कम है"])("stays in the call for %s", async (heard) => {
+      fake.replies = [appWish({ goal: "Fix it.", app_name: "Camera", confirm_say: "कर दूँ?" }), step({ target: 2, risky: false })];
+      await say(heard, SHOWN);
+      expect(all("act").filter(({ action }) => action === "open_app")).toEqual([]);
+    });
+  });
+
+  describe("the camera of a video call", () => {
+    const call = (...more: Label[]) => page(WHATSAPP, "WhatsApp", label("You", 700), label("End call", 900), ...more);
+    const start = async (screen: Screen, ...steps: object[]) => {
+      fake.replies = [appWish({ goal: "Switch to the back camera.", confirm_say: "मैं बैक कैमरा खोल दूँ?" }), ...steps];
+      await say("मुझे back camera पे shift करो।", screen);
+    };
+
+    test("looks again before the same button is pressed twice, because that would turn it back", async () => {
+      const BACK = call(label("Switch to back camera", 100));
+      const press = step({ target: 3, risky: false });
+      await start(BACK, press, press, press);
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
+      await session.handle(screenMsg(BACK, true));
+      expect(sent.at(-1)).toMatchObject({ type: "wait" });
+      // It really has not worked, so once more is right.
+      await session.handle(screenMsg(BACK));
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
+    });
+
+    test("is done after one press when the button always has the same name", async () => {
+      const SWITCH = call(label("Switch camera", 100));
+      const press = step({ target: 3, risky: false });
+      await start(SWITCH, press, press);
+      await session.handle(screenMsg(SWITCH, true));
+      expect(all("act")).toHaveLength(1);
+      expect(sent.at(-1)).toMatchObject({ type: "say", done: true });
+    });
+
+    test("tries again when the phone could not press it", async () => {
+      const SWITCH = call(label("Switch camera", 100));
+      const press = step({ target: 3, risky: false });
+      await start(SWITCH, press, press);
+      await session.handle(screenMsg(SWITCH, false));
+      expect(all("act")).toHaveLength(2);
+    });
+
+    test("touches the middle of the screen when the buttons are hidden, and only then", async () => {
+      const HIDDEN = page(WHATSAPP, "WhatsApp", label("Ashutosh", 60), label("You", 700));
+      await start(HIDDEN, step({ target: 0, risky: false }));
+      expect(fake.asked.at(-1)).toContain("Never tap their own small picture");
+      const act = sent.at(-1) as Of<"act">;
+      expect(act).toMatchObject({ type: "act", action: "tap" });
+      expect(act.target).toBeUndefined();
+    });
+
+    test.each([["a number that is not on the screen", WHATSAPP, 9], ["another app", INSTAGRAM, 0]] as [string, string, number][])(
+      "presses nothing for %s", async (_, app, target) => {
+        const screen = page(app, "App", label("Ashutosh", 60), label("You", 700));
+        await start(screen, step({ target, risky: false }), step({ target, risky: false }));
+        expect(all("act")).toEqual([]);
+      });
+  });
+
+  describe("गाड़ी is a car", () => {
+    test.each([["गाड़ी book करो।", "car"], ["Rapido पे cab चाहिए", "car"], ["कार बुला दो", "car"], ["bike book करो", "bike"], ["ऑटो कर दो", "auto"],
+      ["bike नहीं, गाड़ी", ""], ["Cab Economy", "car"], ["कारण बताओ", ""], ["Rapido book करो", ""]])("%s: %p", (text, vehicle) => {
+      expect(vehicleIn(text)).toBe(vehicle as ReturnType<typeof vehicleIn>);
+    });
+
+    test("does not offer the bike that Rapido has chosen by itself", async () => {
+      fake.replies = [
+        rideWish(),
+        step({ target: 4, risky: true, confirm_say: "₹28 में बाइक बुक कर दूँ?" }),
+        step({ target: 3, risky: false, say: "कैब चुन रहा हूँ।" }),
+      ];
+      await say("गाड़ी book करो।", RIDES);
+      expect(fake.asked.at(-1)).toContain("STOP: That button books a bike, but they asked for a car (cab)");
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
+    });
+
+    test("offers the bike when they want one, and does not look twice at Nilambag for Neelam Bagh", async () => {
+      fake.replies = [rideWish(), step({ target: 4, risky: true, confirm_say: "₹28 में बाइक बुक कर दूँ?" })];
+      await say("bike book करो।", RIDES);
+      expect(fake.asked).toHaveLength(2);
+      expect(sent.at(-1)).toMatchObject({ type: "say", offer: { kind: "risky" } });
+    });
+
+    test.each([["Neelam Bagh Palace", "Nilambag Palace Hotel", true], ["Sector 18", "Sector 21", false], ["Himalaya Mall", "Nilambag Palace", false]] as [string, string, boolean][])(
+      "%s in %s: %p", (wanted, shown, same) => expect(placeSound(shown).includes(placeSound(wanted))).toBe(same));
+  });
+
+  describe("a correction of the last question", () => {
+    const refuseBike = async (heard: string, wish: object, ...steps: object[]) => {
+      fake.replies = [rideWish(), step({ target: 4, risky: true, confirm_say: "₹28 में बाइक बुक कर दूँ?" }), wish, ...steps];
+      await say("Rapido book करो।", RIDES);
+      expect(sent.at(-1)).toMatchObject({ offer: { kind: "risky" } });
+      sent = [];
+      await say(heard, RIDES);
+    };
+
+    test("switches vehicle directly and still gates the final booking", async () => {
+      await refuseBike(
+        "नहीं गाड़ी book करो।", rideWish({ goal: "Book a car on Rapido to Neelam Bagh Palace." }),
+        step({ target: 3, risky: false }), step({ target: 4, risky: false }),
+      );
+      expect(sent).toMatchObject([{ type: "heard" }, { type: "act", action: "tap", target: 3 }]);
+      await session.handle(screenMsg(CAB_CHOSEN, true));
+      expect(sent.at(-1)).toMatchObject({ type: "say", listen: true, offer: { kind: "risky" } });
+      expect(all("act")).toHaveLength(1);
+    });
+
+    test("switching to another app after refusing a risky booking launches that app directly", async () => {
+      await refuseBike("नहीं, Instagram खोलो।", appWish({ goal: "Open Instagram.", app_name: "Instagram" }));
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: INSTAGRAM });
+    });
+
+    test("an earlier bike does not count any more after 'bike नहीं, गाड़ी'", async () => {
+      fake.replies = [rideWish(), step({ target: 4, risky: true, confirm_say: "₹28 में बाइक बुक कर दूँ?" }), rideWish({ search_query: "" }), step({ target: 3, risky: false })];
+      await say("Rapido पे bike book करो।", RIDES);
+      expect(fake.asked.at(-1)).toContain("The vehicle they want: a bike");
+      await say("bike नहीं, गाड़ी", RIDES);
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
+      expect(fake.asked.at(-1)).not.toContain("The vehicle they want");
+    });
+
+    test("from a voice to a video call re-gates on Video call", async () => {
+      const CHAT = page(WHATSAPP, "WhatsApp", label("Ashutosh Choudhary", 40), label("Video call", 40), label("Voice call", 40), label("Message", 900, { role: "input" }));
+      const wish = (kind: string, who: string) =>
+        appWish({ goal: `Make a ${kind} call to ${who} on WhatsApp.`, call: kind, who, is_about_person: true, app_name: "WhatsApp", confirm_say: "कॉल लगा दूँ?" });
+      const press = (target: number) => step({ target, risky: true, starts_call: true, reaches_right: true, call_reaches: ["Ashutosh Choudhary"], confirm_say: "कॉल लगा दूँ?" });
+      fake.replies = [wish("voice", "आशुतोष"), press(3), wish("video", "आशुतोष"), press(2)];
+      await say("आशुतोष को WhatsApp पे call करो।", CHAT);
+      sent = [];
+      await say("नहीं, video call.", CHAT);
+      expect(sent).toMatchObject([{ type: "heard" }, { type: "say", target: 2, offer: { kind: "risky" } }]);
+    });
+  });
+
+  describe("writing the place in Rapido", () => {
+    const DROP = page(RAPIDO, "Rapido", label("Back", 40), label("Your Current Location", 140), label("Drop location", 280));
+    const FOUND = page(RAPIDO, "Rapido", label("Back", 40), label("Himalaya Mall Bhavnagar", 280, { role: "input" }), label("Himalaya Mall, Iscon Mega City", 400));
+    const WORDS = "Himalaya Mall Bhavnagar";
+    const wish = rideWish({ goal: "Go to Himalaya Mall.", search_query: WORDS });
+
+    test("never presses Enter, whatever the model says", async () => {
+      fake.replies = [wish, step({ action: "type", target: 3, write: WORDS, submit: true, risky: false })];
+      await say("Himalaya Mall जाना है", DROP);
+      const act = sent.at(-1) as Of<"act">;
+      expect(act).toMatchObject({ action: "type", target: 3, text: WORDS });
+      expect(act.submit).toBeUndefined();
+    });
+
+    test("presses the place that was found, and does not write once more", async () => {
+      fake.replies = [wish, step({ action: "type", target: 3, write: WORDS, risky: false }), step({ target: 3, write: WORDS, risky: false })];
+      await say("Himalaya Mall जाना है", DROP);
+      await session.handle(screenMsg(FOUND, true));
+      expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
+    });
+
+    test.each([["remove stop", false], ["Remove stop 1", false], ["Remove", true], ["Remove chat", true], ["remove stopwatch", true], ["Book Bike", true]] as [string, boolean][])(
+      "%s must be allowed first: %p", (text, isRisky) => expect(RISKY_BUTTON.test(text)).toBe(isRisky));
+  });
+});
+
+describe("Reliability, Prism confirmation gate, search language policy, and shortcuts", () => {
+  const PHONE = "com.google.android.dialer";
+  const CLOCK = "com.google.android.deskclock";
+  const FULL_DEVICE: DeviceContext = {
+    ...DEVICE,
+    availableSettings: ["display", "sound", "wifi", "alarms"],
+    installedApps: [
+      ...DEVICE.installedApps,
+      { app: RAPIDO, name: "Rapido" },
+      { app: PHONE, name: "Phone" },
+      { app: CLOCK, name: "Clock" },
+    ],
+  };
+
+  test("calling guardrails: normal voice call uses Phone dialer, video or explicit WhatsApp uses WhatsApp", async () => {
+    // 1) Plain voice call to saved contact -> dial shortcut (NOT WhatsApp open_chat).
+    fake.heard = "मम्मी को कॉल करो";
+    fake.replies = [
+      appWish({ goal: "Voice call Mummy", call: "voice", who: "मम्मी", is_about_person: true, app_name: "" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, names: ["Mummy"], openable: ["Mummy"], alsoCalled: { Mummy: ["मम्मी", "माँ"] } }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "dial", app: "Mummy" });
+
+    // 2) Video call to saved contact -> WhatsApp open_chat.
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    fake.heard = "मम्मी को वीडियो कॉल करो";
+    fake.replies = [
+      appWish({ goal: "Video call Mummy", call: "video", who: "मम्मी", is_about_person: true, app_name: "" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, names: ["Mummy"], openable: ["Mummy"], alsoCalled: { Mummy: ["मम्मी"] } }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_chat", app: "Mummy" });
+
+    // 3) Explicit WhatsApp voice call to saved contact -> WhatsApp open_chat.
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    fake.heard = "मम्मी को WhatsApp पे वॉइस कॉल करो";
+    fake.replies = [
+      appWish({ goal: "Voice call Mummy on WhatsApp", call: "voice", who: "मम्मी", is_about_person: true, app_name: "WhatsApp" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, names: ["Mummy"], openable: ["Mummy"], alsoCalled: { Mummy: ["मम्मी"] } }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_chat", app: "Mummy" });
+
+    // 4) Plain voice call to unsaved contact -> opens Phone dialer app (NOT WhatsApp).
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    fake.heard = "स्वरूप को कॉल करो";
+    fake.replies = [
+      appWish({ goal: "Voice call Swaroop", call: "voice", who: "स्वरूप", is_about_person: true, app_name: "" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, names: ["Mummy"], openable: ["Mummy"] }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: PHONE });
+  });
+
+  test("search language policy: enforces English-first, allows at most 1 Hindi fallback, then stops and asks", async () => {
+    const WA_SEARCH = page(WHATSAPP, "WhatsApp", label("Search...", 100, { role: "input" }));
+    const WA_NO_RESULTS = page(
+      WHATSAPP,
+      "WhatsApp",
+      label("Search...", 100, { role: "input" }),
+      label("No results found", 400, { role: "text", tappable: false }),
+    );
+    fake.heard = "WhatsApp पे निहाल का आखिरी मैसेज दिखाओ";
+    fake.replies = [
+      appWish({
+        goal: "Show Nihal's latest message on WhatsApp",
+        who: "निहाल",
+        is_about_person: true,
+        app_name: "WhatsApp",
+        search_query: "Nihal",
+        hindi_search_query: "निहाल",
+      }),
+      // Turn 1: even if model ignores instructions and emits Devanagari "निहाल", code enforces English "Nihal" first!
+      step({ action: "type", target: 1, write: "निहाल", submit: true, risky: false, say: "निहाल खोज रहा हूँ।" }),
+      // Turn 2: model retries "Nihal" after "No results" -> code automatically swaps ONCE to Hindi fallback "निहाल"!
+      step({ action: "type", target: 1, write: "Nihal", submit: true, risky: false, say: "निहाल खोज रहा हूँ।" }),
+      // Turn 3: model tries "निहाल" AGAIN after "No results" -> code refuses loop and asks user!
+      step({ action: "type", target: 1, write: "निहाल", submit: true, risky: false, say: "निहाल खोज रहा हूँ।" }),
+      // Turn 4: user clarifies "अरे वह Nihar है" -> triedQueries clears and types "Nihar"!
+      appWish({
+        goal: "Show Nihar's latest message on WhatsApp",
+        who: "Nihar",
+        is_about_person: true,
+        app_name: "WhatsApp",
+        search_query: "Nihar",
+        hindi_search_query: "",
+      }),
+      step({ action: "type", target: 1, write: "Nihar", submit: true, risky: false, say: "निहार खोज रहा हूँ।" }),
+    ];
+
+    await session.handle(speak({ screen: WA_SEARCH, names: [], openable: [] }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "type", target: 1, text: "Nihal" });
+
+    // No results screen -> recorded in history, triggers reasoning_effort="low", swaps once to Hindi "निहाल".
+    await session.handle(screenMsg(WA_NO_RESULTS, true));
+    expect(fake.asked.at(-1)).toContain("No results found");
+    expect(JSON.parse(fake.asked.at(-1)!).reasoning_effort).toBe("low");
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "type", target: 1, text: "निहाल" });
+
+    // Still no results -> model tries again -> stopped immediately and asks user!
+    await session.handle(screenMsg(WA_NO_RESULTS, true));
+    expect(all("act")).toHaveLength(2);
+    expect(sent.at(-1)).toMatchObject({ type: "say", listen: true, say: expect.stringContaining("नहीं मिला") });
+
+    // User clarifies "Nihar" -> resets triedQueries and searches "Nihar".
+    fake.heard = "अरे वह Nihar है";
+    await session.handle(speak({ screen: WA_NO_RESULTS, names: [], openable: [] }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "type", target: 1, text: "Nihar" });
+  });
+
+  test("Rapido unserviceable blocker is captured in history, breaks multi-step A->B->A cycle, and resets budget on clarification", async () => {
+    const RAPIDO_SEARCH = page(
+      RAPIDO,
+      "Rapido",
+      label("Back", 40),
+      label("Drop location", 180, { role: "input" }),
+      label("D-Mart, Bhavnagar", 320),
+      label("Himalaya Mall", 420),
+    );
+    const RAPIDO_BLOCKED = page(
+      RAPIDO,
+      "Rapido",
+      label("We don't service your drop location", 400, { role: "text", tappable: false }),
+      label("Okay", 560),
+    );
+    fake.heard = "Rapido में D-Mart जाना है";
+    fake.replies = [
+      appWish({ goal: "Book Rapido to D-Mart", app_name: "Rapido", search_query: "D-Mart" }),
+      step({ action: "tap", target: 3, risky: false, say: "D-Mart चुन रहा हूँ।" }),
+      step({ action: "tap", target: 2, risky: false, say: "Okay दबा रहा हूँ।" }),
+      // Model tries to tap D-Mart AGAIN on the same search screen (2-step cycle A -> B -> A)!
+      step({ action: "tap", target: 3, risky: false, say: "D-Mart चुन रहा हूँ।" }),
+      // User clarifies with a new destination (Shri Takteshwar Mahadev) -> budget resets, proceeds immediately!
+      appWish({ goal: "Book Rapido to Shri Takteshwar Mahadev", app_name: "Rapido", search_query: "Shri Takteshwar Mahadev" }),
+      step({ action: "type", target: 2, write: "Shri Takteshwar Mahadev", risky: false, say: "नई जगह लिख रहा हूँ।" }),
+    ];
+
+    await session.handle(speak({ device: FULL_DEVICE, screen: RAPIDO_SEARCH }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
+
+    await session.handle(screenMsg(RAPIDO_BLOCKED, true));
+    // Blocker text is appended to history and bumps reasoning_effort="low".
+    expect(fake.asked.at(-1)).toContain("We don't service your drop location");
+    expect(JSON.parse(fake.asked.at(-1)!).reasoning_effort).toBe("low");
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
+
+    // Back on RAPIDO_SEARCH -> cycle breaker catches repeat tap on D-Mart immediately and explains unserviceable location!
+    await session.handle(screenMsg(RAPIDO_SEARCH, true));
+    expect(all("act")).toHaveLength(2);
+    expect(sent.at(-1)).toMatchObject({
+      type: "say",
+      listen: true,
+      say: expect.stringContaining("उपलब्ध नहीं है"),
+    });
+
+    // User provides a new destination -> continues smoothly without hitting step limit!
+    fake.heard = "श्री तख्तेश्वर महादेव जाना है";
+    await session.handle(speak({ device: FULL_DEVICE, screen: RAPIDO_SEARCH }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "type", target: 2, text: "Shri Takteshwar Mahadev" });
+  });
+
+  test("Sarvam Prism gate skips reversible/already-confirmed steps, asks on real choices/errors, and NEVER skips hard-risky Send/Pay/Unsend", async () => {
+    const RAPIDO_PICKUP = page(RAPIDO, "Rapido", label("Confirm pickup", 900));
+    const RAPIDO_BOOK = page(RAPIDO, "Rapido", label("Nilambag Palace", 100), label("Cab Economy ₹120", 400), label("Book Cab Economy", 900));
+    const WA_SEND = page(WHATSAPP, "WhatsApp", label("Shubham", 40), label("Message", 900, { role: "input" }), label("Send", 900));
+
+    // 1) Reversible intermediate step ("Confirm pickup") -> Prism says intermediate_step -> proceeds without asking!
+    fake.gate = { choice: "intermediate_step", probabilities: { intermediate_step: 0.94, irreversible_commit: 0.04, already_confirmed_continuation: 0.01, user_preference_choice: 0.01 } };
+    fake.heard = "Rapido में कैब बुक करो";
+    fake.replies = [
+      appWish({ goal: "Book Cab Economy on Rapido to Nilambag Palace", app_name: "Rapido", search_query: "Nilambag Palace" }),
+      step({ action: "tap", target: 1, risky: true, confirm_say: "पिकअप कन्फ़र्म कर दूँ?" }),
+      // Next screen: Book Cab Economy (1st time) -> Prism says irreversible_commit -> asks user!
+      step({ action: "tap", target: 3, risky: true, confirm_say: "₹120 में कैब बुक कर दूँ?" }),
+      // After user approves, pickup adjusts and Book Cab Economy appears again -> Prism says already_confirmed_continuation -> skips asking!
+      step({ action: "tap", target: 3, risky: true, confirm_say: "₹120 में कैब बुक कर दूँ?" }),
+    ];
+
+    await session.handle(speak({ device: FULL_DEVICE, screen: RAPIDO_PICKUP }));
+    expect(fake.gated).toHaveLength(1);
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 1 });
+    expect((sent.at(-1) as Of<"act">).risky).toBeUndefined();
+
+    // First Book Cab Economy -> Prism asks!
+    fake.gate = { choice: "irreversible_commit", probabilities: { irreversible_commit: 0.92, intermediate_step: 0.04, already_confirmed_continuation: 0.02, user_preference_choice: 0.02 } };
+    await session.handle(screenMsg(RAPIDO_BOOK, true));
+    expect(sent.at(-1)).toMatchObject({ type: "say", target: 3, offer: { kind: "risky", yes: "हाँ, बुक करो" } });
+
+    // User approves -> executes risky=true and records approval in approvedCommits.
+    await session.handle(permit(true, RAPIDO_BOOK));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3, risky: true });
+
+    // Second Book Cab Economy (same terms) -> Prism sees already_confirmed_by_user and skips re-asking!
+    fake.gate = { choice: "already_confirmed_continuation", probabilities: { already_confirmed_continuation: 0.95, irreversible_commit: 0.03, intermediate_step: 0.01, user_preference_choice: 0.01 } };
+    await session.handle(screenMsg(RAPIDO_BOOK, true));
+    expect(JSON.stringify(fake.gated.at(-1))).toContain("Book Cab Economy");
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
+
+    // 2) Hard-risky floor: Send ALWAYS asks WITHOUT even calling Prism, even if fake.gate says intermediate_step 0.99!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    fake.gate = { choice: "intermediate_step", probabilities: { intermediate_step: 0.99, irreversible_commit: 0.01, already_confirmed_continuation: 0, user_preference_choice: 0 } };
+    fake.heard = "WhatsApp पे मैसेज भेजो";
+    fake.replies = [
+      appWish({ goal: "Send message on WhatsApp", app_name: "WhatsApp" }),
+      step({ action: "tap", target: 3, risky: true, confirm_say: "भेज दूँ?" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: WA_SEND }));
+    expect(fake.gated).toEqual([]);
+    expect(all("act")).toEqual([]);
+    expect(sent.at(-1)).toMatchObject({ type: "say", target: 3, offer: { kind: "risky", yes: "हाँ, भेज दो" } });
+
+    // 3) Prism HTTP 500 fails safe to asking!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    fake.gate = 500;
+    fake.heard = "Rapido में कैब बुक करो";
+    fake.replies = [
+      appWish({ goal: "Book Cab Economy on Rapido to Nilambag Palace", app_name: "Rapido", search_query: "Nilambag Palace" }),
+      step({ action: "tap", target: 3, risky: true, confirm_say: "₹120 में कैब बुक कर दूँ?" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: RAPIDO_BOOK }));
+    expect(all("act")).toEqual([]);
+    expect(sent.at(-1)).toMatchObject({ type: "say", target: 3, offer: { kind: "risky" } });
+  });
+
+  test("retries once inside decide() when autonomous tap returns target=0 on a non-call screen", async () => {
+    fake.heard = "Instagram पे Messages खोलो";
+    fake.replies = [
+      appWish({ goal: "Open Messages on Instagram", app_name: "Instagram" }),
+      // First reply mistakenly returns target=0 for action=tap -> decide() retries once!
+      step({ action: "tap", target: 0, risky: false, say: "मैसेज खोल रहा हूँ।" }),
+      step({ action: "tap", target: 2, risky: false, say: "मैसेज खोल रहा हूँ।" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: IG_HOME }));
+    expect(fake.asked.at(-1)).toContain("target=0");
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
+  });
+
+  test("instant native set_alarm shortcut parses Hindi/English time, fast-paths done, and falls back if device refuses", async () => {
+    expect(parseAlarmTime("सुबह 7 बजे का अलार्म लगा दो")).toEqual({ hour: 7, minute: 0 });
+    expect(parseAlarmTime("शाम 6:30 बजे अलार्म")).toEqual({ hour: 18, minute: 30 });
+    expect(parseAlarmTime("रात 10:15 पर जगा देना")).toEqual({ hour: 22, minute: 15 });
+    expect(parseAlarmTime("दोपहर 12 बजे अलार्म")).toEqual({ hour: 12, minute: 0 });
+    expect(parseAlarmTime("सुबह 7:45 am alarm")).toEqual({ hour: 7, minute: 45 });
+    expect(parseAlarmTime("set alarm for 9 pm")).toEqual({ hour: 21, minute: 0 });
+    expect(parseAlarmTime("अलार्म लगा दो")).toBeUndefined();
+
+    // 1) Happy path: set_alarm -> Clock returns acted=true -> instant done with 0 vision LLM calls!
+    const CLOCK_ALARMS = page(CLOCK, "Clock", label("Alarm", 60), label("7:00 AM", 300), label("Add alarm", 900));
+    fake.heard = "सुबह 7 बजे का अलार्म लगा दो";
+    fake.replies = [
+      appWish({ goal: "Set an alarm for 7:00 AM", setting: "alarms", alarm_hour: 7, alarm_minute: 0 }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: HOME }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "set_alarm", hour: 7, minute: 0 });
+    await session.handle(screenMsg(CLOCK_ALARMS, true));
+    expect(fake.asked).toHaveLength(1);
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "अलार्म लग गया है। हो गया।" });
+
+    // 2) OEM refuses direct intent (acted=false) -> automatically falls back to open_setting alarms!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    fake.heard = "सुबह 7 बजे का अलार्म लगा दो";
+    fake.replies = [
+      appWish({ goal: "Set an alarm for 7:00 AM", setting: "alarms", alarm_hour: 7, alarm_minute: 0 }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: HOME }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "set_alarm", hour: 7, minute: 0 });
+    await session.handle(screenMsg(HOME, false));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_setting", app: "alarms" });
+  });
+
+  test("alarm schedules: daily/repeating uses EXTRA_DAYS, specific calendar dates continue into Clock Schedule alarm UI", async () => {
+    // Fixed reference date: Monday, 28 Dec 2026, 15:37.
+    const MON_PM = new Date(2026, 11, 28, 15, 37, 0);
+    const MON_6AM = new Date(2026, 11, 28, 6, 0, 0);
+
+    expect(parseAlarmSchedule("1 January सुबह 5 बजे का alarm लगा दो।", { hour: 5, minute: 0 }, MON_PM)).toEqual({
+      hour: 5, minute: 0, date: "Friday, 1 January 2027",
+    });
+    expect(parseAlarmSchedule("7 January Monday का alarm लगाओ सुबह 5:35 का।", { hour: 5, minute: 35 }, MON_PM)).toEqual({
+      hour: 5, minute: 35, date: "Thursday, 7 January 2027",
+    });
+    expect(parseAlarmSchedule("Saturday का सुबह 7:30 बजे का alarm लगाओ।", { hour: 7, minute: 30 }, MON_PM)).toEqual({
+      hour: 7, minute: 30, date: "Saturday, 2 January 2027",
+    });
+    // Tuesday 1:00 AM spoken on Monday 15:37 IS already tomorrow (the natural next occurrence)!
+    expect(parseAlarmSchedule("Tuesday का सुबह 1:00 बजे का alarm लगाओ।", { hour: 1, minute: 0 }, MON_PM)).toEqual({
+      hour: 1, minute: 0,
+    });
+    expect(parseAlarmSchedule("Friday का सुबह 1 बजे का alarm लगाओ।", { hour: 1, minute: 0 }, MON_PM)).toEqual({
+      hour: 1, minute: 0, date: "Friday, 1 January 2027",
+    });
+    expect(parseAlarmSchedule("हर रोज़ 3:38 PM का alarm लगाओ।", { hour: 15, minute: 38 }, MON_PM)).toEqual({
+      hour: 15, minute: 38, days: [1, 2, 3, 4, 5, 6, 7],
+    });
+    expect(parseAlarmSchedule("हर Saturday सुबह 7:30 बजे", { hour: 7, minute: 30 }, MON_PM)).toEqual({
+      hour: 7, minute: 30, days: [7],
+    });
+    expect(parseAlarmSchedule("सोमवार से शुक्रवार सुबह 6 बजे", { hour: 6, minute: 0 }, MON_PM)).toEqual({
+      hour: 6, minute: 0, days: [2, 3, 4, 5, 6],
+    });
+    expect(parseAlarmSchedule("परसों सुबह 6 बजे", { hour: 6, minute: 0 }, MON_PM)).toEqual({
+      hour: 6, minute: 0, date: "Wednesday, 30 December 2026",
+    });
+    // "कल सुबह 7 बजे" at 6:00 AM is NOT the next occurrence (today 7 AM is) -> needs date! At 15:37 -> natural next occurrence!
+    expect(parseAlarmSchedule("कल सुबह 7 बजे", { hour: 7, minute: 0 }, MON_6AM)).toEqual({
+      hour: 7, minute: 0, date: "Tuesday, 29 December 2026",
+    });
+    expect(parseAlarmSchedule("कल सुबह 7 बजे", { hour: 7, minute: 0 }, MON_PM)).toEqual({
+      hour: 7, minute: 0,
+    });
+
+    // 1) Daily alarm -> sends days=[1..7] and fast-paths done!
+    const CLOCK_ALARMS = page(CLOCK, "Clock", label("Alarm", 60), label("3:38 PM", 300), label("Every day", 360));
+    fake.heard = "हर रोज़ 3:38 PM का alarm लगाओ।";
+    fake.replies = [
+      appWish({ goal: "Set a daily alarm at 3:38 PM", setting: "alarms", alarm_hour: 15, alarm_minute: 38, alarm_days: [1, 2, 3, 4, 5, 6, 7] }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: HOME }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "set_alarm", hour: 15, minute: 38, days: [1, 2, 3, 4, 5, 6, 7] });
+    await session.handle(screenMsg(CLOCK_ALARMS, true));
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, say: "अलार्म लग गया है। हो गया।" });
+
+    // 2) Specific future calendar date -> opens Clock via set_alarm, does NOT fast-path done, and taps "Schedule alarm" without risky block!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    const CLOCK_EXPANDED = page(
+      CLOCK,
+      "Clock",
+      label("5:00 AM", 200),
+      label("Tomorrow", 260, { role: "text", tappable: false }),
+      label("Schedule alarm", 340),
+    );
+    expect(RISKY_BUTTON.test("Schedule alarm")).toBe(false);
+    expect(RISKY_BUTTON.test("Schedule ride")).toBe(true);
+
+    fake.heard = "15 August सुबह 5 बजे का alarm लगा दो।";
+    fake.replies = [
+      appWish({ goal: "Set an alarm for 15 August at 5:00 AM", setting: "alarms", alarm_hour: 5, alarm_minute: 0, alarm_date: "15 August" }),
+      step({ action: "tap", target: 3, risky: false, say: "तारीख चुन रहा हूँ।" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: HOME }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "set_alarm", hour: 5, minute: 0 });
+    await session.handle(screenMsg(CLOCK_EXPANDED, true));
+    // Must NOT say "अलार्म लग गया है" while it still says Tomorrow — must tap "Schedule alarm" directly!
+    expect(fake.asked.at(-1)).toContain("Required one-time alarm date to schedule in Clock:");
+    expect(fake.asked.at(-1)).toContain("App hint (Clock):");
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 3 });
+  });
+
+  test("Clock alarm-sound follow-up never contradicts itself by opening Phone Sound Settings, and tap cycle key ignores unused direction", async () => {
+    const CLOCK_SCREEN = page(CLOCK, "Clock", label("3:38 PM", 200), label("Default (Cesium)", 300));
+    fake.heard = "इस अलार्म की घंटी बदल दो";
+    // Even if understand() says setting="ringtone" with goal "... in the Clock app", stays on Clock ("alarms")!
+    fake.replies = [
+      appWish({ goal: "Change alarm ringtone sound in the Clock app", setting: "ringtone" }),
+      step({ action: "tap", target: 2, risky: false, say: "अलार्म की घंटी खोल रहा हूँ।" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: CLOCK_SCREEN }));
+    // Must stay in Clock and tap #2 directly instead of opening Android Sound Settings!
+    expect(all("act").filter(({ action }) => action === "open_setting")).toEqual([]);
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
+
+    // Action-scoped cycle key catches 2-step tap cycles even if model emits different unused direction ("up" vs "down"),
+    // gives ONE reasoned corrective retry on non-blocker cycles, and preserves decision.note in <history>!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    const S1 = page(INSTAGRAM, "Instagram", label("Settings", 200), label("Expand menu", 300), label("Home", 900));
+    const S2 = page(INSTAGRAM, "Instagram", label("Back", 40), label("Search", 200));
+    fake.heard = "Instagram में सेटिंग्स खोलो";
+    fake.replies = [
+      appWish({ goal: "Open Settings in Instagram", app_name: "Instagram" }),
+      step({ action: "tap", target: 1, direction: "up", note: "Trying Settings row", risky: false }),
+      step({ action: "back", target: 1, direction: "up", note: "Wrong menu opened; going back", risky: false }),
+      // 1) Repeated tap #1 with a DIFFERENT unused direction ("down") -> triggers 1 corrective retry with reasoning_effort="low"!
+      step({ action: "tap", target: 1, direction: "down", risky: false }),
+      // Corrective retry picks a DIFFERENT button (#2 Expand menu) -> succeeds instead of quitting prematurely!
+      step({ action: "tap", target: 2, direction: "up", note: "Trying Expand menu instead", risky: false }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: S1 }));
+    await session.handle(screenMsg(S2, true));
+    await session.handle(screenMsg(S1, true));
+    // Verify decision.note was preserved in <history>, corrective prompt + reasoning_effort="low" fired, and #2 ran!
+    expect(fake.asked.at(-1)).toContain("Wrong menu opened; going back");
+    expect(fake.asked.at(-1)).toContain('Do NOT repeat tap on \\"Settings\\"');
+    expect(JSON.parse(fake.asked.at(-1)!).reasoning_effort).toBe("low");
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
+
+    // If the corrective retry STILL repeats the same cyclic button, it stops and asks; user follow-up resets loop history.
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    fake.heard = "Instagram में सेटिंग्स खोलो";
+    fake.replies = [
+      appWish({ goal: "Open Settings in Instagram", app_name: "Instagram" }),
+      step({ action: "tap", target: 1, direction: "up", risky: false }),
+      step({ action: "back", target: 1, direction: "up", risky: false }),
+      step({ action: "tap", target: 1, direction: "down", risky: false }),
+      // Corrective retry STILL insists on #1 -> stops and asks user!
+      step({ action: "tap", target: 1, direction: "up", risky: false }),
+      // User speaks a continuation -> recentAutoSteps cleared so next action isn't immediately blocked!
+      appWish({ only_going_on: true, goal: "Try again" }),
+      step({ action: "tap", target: 1, direction: "up", risky: false }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: S1 }));
+    await session.handle(screenMsg(S2, true));
+    await session.handle(screenMsg(S1, true));
+    expect(sent.at(-1)).toMatchObject({ type: "say", listen: true, say: expect.stringContaining("बार-बार") });
+
+    fake.heard = "फिर से कोशिश करो";
+    await session.handle(speak({ device: FULL_DEVICE, screen: S1 }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 1 });
+  });
+
+  test("generic ride request opens sole installed ride app directly, or asks when multiple ride apps exist", async () => {
+    // 1) Only Rapido installed -> "गौरीशंकर लेक जाने के लिए गाड़ी book करो" opens Rapido directly (never searches Google!).
+    fake.heard = "गौरीशंकर लेक जाने के लिए गाड़ी book करो।";
+    fake.replies = [
+      appWish({ goal: "Book a cab to Gauri Shankar Lake.", app_name: "", search_query: "Gauri Shankar Lake" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: HOME }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: RAPIDO });
+
+    // 2) Multiple ride apps installed (Rapido + Uber) -> asks which one!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    const TWO_RIDE_DEVICE: DeviceContext = {
+      ...FULL_DEVICE,
+      installedApps: [...FULL_DEVICE.installedApps, { app: "com.ubercab", name: "Uber" }],
+    };
+    fake.heard = "गौरीशंकर लेक जाने के लिए गाड़ी book करो।";
+    fake.replies = [
+      appWish({ goal: "Book a cab to Gauri Shankar Lake.", app_name: "", search_query: "Gauri Shankar Lake" }),
+    ];
+    await session.handle(speak({ device: TWO_RIDE_DEVICE, screen: HOME }));
+    expect(all("act")).toEqual([]);
+    expect(sent.at(-1)).toMatchObject({
+      type: "say",
+      listen: true,
+      say: "Rapido या Uber, किसमें बुक करूँ?",
+    });
+  });
+
+  test("YouTube hint guides video-player quality tap and autonomous wait caps at 3 consecutive waits", async () => {
+    const YT_PLAYER = page(
+      YOUTUBE,
+      "YouTube",
+      label("Video player", 200),
+      label("More actions", 900),
+    );
+    fake.heard = "इस video का quality सबसे ज्यादा बढ़ा दो।";
+    fake.replies = [
+      appWish({ goal: "Increase video quality to highest on YouTube", app_name: "YouTube" }),
+      step({ action: "tap", target: 1, risky: false, say: "वीडियो दबा रहा हूँ।" }),
+      step({ kind: "wait", action: "other", target: 0, say: "" }),
+      step({ kind: "wait", action: "other", target: 0, say: "" }),
+      step({ kind: "wait", action: "other", target: 0, say: "" }),
+      step({ action: "tap", target: 1, risky: false, say: "वीडियो दबा रहा हूँ।" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: YT_PLAYER }));
+    expect(fake.asked.at(-1)).toContain("App hint (YouTube):");
+    expect(fake.asked.at(-1)).toContain("NEVER tap 'More actions'");
+
+    // 3 consecutive waits allowed, then 4th screen removes "wait" from the schema!
+    await session.handle(screenMsg(YT_PLAYER, true));
+    expect(sent.at(-1)).toMatchObject({ type: "wait" });
+    await session.handle(screenMsg(YT_PLAYER, true));
+    expect(sent.at(-1)).toMatchObject({ type: "wait" });
+    await session.handle(screenMsg(YT_PLAYER, true));
+    expect(sent.at(-1)).toMatchObject({ type: "wait" });
+    await session.handle(screenMsg(YT_PLAYER, true));
+    const fourthKinds = JSON.parse(fake.asked.at(-1)!).response_format.json_schema.schema.properties.kind.enum;
+    expect(fourthKinds).not.toContain("wait");
+  });
+
+  test("cross-app Share routes to source app (YouTube, not WhatsApp), accepts 'आ भेज दो।', and avoids bank-SMS OTP on YouTube", async () => {
+    // 1) "आ भेज दो।" (dropped leading ह from "हाँ भेज दो") counts as YES; bare "आ" still returns undefined!
+    expect(yesOrNo("आ भेज दो।")).toBe(true);
+    expect(yesOrNo("अह कर दो")).toBe(true);
+    expect(yesOrNo("आ नहीं")).toBe(false);
+    expect(yesOrNo("आ")).toBeUndefined();
+
+    // 2) Sharing currently playing YouTube song to WhatsApp from Instagram opens YouTube (SOURCE), NOT WhatsApp!
+    fake.heard = "YouTube पे अभी जो गाना बज रहा है वो तुम WhatsApp में आशु Airtel number को share करो।";
+    fake.replies = [
+      appWish({
+        goal: "Share the currently playing YouTube song in WhatsApp with Ashu Airtel.",
+        who: "आशु",
+        is_about_person: true,
+        app_name: "WhatsApp",
+      }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: IG_HOME, names: ["Ashu"], openable: ["Ashu"] }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "open_app", app: YOUTUBE });
+
+    // 3) Sharing "इस गाने को WhatsApp पे share करो" while ALREADY on YouTube stays on YouTube and taps Share directly (no risky block)!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    const YT_SONG = page(YOUTUBE, "YouTube", label("SANAM - Apna Bana De", 200), label("Share", 400));
+    fake.heard = "इस गाने को WhatsApp पे आशु Airtel number को share करो।";
+    fake.replies = [
+      appWish({
+        goal: "Share the currently playing song on YouTube via WhatsApp to Ashu Airtel.",
+        who: "आशु",
+        is_about_person: true,
+        app_name: "WhatsApp",
+      }),
+      step({ action: "tap", target: 2, risky: false, say: "शेयर खोल रहा हूँ।" }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: YT_SONG, names: ["Ashu"], openable: ["Ashu"] }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
+
+    // 4) explain_message on YouTube ("क्या हुआ?") NEVER runs bank-SMS/OTP boilerplate!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    fake.heard = "क्या हुआ?";
+    fake.replies = [
+      appWish({ goal: "Explain what happened on YouTube", app_name: "YouTube" }),
+      step({ kind: "explain_message", action: "other", target: 1, say: "" }),
+      "यूट्यूब पर सनम का गाना चल रहा है।",
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: YT_SONG }));
+    expect(fake.checked).toEqual([]);
+    expect((sent.at(-1) as Of<"say">).say).toBe("यूट्यूब पर सनम का गाना चल रहा है।");
+    expect((sent.at(-1) as Of<"say">).say).not.toContain("ओटीपी");
+
+    // 5) Non-settings YouTube prompt omits unrelated device volume/brightness state from <device>!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    const DEVICE_WITH_STATE: DeviceContext = {
+      ...FULL_DEVICE,
+      state: { fontScale: 1, densityScale: 1, ringerMode: "normal", darkMode: false, mediaVolume: 6, mediaVolumeMax: 15, brightness: 120 },
+    };
+    fake.heard = "इस video की quality बढ़ा दो";
+    fake.replies = [
+      appWish({ goal: "Increase video quality to highest on YouTube", app_name: "YouTube" }),
+      step({ action: "tap", target: 1, risky: false }),
+    ];
+    await session.handle(speak({ device: DEVICE_WITH_STATE, screen: YT_SONG }));
+    expect(fake.asked.at(-1)).not.toContain("Set now:");
+    expect(fake.asked.at(-1)).not.toContain("media volume");
+
+    // 6) Follow-up clarification ("वो जिसका गाना अभी बज रहा है") receives recent earlier task context!
+    resetFake();
+    sent = [];
+    session = new Session((m) => sent.push(m));
+    const PLAYED_SANAM: Earlier = {
+      secondsAgo: 60,
+      asked: "YouTube पे सनम का सबसे latest गाना बजाओ।",
+      appName: "YouTube",
+      answer: "सनम का नया गाना 'अपना बना दे' चल रहा है, हो गया।",
+    };
+    const IG_RESULTS = page(INSTAGRAM, "Instagram", label("sana.malhotraa", 200), label("sanamband", 320));
+    fake.heard = "सनम का Instagram page ढूंढो।";
+    fake.goesOn = 0.05;
+    fake.replies = [
+      appWish({ goal: "Find Sanam's Instagram page", app_name: "Instagram", search_query: "Sanam" }),
+      step({ kind: "ask", action: "other", target: 0, say: "कौन सा सनम खोलूँ?" }),
+      appWish({ goal: "Open sanamband Instagram page", app_name: "Instagram" }),
+      step({ action: "tap", target: 2, risky: false }),
+    ];
+    await session.handle(speak({ device: FULL_DEVICE, screen: IG_RESULTS, earlier: [PLAYED_SANAM] }));
+    expect(sent.at(-1)).toMatchObject({ type: "say", listen: true });
+
+    fake.heard = "वो जिसका गाना अभी बज रहा है।";
+    await session.handle(speak({ device: FULL_DEVICE, screen: IG_RESULTS, earlier: [PLAYED_SANAM] }));
+    // Second understand() call received the recent YouTube SANAM task!
+    expect(fake.asked[2]).toContain("अपना बना दे");
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap", target: 2 });
   });
 });

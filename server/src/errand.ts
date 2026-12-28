@@ -213,7 +213,7 @@ export async function findWords(goal: string, screen: Screen, signal: AbortSigna
 
 const NO = /(?<![\p{L}\p{M}])(?:नहीं|नही|मत|रहने|छोड|छोडो|छोडिए|छोडिये|रुक|रुको|रुकिए|रुकिये|रद्द|कैंसल|केंसल|no|nope|nah|don'?t|dont|stop|cancel|nevermind)(?![\p{L}\p{M}])/iu;
 const YES = /^(?:हां|हाँ|हा|जी|ठीक|सही|ओके|बिल्कुल|जरूर|लिख|लिखो|लिखिए|लिखिये|लिखना|खोल|खोलो|खोलिए|खोलिये|खोलना|टाइप|कर|करो|करना|करिए|करिये|कीजिए|कीजिये|करें|बुक|भेज|भेजो|भेजें|भेजना|भेजिए|भेजिये|लगा|लगाओ|लगाना|लगाइए|लगाइये|कॉल|काल|अनसेंड|चला|चलाओ|चलाना|चलाइए|चलाइये|खोज|खोजो|खोजें|खोजिए|खोजिये|खोजना|सर्च|yes|yeah|yep|ok|okay|sure|type|book|send|call|open|unsend|play|search)$/iu;
-const FILLER = /^(?:है|हैं|दो|दीजिए|दीजिये|दे|देना|लो|लीजिए|लीजिये|जाओ|जाइए|जाइये|भाई|बेटा|आप|तुम|ही|यही|वही|इसे|यह|ये|वो|वह|उसको|इसको|सकते|हो|चलो|अब|अभी|चाहिए|please|प्लीज|do|it|this|that)$/iu;
+const FILLER = /^(?:अ|आ|अह|आह|उम|हम|हम्म|uh|um|ah|hmm|है|हैं|दो|दीजिए|दीजिये|दे|देना|लो|लीजिए|लीजिये|जाओ|जाइए|जाइये|भाई|बेटा|आप|तुम|ही|यही|वही|इसे|यह|ये|वो|वह|उसको|इसको|सकते|हो|चलो|अब|अभी|चाहिए|please|प्लीज|do|it|this|that)$/iu;
 
 /** Undefined if it is neither, such as "नहीं, लाल किला". Then it is understood like any request. */
 export function yesOrNo(text: string): boolean | undefined {
