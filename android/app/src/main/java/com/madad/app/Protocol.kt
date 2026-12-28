@@ -274,6 +274,9 @@ sealed interface Incoming {
         val app: String = "",
         val direction: String = "",
         val percent: Int = -1,
+        val hour: Int = -1,
+        val minute: Int = -1,
+        val days: List<Int> = emptyList(),
         val risky: Boolean = false,
         val openOnly: Boolean = false,
     ) : Incoming
@@ -330,6 +333,9 @@ sealed interface Incoming {
                     app = optional(json, "app"),
                     direction = optional(json, "direction"),
                     percent = json.optInt("percent", -1),
+                    hour = json.optInt("hour", -1),
+                    minute = json.optInt("minute", -1),
+                    days = intList(json, "days"),
                     risky = json.optBoolean("risky", false),
                     openOnly = json.optBoolean("openOnly", false),
                 )
@@ -348,6 +354,11 @@ sealed interface Incoming {
 
         /** Empty if it is missing or null. For a null, optString would give the word "null". */
         private fun optional(json: JSONObject, key: String): String = if (json.isNull(key)) "" else json.getString(key)
+
+        private fun intList(json: JSONObject, key: String): List<Int> {
+            val arr = json.optJSONArray(key) ?: return emptyList()
+            return List(arr.length()) { arr.optInt(it, -1) }.filter { it >= 0 }
+        }
 
         private fun audio(json: JSONObject): ByteArray? =
             json.getString("audio").takeIf { it.isNotEmpty() }?.let { Base64.decode(it, Base64.DEFAULT) }

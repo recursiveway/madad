@@ -137,8 +137,8 @@ class WritingTest {
     fun `detects risky targets, unnamed send icons, links, and Madad settings toggle`() {
         for (risky in listOf(
             "Send", "Send message", "भेजें", "Video call", "Voice call", "Call Ashu", "वीडियो कॉल",
-            "Book Auto", "Book Bike", "Confirm pickup", "Follow", "Like", "Subscribe", "Comment", "Reply", "Submit", "Proceed to pay", "Cancel ride",
-            "Unsend", "अनसेंड", "Unsend message", "Delete", "Delete message", "Post", "Share", "Forward", "Buy", "Pay", "Order", "Block", "Report", "Uninstall", "Log out",
+            "Book Auto", "Book Bike", "Confirm order", "Confirm ride", "Follow", "Like", "Subscribe", "Comment", "Reply", "Submit", "Proceed to pay", "Cancel ride",
+            "Unsend", "अनसेंड", "Unsend message", "Delete", "Delete message", "Post", "Share to story", "Share now", "Forward", "Buy", "Pay", "Order", "Block", "Report", "Uninstall", "Log out",
         )) assertTrue(risky, AppGuard.isRiskyTarget(risky))
 
         assertTrue(AppGuard.isRiskyTarget("", listOf("Book Auto")))
@@ -147,7 +147,18 @@ class WritingTest {
 
         for (safe in listOf(
             "Messages", "Direct", "Search", "Shubham", "Play", "Pause", "Next", "Home", "Back", "Calls", "Call info", "End call", "Auto ₹59",
+            "Confirm pickup", "Confirm location", "Confirm drop", "Update pickup", "Schedule alarm", "Share",
         )) assertFalse(safe, AppGuard.isRiskyTarget(safe))
+        assertTrue(AppGuard.isRiskyTarget("Schedule ride"))
+        assertTrue(AppGuard.isRiskyTarget("Schedule"))
+
+        // Hard-risky buttons ALWAYS require fresh single-use confirmation (never commit carry-through).
+        for (hard in listOf("Send", "भेजें", "Pay", "Proceed to pay", "Buy", "Unsend", "Delete message", "Cancel ride", "Block", "Report", "Log out", "Share to story")) {
+            assertTrue(hard, AppGuard.isHardRiskyTarget(hard))
+        }
+        for (nonHard in listOf("Book Auto", "Book Cab Economy", "Call Ashu", "Confirm pickup", "Messages", "Share")) {
+            assertFalse(nonHard, AppGuard.isHardRiskyTarget(nonHard))
+        }
 
         assertTrue(AppGuard.isLinkTarget("https://example.com/x", "com.whatsapp"))
         assertFalse(AppGuard.isLinkTarget("https://example.com/x", "com.android.chrome"))
@@ -201,6 +212,34 @@ class WritingTest {
 
         val actSlide = Incoming.Act(text = "ब्राइटनेस बढ़ा रहा हूँ।", audio = null, action = "slide", target = 1, direction = "right", percent = 100)
         assertEquals(100, actSlide.percent)
+        assertEquals(-1, actDefault.hour)
+        assertEquals(-1, actDefault.minute)
+
+        val actAlarm = Incoming.Act(text = "अलार्म लगा रहा हूँ।", audio = null, action = "set_alarm", hour = 7, minute = 30, days = listOf(1, 2, 3, 4, 5, 6, 7))
+        assertEquals(7, actAlarm.hour)
+        assertEquals(30, actAlarm.minute)
+        assertEquals(listOf(1, 2, 3, 4, 5, 6, 7), actAlarm.days)
+        assertEquals(emptyList<Int>(), actDefault.days)
+    }
+
+    @Test
+    fun `shouldWatchScreen prevents self-interruption while speaking questions or confirmations`() {
+        // Speaking a question (listen=true) or risky offer must NOT watch screen changes and cut off Madad's own voice.
+        assertFalse(shouldWatchScreen(canPickText = false, isWatching = false, isSpeaking = true, understood = true, expectingAnswer = true, hasOffer = false))
+        assertFalse(shouldWatchScreen(canPickText = false, isWatching = false, isSpeaking = true, understood = true, expectingAnswer = false, hasOffer = true))
+        // Reading text aloud stays quiet too.
+        assertFalse(shouldWatchScreen(canPickText = true, isWatching = true, isSpeaking = false, understood = true, expectingAnswer = false, hasOffer = false))
+        // Normal guided speaking or WATCHING mode watches as expected.
+        assertTrue(shouldWatchScreen(canPickText = false, isWatching = false, isSpeaking = true, understood = true, expectingAnswer = false, hasOffer = false))
+        assertTrue(shouldWatchScreen(canPickText = false, isWatching = true, isSpeaking = false, understood = true, expectingAnswer = false, hasOffer = false))
+    }
+
+    @Test
+    fun `ApprovedCommit is scoped to the same app and expires cleanly`() {
+        val commit = ApprovedCommit(app = "com.rapido.passenger", expiresAt = 10_000L)
+        assertTrue(commit.matches("com.rapido.passenger", now = 9_999L))
+        assertFalse(commit.matches("com.rapido.passenger", now = 10_000L))
+        assertFalse(commit.matches("com.whatsapp", now = 5_000L))
     }
 
     @Test
@@ -247,6 +286,41 @@ class WritingTest {
         assertFalse(AppGuard.mayWriteAutonomous("com.phonepe.app", "PhonePe", listOf("Search"), true, isSearchAction = true))
         assertFalse(AppGuard.mayWriteAutonomous("com.android.settings", "Settings", listOf("Search"), true, isSearchAction = true))
         assertFalse(AppGuard.mayWriteAutonomous("com.twitter.android", "X", listOf("Search"), isPlainText = false, isSearchAction = true))
+
+        // Rapido gives its box for the place no name. Only in such an app that is enough, and never for a secret.
+        assertTrue(AppGuard.mayWriteAutonomous("com.rapido.passenger", "Rapido", emptyList(), true, allowChat = true, isSearchAction = false))
+        assertFalse(AppGuard.mayWriteAutonomous("com.rapido.passenger", "Rapido", emptyList(), true, allowChat = false, isSearchAction = false))
+        assertFalse(AppGuard.mayWriteAutonomous("com.rapido.passenger", "Rapido", listOf("Enter OTP"), true, allowChat = true, isSearchAction = false))
+        assertFalse(AppGuard.mayWriteAutonomous("com.whatsapp", "WhatsApp", emptyList(), true, allowChat = true, isSearchAction = false))
+        assertFalse(AppGuard.mayWriteAutonomous("com.example.shop", "Shop", emptyList(), true, allowChat = true, isSearchAction = false))
+    }
+
+    @Test
+    fun `what is written in a box is not its name`() {
+        val old = "Phone Market, Bhavnagar, PIN 364001"
+        assertEquals(listOf("Drop location"), withoutContent(listOf("Drop location", old, "PIN 364001"), old))
+        assertEquals(listOf("Enter OTP"), withoutContent(listOf("Enter OTP"), "Himalaya Mall"))
+        assertEquals(listOf("Enter OTP"), withoutContent(listOf("Enter OTP"), ""))
+        // The label on the screen hides what looks like a code.
+        assertEquals("Phone Market, Bhavnagar, PIN ••••", AppGuard.hideCodes(old))
+        assertEquals(listOf("Drop location"), withoutContent(listOf("Drop location", AppGuard.hideCodes(old)), old))
+        // Without its content left out, this box for a place would be taken for one for a PIN.
+        assertFalse(AppGuard.mayWriteAutonomous("com.rapido.passenger", "Rapido", listOf(old), true, allowChat = true))
+        assertTrue(AppGuard.mayWriteAutonomous("com.rapido.passenger", "Rapido", withoutContent(listOf(old), old), true, allowChat = true))
+    }
+
+    @Test
+    fun `a stop of a ride may be removed without asking, and nothing else`() {
+        for (safe in listOf("remove stop", "Remove stop 1", "Remove Stops")) assertFalse(safe, AppGuard.isRiskyTarget(safe))
+        for (risky in listOf("Remove", "Remove chat", "Remove stopwatch", "Delete stop", "Book Bike")) assertTrue(risky, AppGuard.isRiskyTarget(risky))
+    }
+
+    @Test
+    fun `the middle of the screen is touched only where a video call can be`() {
+        assertTrue(AppGuard.mayBeVideoCall("com.whatsapp", listOf("text", "image")))
+        assertFalse(AppGuard.mayBeVideoCall("com.whatsapp", listOf("text", "input")))
+        assertFalse(AppGuard.mayBeVideoCall("com.whatsapp", List(12) { "button" }))
+        assertFalse(AppGuard.mayBeVideoCall("com.rapido.passenger", listOf("text")))
     }
 
     @Test

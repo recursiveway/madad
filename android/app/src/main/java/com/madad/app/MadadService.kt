@@ -26,6 +26,24 @@ import org.json.JSONObject
 const val TAG = "Madad"
 
 /**
+ * True when Madad should watch accessibility screen changes and forward them to the server.
+ * Never watches while reading text aloud, or while speaking a question/confirmation where Madad
+ * is waiting for the user's answer (preventing self-interruption from background UI animations).
+ */
+internal fun shouldWatchScreen(
+    canPickText: Boolean,
+    isWatching: Boolean,
+    isSpeaking: Boolean,
+    understood: Boolean,
+    expectingAnswer: Boolean,
+    hasOffer: Boolean,
+): Boolean {
+    if (canPickText) return false
+    if (isWatching) return true
+    return isSpeaking && understood && !expectingAnswer && !hasOffer
+}
+
+/**
  * Runs one task from the button press to "ho gaya":
  *
  *     press -> LISTENING -> THINKING -> SPEAKING -> WATCHING -> (screen changes) -> CHECKING -> SPEAKING -> ...
@@ -137,6 +155,10 @@ class MadadService : AccessibilityService() {
     private var taskApproved = false
     private var pendingRiskyTarget: ApprovedRisky? = null
     private var approvedRisky: ApprovedRisky? = null
+    private var approvedCommit: ApprovedCommit? = null
+
+    /** True while Madad is speaking a question or confirmation that expects the user's answer next. */
+    private var expectingAnswer = false
 
     /** True after Madad read an on-screen text block/article, offering picker and scroll-read actions. */
     private var canPickText = false
@@ -174,10 +196,7 @@ class MadadService : AccessibilityService() {
                 textPicker?.veil(on)
                 card?.veil(on)
             },
-            passTouches = { on ->
-                card?.passTouches(on)
-                button?.passTouches(on)
-            },
+            passTouches = { on -> listOf(card?.passTouches(on), button?.passTouches(on)).any { it == true } },
         )
         detach()
         // Each later window is above the earlier ones: glow -> ring -> textPicker -> card -> button.
@@ -190,10 +209,10 @@ class MadadService : AccessibilityService() {
             override fun onLaidOut() = arrange()
             override fun onPhoto(jpeg: ByteArray) = if (mode == Mode.PHOTO) sendPhoto(jpeg) else Unit
             override fun onFailed() = if (mode == Mode.PHOTO) giveUp(Phrase.FAILED) else Unit
-            override fun onLeft() = if (mode == Mode.PHOTO) onStop() else Unit
+            override fun onLeft() = if (mode == Mode.PHOTO) onStop("they left the camera") else Unit
         }
         settings.watchHidden {
-            if (settings.buttonHidden && mode != Mode.IDLE) onStop()
+            if (settings.buttonHidden && mode != Mode.IDLE) onStop("the button was hidden")
             render()
         }
         Log.i(TAG, "Ready")
@@ -277,7 +296,7 @@ class MadadService : AccessibilityService() {
         val offer = offer?.takeIf { mode != Mode.THINKING }
         if (mode == Mode.PICKING) {
             add(Card.Action("पूरा पेज पढ़ें", icon = null, big = true) { readWholePage() })
-            add(Card.Action("बंद करें", R.drawable.ic_close, onPress = ::onStop))
+            add(Card.Action("बंद करें", R.drawable.ic_close) { onStop("pressed on the card") })
             return@buildList
         }
         if (offer != null) {
@@ -294,7 +313,7 @@ class MadadService : AccessibilityService() {
                 add(Card.Action("फिर से सुनिए", R.drawable.ic_hear, onPress = ::repeat))
             }
         }
-        add(Card.Action(if (taskApproved) "रोकें" else "बंद करें", R.drawable.ic_close, onPress = ::onStop))
+        add(Card.Action(if (taskApproved) "रोकें" else "बंद करें", R.drawable.ic_close) { onStop("pressed on the card") })
     }
 
     /** Moves the card and the button away from the thing to press, and from the keyboard. */
@@ -324,7 +343,9 @@ class MadadService : AccessibilityService() {
         }
     }
 
-    private fun onStop() {
+    /** Ends the task without a word. [why] is for the log, because nothing else tells it afterwards. */
+    private fun onStop(why: String) {
+        Log.i(TAG, "Stopped in $mode: $why")
         endTask()
         rest()
     }
@@ -333,6 +354,7 @@ class MadadService : AccessibilityService() {
     private fun answer(yes: Boolean) {
         val offer = offer ?: return
         this.offer = null
+        expectingAnswer = false
         applyApproval(offer, yes)
         stopSpeech()
         said = null
@@ -350,7 +372,13 @@ class MadadService : AccessibilityService() {
         when (offer.kind) {
             "task" -> taskApproved = yes
             "risky" -> {
-                approvedRisky = if (yes) pendingRiskyTarget else null
+                val approved = if (yes) pendingRiskyTarget else null
+                approvedRisky = approved
+                approvedCommit = if (approved != null && approved.text.isNotBlank() && !AppGuard.isHardRiskyTarget(approved.text)) {
+                    ApprovedCommit(approved.app, now() + APPROVED_COMMIT_MS)
+                } else {
+                    null
+                }
                 pendingRiskyTarget = null
             }
             else -> allowed = if (yes) offer.write else ""
@@ -469,6 +497,7 @@ class MadadService : AccessibilityService() {
     /** With [answering], they are asked something, and the question stays on the card meanwhile. */
     private fun listen(answering: Boolean = false) {
         stopSpeech()
+        expectingAnswer = false
         textPicker?.hide()
         canPickText = false
         canReadMore = false
@@ -497,10 +526,11 @@ class MadadService : AccessibilityService() {
             val about = phone.await()
             earlier = Earlier.recent(earlier, now())
             val pendingOffer = offer
-            // Skip screenshot capture when autonomous mode only needs understand() / yes-no (saves ~400-800ms + ~200KB).
+            // Capture screenshot on fresh autonomous utterances so safe navigation can execute on turn 1 immediately.
             val needsPicture = !settings.autonomousMode ||
-                (taskApproved && pendingOffer == null) ||
-                (pendingOffer != null && pendingOffer.kind == "task" && pendingOffer.needsScreen)
+                pendingOffer == null ||
+                pendingOffer.kind == "risky" ||
+                (pendingOffer.kind == "task" && pendingOffer.needsScreen)
             if (needsPicture) {
                 askWithPicture(Mode.THINKING, includeDeviceState = true) {
                     Outgoing.speak(request, settings.people, about, earlier, now(), it, settings.autonomousMode)
@@ -626,7 +656,7 @@ class MadadService : AccessibilityService() {
         when {
             howToTake != null -> takePhoto(howToTake) // The camera closed when they pressed the button.
             understood -> watch()
-            inMoneyApp || deviceLocked -> onStop()
+            inMoneyApp || deviceLocked -> onStop("a money app or the lock screen")
             else -> {
                 endTask()
                 enter(Mode.CLOSING) {
@@ -646,6 +676,34 @@ class MadadService : AccessibilityService() {
         enter(Mode.IDLE) {}
     }
 
+    /**
+     * Actively waits for a loading screen/spinner during an autonomous task: keeps the active glow on,
+     * exits early as soon as the UI changes and settles, or re-sends the screen after [AUTO_WAIT_MAX] (1.6s)
+     * even if the app didn't emit a digest-changing accessibility event (e.g. YouTube feeds/spinners).
+     */
+    private fun waitAutonomous() = enter(Mode.THINKING) {
+        val beforeSeq = uiEventSeq
+        val beforeDigest = lastScreen?.digest
+        val started = now()
+        delay(AUTO_WAIT_MIN)
+        while (now() - started < AUTO_WAIT_MAX) {
+            val sawEvent = uiEventSeq != beforeSeq
+            val quietFor = now() - lastUiEventAt
+            if (sawEvent && quietFor >= 280L) {
+                val probe = reader.read(includeDeviceState = false) ?: return@enter refuse()
+                if (probe.digest != beforeDigest) {
+                    val screen = reader.withPicture(probe) ?: return@enter refuse()
+                    lastScreen = screen
+                    return@enter sendAndWait(Outgoing.screen(screen, Why.CHANGED), ANSWER_TIMEOUT)
+                }
+            }
+            delay(150L)
+        }
+        val screen = reader.readWithPicture(includeDeviceState = false) ?: return@enter refuse()
+        lastScreen = screen
+        sendAndWait(Outgoing.screen(screen, Why.CHANGED), ANSWER_TIMEOUT)
+    }
+
     /** Waits for the screen to change. If nothing happens, asks for simpler words, then gives up. */
     private fun watch() = enter(Mode.WATCHING) {
         lookSoon() // It may have changed while Madad was speaking.
@@ -657,11 +715,18 @@ class MadadService : AccessibilityService() {
             return@enter ask(Mode.CHECKING, screen) { Outgoing.screen(it, Why.STUCK) }
         }
         delay(lastSpokeAt + GIVE_UP_AFTER - now())
-        if (inMoneyApp || deviceLocked) onStop() else giveUp(Phrase.RESTING)
+        if (inMoneyApp || deviceLocked) onStop("a money app or the lock screen") else giveUp(Phrase.RESTING)
     }
 
-    /** While Madad speaks during a task too, because they may press before the sentence ends. */
-    private fun isLooking() = mode == Mode.WATCHING || (mode == Mode.SPEAKING && understood)
+    /** Watches screen changes during active guidance, never while reading text aloud or awaiting a spoken answer. */
+    private fun isLooking() = shouldWatchScreen(
+        canPickText = canPickText,
+        isWatching = mode == Mode.WATCHING,
+        isSpeaking = mode == Mode.SPEAKING,
+        understood = understood,
+        expectingAnswer = expectingAnswer,
+        hasOffer = offer != null,
+    )
 
     private fun lookSoon() {
         if (look?.isActive == true) {
@@ -731,6 +796,32 @@ class MadadService : AccessibilityService() {
     private fun playMedia(packageName: String, query: String) =
         open("media playback", isThere = { now, before -> now.app == packageName || isAnotherApp(now, before) }, reportActed = true) {
             start(device.playMediaIntent(packageName, query))
+        }
+
+    /** Opens the Phone dialer pre-filled with [name]'s saved number (does not dial until the user confirms Call). */
+    private fun dialPerson(name: String) {
+        wanted = name
+        open(
+            "the dialer",
+            isThere = { now, before ->
+                isAnotherApp(now, before) || now.app.contains("dialer", ignoreCase = true) || now.app.contains("phone", ignoreCase = true)
+            },
+            reportActed = true,
+        ) {
+            settings.people.firstOrNull { it.name == name && it.canOpen }?.dial(this) == true
+        }
+    }
+
+    /** Creates an alarm via Android's standard ACTION_SET_ALARM intent (opens the Clock app to confirm/show it). */
+    private fun setAlarm(hour: Int, minute: Int, days: List<Int>, message: String) =
+        open(
+            "the alarm",
+            isThere = { now, before ->
+                isAnotherApp(now, before) || now.app.contains("clock", ignoreCase = true) || now.app.contains("alarm", ignoreCase = true)
+            },
+            reportActed = true,
+        ) {
+            start(device.setAlarmIntent(hour, minute, days, message))
         }
 
     /** Some apps show one of another app first, for example to sign in. While something loads, there is no app at all. */
@@ -812,7 +903,9 @@ class MadadService : AccessibilityService() {
      * apps, and message links stay strictly blocked.
      */
     private fun execute(act: Incoming.Act) {
+        expectingAnswer = false
         val approved = approvedRisky
+        val commit = approvedCommit
         if (act.risky) approvedRisky = null
         if ((!taskApproved && approved == null) || (act.risky && approved == null)) {
             Log.w(TAG, "Refused unapproved autonomous action: ${act.action} (risky=${act.risky})")
@@ -832,35 +925,36 @@ class MadadService : AccessibilityService() {
         when (act.action) {
             "open_app" -> openApp(act.app, reportActed = true, skipPicture = act.openOnly)
             "play_media" -> playMedia(act.app, act.write)
+            "dial" -> dialPerson(act.app)
+            "set_alarm" -> setAlarm(act.hour, act.minute, act.days, act.write)
             "open_chat" -> openChat(act.app, reportActed = true)
             "open_setting" -> openSetting(act.app, reportActed = true)
             else -> enter(Mode.THINKING) {
                 val label = labelNumber(act.target)
                 val beforeSeq = uiEventSeq
+                if (label != null && act.action in AIMED) aimAt(label)
                 val ok = when (act.action) {
                     "tap" -> {
-                        if (label != null) {
-                            pointAt(label)
-                            delay(RING_PREVIEW)
+                        val tapped = if (act.target == 0) {
+                            reader.showCallButtons(lastScreen)
+                        } else {
+                            label != null && reader.tap(
+                                label,
+                                approvedRisky = approved,
+                                approvedCommit = commit,
+                                expectRiskyMatch = act.risky,
+                                lastScreen = lastScreen,
+                            )
                         }
-                        val tapped = label != null && reader.tap(
-                            label,
-                            approvedRisky = approved,
-                            expectRiskyMatch = act.risky,
-                            lastScreen = lastScreen,
-                        )
                         pointAt(null)
                         if (tapped) waitForUiSettle(beforeSeq, minWaitMs = 200L, quietMs = 220L, maxWaitMs = ACT_SETTLE)
                         tapped
                     }
                     "hold" -> {
-                        if (label != null) {
-                            pointAt(label)
-                            delay(RING_PREVIEW)
-                        }
                         val held = label != null && reader.hold(
                             label,
                             approvedRisky = approved,
+                            approvedCommit = commit,
                             expectRiskyMatch = act.risky,
                             lastScreen = lastScreen,
                         )
@@ -869,10 +963,6 @@ class MadadService : AccessibilityService() {
                         held
                     }
                     "slide" -> {
-                        if (label != null) {
-                            pointAt(label)
-                            delay(RING_PREVIEW)
-                        }
                         val slid = label != null && reader.slide(
                             label,
                             direction = act.direction.ifEmpty { "right" },
@@ -883,9 +973,14 @@ class MadadService : AccessibilityService() {
                         slid
                     }
                     "type" -> {
-                        val wrote = label != null && reader.writeAutonomous(label, act.write, act.submit, allowChat = taskApproved)
+                        val wrote = label != null &&
+                            reader.writeAutonomous(label, act.write, act.submit, allowChat = taskApproved, lastScreen = lastScreen)
+                        pointAt(null)
                         if (wrote) {
-                            if (act.submit) {
+                            // Ride apps fetch remote place suggestions while typing — wait a bit longer so suggestions populate.
+                            if (AppGuard.isRideApp(lastScreen?.app.orEmpty())) {
+                                waitForUiSettle(beforeSeq, minWaitMs = 550L, quietMs = 350L, maxWaitMs = RIDE_SUGGESTIONS)
+                            } else if (act.submit) {
                                 waitForUiSettle(beforeSeq, minWaitMs = 320L, quietMs = 280L, maxWaitMs = SUGGESTIONS)
                             } else {
                                 // Chat/draft compose boxes do not wait for remote search suggestions.
@@ -918,6 +1013,16 @@ class MadadService : AccessibilityService() {
                 sendAndWait(Outgoing.screen(screen, Why.CHANGED, written = written, acted = ok), ANSWER_TIMEOUT)
             }
         }
+    }
+
+    /**
+     * Shows what Madad is about to touch, and moves the card and the button out of the way. Writing needs this as much as
+     * tapping: it touches a box that the phone cannot write into directly, and the card was just there.
+     */
+    private suspend fun aimAt(label: Label) {
+        pointAt(label)
+        delay(RING_PREVIEW)
+        Log.i(TAG, "Aiming at ${target ?: label.box}, card at ${card?.area}")
     }
 
     // --- Writing ---
@@ -1014,6 +1119,8 @@ class MadadService : AccessibilityService() {
         taskApproved = false
         pendingRiskyTarget = null
         approvedRisky = null
+        approvedCommit = null
+        expectingAnswer = false
         canPickText = false
         canReadMore = false
         lastReadUsedPicture = false
@@ -1032,14 +1139,18 @@ class MadadService : AccessibilityService() {
         when (message) {
             is Incoming.Heard -> {
                 understood = true
+                expectingAnswer = false
                 earlier = Earlier.recent(earlier + Earlier(now(), message.text, lastScreen?.appName.orEmpty()), now())
                 val pendingOffer = offer
                 offer = null
                 if (pendingOffer != null) {
                     applyApproval(pendingOffer, message.allows)
                 } else {
-                    // Single-use risky approval never survives a new spoken utterance.
+                    // Pressing Madad + speaking authorizes safe autonomous navigation/preparation immediately.
+                    // Irreversible commits still require a separate risky-action approval.
+                    if (settings.autonomousMode) taskApproved = true
                     approvedRisky = null
+                    approvedCommit = null
                     pendingRiskyTarget = null
                 }
                 howToTake = null
@@ -1063,11 +1174,13 @@ class MadadService : AccessibilityService() {
             }
             is Incoming.Say -> {
                 offer = message.offer.takeIf { !message.done }
+                expectingAnswer = !message.done && (message.listen || offer != null)
                 when (offer?.kind) {
                     "task" -> {
                         taskApproved = false
                         pendingRiskyTarget = null
                         approvedRisky = null
+                        approvedCommit = null
                     }
                     "risky" -> {
                         approvedRisky = null
@@ -1132,7 +1245,7 @@ class MadadService : AccessibilityService() {
             }
             is Incoming.Wait -> {
                 labelNumber(message.target)?.let(::pointAt)
-                watch()
+                if (taskApproved && !canPickText) waitAutonomous() else watch()
             }
             Incoming.NeedPicture -> readWholePage(forcePicture = true)
             Incoming.ReadScroll -> scrollAndReadMore()
@@ -1208,10 +1321,15 @@ class MadadService : AccessibilityService() {
         const val ALREADY_OPEN = 1_500L
         const val CHECK_OPEN = 180L
         const val FOLLOW = 300L
+        val AIMED = setOf("tap", "hold", "slide", "type")
         const val RING_PREVIEW = 120L // Brief ring highlight so the user sees what Madad is tapping.
         const val NO_EVENT_WAIT = 800L // Give slow apps time to emit their first UI event before moving on.
         const val ACT_SETTLE = 950L // Upper bound for event-driven settle after an autonomous tap/swipe/back.
+        const val AUTO_WAIT_MIN = 700L // Minimum pause when server returns Wait on a loading spinner in autonomous mode.
+        const val AUTO_WAIT_MAX = 1_600L // Maximum wait before re-capturing and re-sending the screen in autonomous mode.
         const val SUGGESTIONS = 1_100L // Upper bound for search suggestions after submitting a query.
+        const val RIDE_SUGGESTIONS = 1_600L // Ride-app place autocomplete takes longer over mobile networks.
+        const val APPROVED_COMMIT_MS = 45_000L // Same-app continuation window after approving a non-hard-risky commit.
         const val CARD_STAYS = 5_000L
 
         const val WRITING_LINE = 64 // dp

@@ -75,7 +75,7 @@ class Card(private val context: Context) {
         addView(buttons)
     }
 
-    private val root = object : LinearLayout(context) {
+    private val root = object : OverlayRoot(context) {
         override fun onInterceptTouchEvent(event: MotionEvent) = drag(event)
 
         /** The scroll view asks for the finger even when there is nothing to scroll. */
@@ -199,12 +199,15 @@ class Card(private val context: Context) {
         if (root.visibility != View.GONE) root.visibility = if (on) View.INVISIBLE else View.VISIBLE
     }
 
-    /** Lets synthetic accessibility gestures pass straight through the card without flickering it. */
-    fun passTouches(on: Boolean) {
+    /** Lets Madad's own gestures through to the app. True if the card has caught one since the last call. See [OverlayRoot]. */
+    fun passTouches(on: Boolean): Boolean {
+        root.letsThrough = on
         val next = if (on) place.flags or LayoutParams.FLAG_NOT_TOUCHABLE else place.flags and LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-        if (next == place.flags) return
-        place.flags = next
-        if (root.isAttachedToWindow) windows.updateViewLayout(root, place)
+        if (next != place.flags) {
+            place.flags = next
+            if (root.isAttachedToWindow) windows.updateViewLayout(root, place)
+        }
+        return root.takeCaught()
     }
 
     /**

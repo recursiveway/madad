@@ -8,10 +8,12 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.view.Display
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
+import android.widget.LinearLayout
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import kotlin.math.abs
@@ -46,6 +48,36 @@ fun Context.safeArea(): IntRect {
     }
     val density = resources.displayMetrics.density
     return IntRect(0, (28 * density).toInt(), size.x, size.y - (48 * density).toInt())
+}
+
+/**
+ * The root of a window of ours with something to press in it. While Madad itself touches the screen, the window lets
+ * touches through to the app. Android needs a moment for that, and a tap that came too early landed on "रोकें" and ended
+ * the task. So a touch that starts here meanwhile is thrown away, and [takeCaught] tells that the app never got it.
+ */
+open class OverlayRoot(context: Context) : LinearLayout(context) {
+    var letsThrough = false
+    private var caught = false
+    private var dropping = false
+
+    /** True if a touch was thrown away since this was asked last. */
+    fun takeCaught(): Boolean = caught.also { caught = false }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            dropping = letsThrough
+            if (dropping) caught = true
+        }
+        return dropping || super.dispatchTouchEvent(event)
+    }
+}
+
+/** True if [a] and [b] are one thing, such as a box and the words in it. The box under it is another one, however near. */
+fun isSameBox(a: IntRect, b: IntRect): Boolean {
+    if (a.isEmpty || b.isEmpty || !a.overlaps(b)) return false
+    val shared = a.intersect(b)
+    val smaller = minOf(a.width.toLong() * a.height, b.width.toLong() * b.height)
+    return shared.width.toLong() * shared.height * 2 >= smaller
 }
 
 /** A window over all apps, placed from the top left corner of the display, as [displaySize] measures it. */

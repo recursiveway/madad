@@ -335,6 +335,23 @@ class DeviceReader(private val context: Context) {
         return appToOpen(packageName)
     }
 
+    /**
+     * Creates an explicit Clock alarm intent for [hour]:[minute] (24-hour clock) with optional repeating [days]
+     * (Android Calendar constants 1=Sun..7=Sat) when a Clock app handles ACTION_SET_ALARM.
+     */
+    fun setAlarmIntent(hour: Int, minute: Int, days: List<Int> = emptyList(), message: String = ""): Intent? {
+        if (hour !in 0..23 || minute !in 0..59) return null
+        val validDays = days.filter { it in 1..7 }.distinct()
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour)
+            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+            if (validDays.isNotEmpty()) putIntegerArrayListExtra(AlarmClock.EXTRA_DAYS, ArrayList(validDays))
+            if (message.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, message)
+        }
+        return intent.takeIf { read { context.packageManager.resolveActivity(it, PackageManager.MATCH_DEFAULT_ONLY) } != null }
+    }
+
     private fun ringtoneTitle(): String? = read {
         val chosen = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_RINGTONE) ?: return null
         val known = ringtone?.takeIf { it.first == chosen.toString() }

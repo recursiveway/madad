@@ -4,6 +4,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaceTest {
@@ -46,5 +47,15 @@ class PlaceTest {
         val target = IntRect(0, 900, 1000, 1200)
         val rest = listOf(IntRect(0, 100, 1000, 899), IntRect(0, 1201, 1000, 2000))
         assertFalse(rect(spot(target, *rest.toTypedArray())).overlaps(target))
+    }
+
+    @Test
+    fun `a box and its words are one thing, and the box right above it is not`() {
+        val drop = IntRect(60, 420, 1020, 540)
+        assertTrue(isSameBox(drop, IntRect(140, 450, 500, 510))) // The words in it.
+        assertTrue(isSameBox(IntRect(0, 400, 1080, 560), drop)) // The row around it.
+        assertFalse(isSameBox(drop, IntRect(60, 290, 1020, 410))) // Where they are, only 10 pixels above.
+        assertFalse(isSameBox(drop, IntRect(60, 310, 1020, 430))) // The edges may overlap a little.
+        assertFalse(isSameBox(drop, IntRect.Zero))
     }
 }

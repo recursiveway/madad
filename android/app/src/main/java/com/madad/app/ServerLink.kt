@@ -52,7 +52,7 @@ class ServerLink(
     private var question: JSONObject? = null
     private var id = 0
     private var seen = 0
-    private var triesLeft = 0
+    private var retryIndex = 0
 
     /** Opens the TLS + WebSocket connection early (e.g. while the user speaks) so sending has zero connect delay. */
     fun preconnect() {
@@ -62,7 +62,7 @@ class ServerLink(
     fun ask(question: JSONObject) {
         this.question = question.put("id", ++id)
         seen = 0
-        triesLeft = TRIES
+        retryIndex = 0
         deliver()
     }
 
@@ -88,6 +88,7 @@ class ServerLink(
     private fun receive(id: Int?, message: Incoming) {
         if (question == null || (id != null && id != this.id)) return // An answer to an older question.
         seen++
+        retryIndex = 0
         if (message.isLast) question = null
         onMessage(message)
     }
@@ -96,11 +97,12 @@ class ServerLink(
         if (closed || which !== socket) return
         socket = null
         if (question == null) return // Nothing is missing yet. The next question connects again.
-        if (refused || triesLeft-- <= 0) {
+        if (refused || retryIndex >= RETRY_DELAYS.size) {
             closed = true
             onLost()
         } else {
-            main.postDelayed({ if (!closed && socket == null) deliver() }, RETRY_AFTER)
+            val delayMs = RETRY_DELAYS[retryIndex++]
+            main.postDelayed({ if (!closed && socket == null) deliver() }, delayMs)
         }
     }
 
@@ -130,8 +132,8 @@ class ServerLink(
     ).also { socket = it }
 
     private companion object {
-        const val TRIES = 4
-        const val RETRY_AFTER = 1_500L
+        // Exponential backoff across brief mobile/tunnel drops (19s total tolerance before giving up).
+        val RETRY_DELAYS = longArrayOf(1_000L, 2_000L, 3_000L, 5_000L, 8_000L)
     }
 }
 

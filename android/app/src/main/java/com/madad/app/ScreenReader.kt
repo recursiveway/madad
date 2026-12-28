@@ -24,6 +24,7 @@ import android.text.InputType
 import android.util.Base64
 import android.util.Log
 import android.view.Display
+import android.view.inputmethod.EditorInfo
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.accessibility.AccessibilityWindowInfo
@@ -76,6 +77,13 @@ internal fun isPlainText(inputType: Int): Boolean {
     )
 }
 
+/** [names] without those that are only what is written in the box, [content]. In a label, codes in it are hidden already. */
+internal fun withoutContent(names: List<String>, content: String): List<String> {
+    if (content.isBlank()) return names
+    val written = listOf(content, AppGuard.hideCodes(content))
+    return names.filterNot { name -> name.isNotBlank() && written.any { it.contains(name.trim(), ignoreCase = true) } }
+}
+
 /**
  * Something to drag, going by its class name, whether it has a range, and what can be done with it. A loading
  * bar, a bar that shows the free storage and the stars of a rating have a range too, but nobody drags those.
@@ -102,11 +110,17 @@ data class ApprovedRisky(val app: String, val text: String, val role: String, va
     }
 }
 
+/** Short same-app window after approving a non-hard-risky commit (e.g. ride booking / call) so follow-up steps aren't blocked. */
+data class ApprovedCommit(val app: String, val expiresAt: Long) {
+    fun matches(app: String, now: Long): Boolean = this.app == app && now < expiresAt
+}
+
 class ScreenReader(
     private val service: AccessibilityService,
     private val deviceState: () -> DeviceState,
     private val veil: (on: Boolean) -> Unit,
-    private val passTouches: (on: Boolean) -> Unit = {},
+    /** Lets Madad's own gestures through its windows. True if one of these has caught a gesture since the last call. */
+    private val passTouches: (on: Boolean) -> Boolean = { false },
 ) {
     private val settingsApps by lazy { SettingDestination.settingsApps(service) }
     private val keyguard by lazy { service.getSystemService(KeyguardManager::class.java) }
@@ -249,47 +263,83 @@ class ScreenReader(
         false
     }
 
-    private fun boxNames(node: AccessibilityNodeInfo): List<String> {
+    /** True for standard EditText nodes as well as custom/Compose inputs that accept ACTION_SET_TEXT. */
+    private fun isEditableInput(node: AccessibilityNodeInfo): Boolean =
+        !node.isPassword && (node.isEditable || AccessibilityAction.ACTION_SET_TEXT in node.actionList)
+
+    /**
+     * What a box is called. [extra] is what stands on the screen there. What they or Madad wrote in the box is no name of
+     * it: an address with "PIN 364001" does not make it a box for a PIN.
+     */
+    private fun boxNames(node: AccessibilityNodeInfo, extra: List<String> = emptyList()): List<String> {
         // Without a hint of its own, an app may put the hint in as a text.
         val hint = if (node.isShowingHintText) node.text else node.hintText
-        return listOfNotNull(hint, node.contentDescription, node.viewIdResourceName).map { it.toString() }
+        val content = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+        return (listOfNotNull(hint, node.contentDescription, node.viewIdResourceName).map { it.toString() } + withoutContent(extra, content))
+            .filter { it.isNotBlank() }
     }
 
     private fun mayWriteIn(node: AccessibilityNodeInfo, app: String): Boolean {
-        if (!node.isEditable || node.isPassword || !node.isEnabled) return false
+        if (!isEditableInput(node) || !node.isEnabled) return false
         return AppGuard.mayWriteIn(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps)
     }
 
-    private fun mayWriteAutonomous(node: AccessibilityNodeInfo, app: String, allowChat: Boolean, isSearchAction: Boolean = false): Boolean {
-        if (!node.isEditable || node.isPassword || !node.isEnabled) return false
-        return AppGuard.mayWriteAutonomous(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps, allowChat, isSearchAction)
+    private fun mayWriteAutonomous(
+        node: AccessibilityNodeInfo,
+        app: String,
+        allowChat: Boolean,
+        isSearchAction: Boolean = false,
+        extraNames: List<String> = emptyList(),
+    ): Boolean {
+        if (!isEditableInput(node) || !node.isEnabled) return false
+        return AppGuard.mayWriteAutonomous(app, appName(app), boxNames(node, extraNames), isPlainText(node.inputType), settingsApps, allowChat, isSearchAction)
     }
 
-    private fun maySubmitAutonomous(node: AccessibilityNodeInfo, app: String, isSearchAction: Boolean = false): Boolean {
-        if (!node.isEditable || node.isPassword || !node.isEnabled) return false
-        return AppGuard.maySubmitBox(app, appName(app), boxNames(node), isPlainText(node.inputType), settingsApps, isSearchAction)
+    private fun maySubmitAutonomous(
+        node: AccessibilityNodeInfo,
+        app: String,
+        isSearchAction: Boolean = false,
+        extraNames: List<String> = emptyList(),
+    ): Boolean {
+        if (!isEditableInput(node) || !node.isEnabled) return false
+        return AppGuard.maySubmitBox(app, appName(app), boxNames(node, extraNames), isPlainText(node.inputType), settingsApps, isSearchAction)
     }
 
     /** Finds an enabled editable node starting from [root] (self or nested EditText inside a clickable search wrapper). */
-    private fun findEditableNode(root: AccessibilityNodeInfo?, maxDepth: Int = 4, maxVisited: Int = 40): AccessibilityNodeInfo? {
-        if (root == null) return null
+    private fun findEditableNode(root: AccessibilityNodeInfo?, maxDepth: Int = 4, maxVisited: Int = 40): AccessibilityNodeInfo? =
+        findEditableNodes(root, maxDepth, maxVisited, most = 1).firstOrNull()
+
+    private fun findEditableNodes(root: AccessibilityNodeInfo?, maxDepth: Int, maxVisited: Int, most: Int): List<AccessibilityNodeInfo> {
+        val found = ArrayList<AccessibilityNodeInfo>()
+        if (root == null) return found
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         queue.add(root to 0)
         var visited = 0
         while (queue.isNotEmpty() && visited < maxVisited) {
             val (node, depth) = queue.removeFirst()
             visited++
-            if (node.isEditable && node.isEnabled && !node.isPassword && node.isVisibleToUser) return node
+            if (isEditableInput(node) && node.isEnabled && node.isVisibleToUser) {
+                found += node
+                if (found.size >= most) return found
+                continue
+            }
             if (depth >= maxDepth) continue
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { queue.add(it to depth + 1) }
             }
         }
-        return null
+        return found
     }
 
-    /** Polls briefly for a newly mounted/focused editable search box after tapping an animated search pill (e.g. IG Explore, X). */
+    private fun boundsOf(node: AccessibilityNodeInfo) = Rect().also(node::getBoundsInScreen).toIntRect()
+
+    /**
+     * Polls briefly for a newly mounted/focused editable search box after tapping an animated search pill (e.g. IG Explore, X).
+     * [exclude] is a box that is known to be another one. Of several boxes, only the one at [at] is right: in a ride app
+     * the box for where they are stands right above the one for where they go.
+     */
     private suspend fun waitForSpawnedEditBox(
+        at: Rect,
         attempts: Int = 10,
         stepMs: Long = 110L,
         exclude: AccessibilityNodeInfo? = null,
@@ -299,11 +349,13 @@ class ScreenReader(
             if (isBlockedWindow()) return null
             val root = windowInUse()?.let(::freshRoot) ?: continue
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?.takeIf { it.isEditable && it.isEnabled && !it.isPassword && (exclude == null || it != exclude) }
+                ?.takeIf { isEditableInput(it) && it.isEnabled && (exclude == null || it != exclude) }
             if (focused != null) return focused
-            val found = findEditableNode(root, maxDepth = 16, maxVisited = 250)
-                ?.takeIf { exclude == null || it != exclude }
+            val boxes = findEditableNodes(root, maxDepth = 16, maxVisited = 250, most = 6)
+            val found = boxes.firstOrNull { it != exclude && isSameBox(boundsOf(it), at.toIntRect()) } ?: boxes.singleOrNull()?.takeIf { it != exclude }
             if (found != null) return found
+            // The keyboard is open, and still there is no box: this app does not tell about it, so more waiting is no use.
+            if (attempt >= 3 && boxes.isEmpty() && isKeyboardConnected()) return null
         }
         return null
     }
@@ -316,22 +368,39 @@ class ScreenReader(
     suspend fun tap(
         label: Label,
         approvedRisky: ApprovedRisky? = null,
+        approvedCommit: ApprovedCommit? = null,
         expectRiskyMatch: Boolean = false,
         lastScreen: Screen? = null,
-    ): Boolean = press(label, longPress = false, approvedRisky = approvedRisky, expectRiskyMatch = expectRiskyMatch, lastScreen = lastScreen)
+    ): Boolean = press(
+        label,
+        longPress = false,
+        approvedRisky = approvedRisky,
+        approvedCommit = approvedCommit,
+        expectRiskyMatch = expectRiskyMatch,
+        lastScreen = lastScreen,
+    )
 
     /** Long-presses [label] autonomously, with the same client-side safety checks as [tap]. */
     suspend fun hold(
         label: Label,
         approvedRisky: ApprovedRisky? = null,
+        approvedCommit: ApprovedCommit? = null,
         expectRiskyMatch: Boolean = false,
         lastScreen: Screen? = null,
-    ): Boolean = press(label, longPress = true, approvedRisky = approvedRisky, expectRiskyMatch = expectRiskyMatch, lastScreen = lastScreen)
+    ): Boolean = press(
+        label,
+        longPress = true,
+        approvedRisky = approvedRisky,
+        approvedCommit = approvedCommit,
+        expectRiskyMatch = expectRiskyMatch,
+        lastScreen = lastScreen,
+    )
 
     private suspend fun press(
         label: Label,
         longPress: Boolean,
         approvedRisky: ApprovedRisky?,
+        approvedCommit: ApprovedCommit?,
         expectRiskyMatch: Boolean,
         lastScreen: Screen?,
     ): Boolean = withContext(Dispatchers.Default) {
@@ -358,19 +427,17 @@ class ScreenReader(
         } else {
             read(includeDeviceState = false) ?: return@withContext false
         }
-        val hasBottomCompose = current.labels.any { other ->
-            other.role == "input" && other.box.top * 1000 / current.height.coerceAtLeast(1) > 650 &&
-                !Regex("search|find|खोज|सर्च|ढूंढ", RegexOption.IGNORE_CASE).containsMatchIn(other.text)
-        }
-        val topPm = box.top * 1000 / current.height.coerceAtLeast(1)
-        val leftPm = box.left * 1000 / current.width.coerceAtLeast(1)
-        val isRisky = AppGuard.isRiskyTarget(labelText, label.more) ||
-            AppGuard.isUnnamedRiskyIcon(labelText, label.more, topPm, leftPm, hasBottomCompose)
-        // If this tap is risky OR uses a risky approval, verify the live refreshed node still matches what was approved.
+        val isUnnamedRisky = isUnnamedRiskyIcon(labelText, label.more, box, current)
+        val isHardRisky = AppGuard.isHardRiskyTarget(labelText, label.more) || isUnnamedRisky
+        val isRisky = isHardRisky || AppGuard.isRiskyTarget(labelText, label.more)
+        // Hard-risky targets or explicit risky-approval acts ALWAYS verify the exact single-use approvedRisky node.
+        // Non-hard-risky continuations (e.g. a second "Book Cab" after adjusting pickup) may proceed under a live ApprovedCommit.
         if (isRisky || expectRiskyMatch) {
             val verifiedText = if (label.text.isNotEmpty() && liveText.isNotEmpty()) liveText else labelText
-            val matched = approvedRisky != null && approvedRisky.matches(app, verifiedText, label.role, box)
-            if (!matched) {
+            val exactMatch = approvedRisky != null && approvedRisky.matches(app, verifiedText, label.role, box)
+            val commitContinuation =
+                !isHardRisky && !expectRiskyMatch && approvedCommit != null && approvedCommit.matches(app, SystemClock.elapsedRealtime())
+            if (!exactMatch && !commitContinuation) {
                 Log.w(TAG, "Refused risky target without matching approval: app=$app text=$verifiedText")
                 return@withContext false
             }
@@ -384,12 +451,37 @@ class ScreenReader(
         dispatchTap(box.centerX().toFloat(), box.centerY().toFloat(), durationMs = if (longPress) 600L else 50L)
     }
 
+    private fun isUnnamedRiskyIcon(text: String, more: List<String>, box: Rect, screen: Screen): Boolean {
+        val hasBottomCompose = screen.labels.any { other ->
+            other.role == "input" && other.box.top * 1000 / screen.height.coerceAtLeast(1) > 650 &&
+                !Regex("search|find|खोज|सर्च|ढूंढ", RegexOption.IGNORE_CASE).containsMatchIn(other.text)
+        }
+        val topPm = box.top * 1000 / screen.height.coerceAtLeast(1)
+        val leftPm = box.left * 1000 / screen.width.coerceAtLeast(1)
+        return AppGuard.isUnnamedRiskyIcon(text, more, topPm, leftPm, hasBottomCompose)
+    }
+
+    /** Touches the middle of the screen, so that the hidden buttons of a video call come back. Does nothing anywhere else. */
+    suspend fun showCallButtons(lastScreen: Screen?): Boolean {
+        if (lastScreen == null || isBlockedWindow() || !AppGuard.mayBeVideoCall(lastScreen.app, lastScreen.labels.map { it.role })) return false
+        if (windowInUse()?.root?.packageName?.toString() != lastScreen.app) return false
+        val size = service.displaySize()
+        return dispatchTap(size.x / 2f, size.y / 2f, durationMs = 50L)
+    }
+
     /**
      * Writes [text] into [label] during an approved autonomous task, optionally submitting via IME Enter
      * ONLY in search boxes (never in chat compose boxes). Generically resolves clickable search-bar wrappers
      * (e.g. X, Instagram Explore/results pills, Launcher search) to their inner or click-spawned EditText.
+     * If the app tells Android about no box at all, the words go in the way that a keyboard writes them.
      */
-    suspend fun writeAutonomous(label: Label, text: String, submit: Boolean, allowChat: Boolean): Boolean = withContext(Dispatchers.Default) {
+    suspend fun writeAutonomous(
+        label: Label,
+        text: String,
+        submit: Boolean,
+        allowChat: Boolean,
+        lastScreen: Screen? = null,
+    ): Boolean = withContext(Dispatchers.Default) {
         if (!AppGuard.isWritable(text) || isBlockedWindow()) return@withContext false
         val target = label.press
         if (!target.refresh() || !target.isVisibleToUser) return@withContext false
@@ -399,39 +491,114 @@ class ScreenReader(
         val initialApp = target.packageName?.toString().orEmpty()
         if (AppGuard.isMoneyApp(initialApp, appName(initialApp)) || AppGuard.isSettingsApp(initialApp, settingsApps)) return@withContext false
 
-        // 1) Look for an editable node directly on label.press, label.node, or a child inside a clickable wrapper.
-        var box = findEditableNode(target)
-            ?: (if (label.node !== target && label.node.refresh()) findEditableNode(label.node) else null)
-        val safeToClickPill = !AppGuard.isRiskyTarget(label.text, label.more) && !AppGuard.isLinkTarget(label.text, initialApp)
+        val extraNames = listOfNotNull(label.text.takeIf { it.isNotBlank() }) + label.more
+        val targetRect = Rect().also(target::getBoundsInScreen)
+
+        // 1) Look for an editable node directly on label.press, label.node, a child inside a clickable wrapper,
+        // or the already-focused FOCUS_INPUT node if the blinking cursor is already inside this target box.
+        val focused = freshRoot(activeWindow)?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { isEditableInput(it) && it.isEnabled }
+        val focusedHere = focused?.takeIf { isSameBox(boundsOf(it), targetRect.toIntRect()) }
+        var box = findEditableNode(target, maxDepth = 8, maxVisited = 80)
+            ?: (if (label.node !== target && label.node.refresh()) findEditableNode(label.node, maxDepth = 8, maxVisited = 80) else null)
+            ?: focusedHere
+        val safeToClickPill = !AppGuard.isRiskyTarget(label.text, label.more) && !AppGuard.isLinkTarget(label.text, initialApp) &&
+            (lastScreen == null || !isUnnamedRiskyIcon(label.text, label.more, targetRect, lastScreen))
 
         // 2) If it's a clickable search pill that spawns a real EditText when tapped (Instagram/Launcher/X), tap it once and grab focus.
         if (box == null && safeToClickPill) {
             val clicked = (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) || run {
-                val rect = Rect().also(target::getBoundsInScreen)
-                !rect.isEmpty && dispatchTap(rect.centerX().toFloat(), rect.centerY().toFloat(), durationMs = 50L)
+                !targetRect.isEmpty && dispatchTap(targetRect.centerX().toFloat(), targetRect.centerY().toFloat(), durationMs = 50L)
             }
-            if (!clicked) return@withContext false
-            box = waitForSpawnedEditBox(attempts = 10, stepMs = 110L)
+            if (!clicked) {
+                Log.w(TAG, "Could not touch the box to write in")
+                return@withContext false
+            }
+            box = waitForSpawnedEditBox(targetRect, attempts = 10, stepMs = 110L, exclude = focused)
+            if (box == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Log.i(TAG, "This app tells about no box, so writing like a keyboard")
+                return@withContext writeLikeKeyboard(initialApp, targetRect, text, submit, allowChat, extraNames)
+            }
         }
 
-        val initialBox = box ?: return@withContext false
+        val initialBox = box ?: return@withContext false.also { Log.w(TAG, "Found no box to write in") }
         val initialBoxApp = initialBox.packageName?.toString().orEmpty()
-        if (!mayWriteAutonomous(initialBox, initialBoxApp, allowChat, isSearchAction = submit)) {
+        if (!mayWriteAutonomous(initialBox, initialBoxApp, allowChat, isSearchAction = submit, extraNames = extraNames)) {
             Log.w(TAG, "Refused autonomous write in box: ${initialBox.viewIdResourceName}")
             return@withContext false
         }
-        if (writeIntoEditableNode(initialBox, text, submit, allowChat)) return@withContext true
+        if (writeIntoEditableNode(initialBox, text, submit, allowChat, extraNames)) return@withContext true
 
         // 3) Some search bars (e.g. Instagram Explore #1) expose a non-focused placeholder EditText that opens a
         // new Search screen with a fresh EditText when clicked. If writing to the allowed initial node failed
         // right after clicking it, poll briefly for the newly mounted replacement EditText and write there safely.
         if (safeToClickPill) {
-            val replacement = waitForSpawnedEditBox(attempts = 6, stepMs = 110L, exclude = initialBox)
-            if (replacement != null && writeIntoEditableNode(replacement, text, submit, allowChat)) {
+            val replacement = waitForSpawnedEditBox(targetRect, attempts = 6, stepMs = 110L, exclude = initialBox)
+            if (replacement != null && writeIntoEditableNode(replacement, text, submit, allowChat, extraNames)) {
                 return@withContext true
             }
         }
         false
+    }
+
+    /** True while a box has the keyboard, also in an app that does not tell about its boxes. */
+    private fun isKeyboardConnected() =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && service.inputMethod?.currentInputStarted == true
+
+    /**
+     * Writes [text] into the box that has the keyboard, in place of what is in it. Rapido's box for the place takes words
+     * from a keyboard, but Android's list of what is on the screen does not have it. All the checks are the same as for
+     * other boxes, and the cursor must not be known to be somewhere else than at [at].
+     */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private suspend fun writeLikeKeyboard(
+        app: String, at: Rect, text: String, submit: Boolean, allowChat: Boolean, extraNames: List<String>,
+    ): Boolean {
+        val method = service.inputMethod
+        val editor = method?.currentInputEditorInfo
+        val connection = method?.currentInputConnection
+        if (method?.currentInputStarted != true || editor == null || connection == null) {
+            Log.w(TAG, "No box has the keyboard")
+            return false
+        }
+        val window = windowInUse()
+        if (isBlockedWindow() || editor.packageName != app || window?.root?.packageName?.toString() != app) {
+            Log.w(TAG, "The keyboard belongs to another app")
+            return false
+        }
+        val focused = freshRoot(window)?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && !isSameBox(boundsOf(focused), at.toIntRect())) {
+            Log.w(TAG, "The cursor is in another box")
+            return false
+        }
+
+        val before = connection.getSurroundingText(MOST_WRITTEN, MOST_WRITTEN, 0)
+        val names = listOfNotNull(editor.hintText, editor.label, editor.fieldName).map { it.toString() } +
+            withoutContent(extraNames, before?.text?.toString().orEmpty())
+        // Without a type it is no box for text, so here that is not taken for plain text.
+        val isPlain = editor.inputType != InputType.TYPE_NULL && isPlainText(editor.inputType)
+        if (!AppGuard.mayWriteAutonomous(app, appName(app), names, isPlain, settingsApps, allowChat, isSearchAction = submit)) {
+            Log.w(TAG, "Refused to write like a keyboard")
+            return false
+        }
+
+        if (before != null) {
+            val start = minOf(before.selectionStart, before.selectionEnd)
+            val end = maxOf(before.selectionStart, before.selectionEnd)
+            connection.deleteSurroundingText(start, before.text.length - end)
+        }
+        connection.commitText(text, 1, null) // What is selected is replaced too.
+        var isThere = false
+        for (look in 0 until WRITE_LOOKS) {
+            delay(AUTO_WRITING)
+            // Some boxes never tell what is in them. The picture of the next screen shows it.
+            val now = connection.getSurroundingText(MOST_WRITTEN, MOST_WRITTEN, 0) ?: return true
+            isThere = now.text.contains(text, ignoreCase = true)
+            if (isThere) break
+        }
+        if (isThere && submit && AppGuard.maySubmitBox(app, appName(app), names, isPlain, settingsApps, isSearchAction = true)) {
+            connection.performEditorAction(editor.imeOptions and EditorInfo.IME_MASK_ACTION)
+        }
+        return isThere
     }
 
     private suspend fun writeIntoEditableNode(
@@ -439,9 +606,10 @@ class ScreenReader(
         text: String,
         submit: Boolean,
         allowChat: Boolean,
+        extraNames: List<String> = emptyList(),
     ): Boolean {
         val app = editBox.packageName?.toString().orEmpty()
-        if (!mayWriteAutonomous(editBox, app, allowChat, isSearchAction = submit)) {
+        if (!mayWriteAutonomous(editBox, app, allowChat, isSearchAction = submit, extraNames = extraNames)) {
             Log.w(TAG, "Refused autonomous write in box: ${editBox.viewIdResourceName}")
             return false
         }
@@ -454,17 +622,15 @@ class ScreenReader(
         val words = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
         if (!editBox.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, words)) return false
         // Most EditText views update synchronously; check immediately before polling.
-        var verified = editBox.refresh() && editBox.text?.contains(text) == true
+        var verified = editBox.refresh() && editBox.text?.contains(text, ignoreCase = true) == true
         if (!verified) {
-            repeat(WRITE_LOOKS) {
+            for (look in 0 until WRITE_LOOKS) {
                 delay(AUTO_WRITING)
-                if (editBox.refresh() && editBox.text?.contains(text) == true) {
-                    verified = true
-                    return@repeat
-                }
+                verified = editBox.refresh() && editBox.text?.contains(text, ignoreCase = true) == true
+                if (verified) break
             }
         }
-        val allowSubmit = submit && maySubmitAutonomous(editBox, app, isSearchAction = submit)
+        val allowSubmit = submit && maySubmitAutonomous(editBox, app, isSearchAction = submit, extraNames = extraNames)
         if (submit && !allowSubmit) Log.w(TAG, "Blocked IME Enter in non-search box: ${editBox.viewIdResourceName}")
         if (verified && allowSubmit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             delay(60)
@@ -590,31 +756,45 @@ class ScreenReader(
         return dispatchStroke(path, durationMs)
     }
 
+    /**
+     * Touches the screen, through Madad's own windows. If one of these still caught it, the app got nothing, so it is done
+     * once more. By then Android surely knows that the windows let touches through.
+     */
     private suspend fun dispatchStroke(path: Path, durationMs: Long): Boolean = withContext(Dispatchers.Main) {
         passTouches(true)
         try {
-            delay(16)
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
-                .build()
-            suspendCancellableCoroutine { cont ->
-                val dispatched = service.dispatchGesture(
-                    gesture,
-                    object : GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription?) {
-                            if (cont.isActive) cont.resume(true)
-                        }
-
-                        override fun onCancelled(gestureDescription: GestureDescription?) {
-                            if (cont.isActive) cont.resume(false)
-                        }
-                    },
-                    null,
-                )
-                if (!dispatched && cont.isActive) cont.resume(false)
+            delay(LET_THROUGH)
+            repeat(2) {
+                val isDone = stroke(path, durationMs)
+                delay(LET_THROUGH) // The last of it may still be on its way to our windows.
+                if (!passTouches(true)) return@withContext isDone
+                Log.w(TAG, "A window of Madad caught its own gesture")
             }
+            false
         } finally {
             passTouches(false)
+        }
+    }
+
+    private suspend fun stroke(path: Path, durationMs: Long): Boolean {
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+            .build()
+        return suspendCancellableCoroutine { cont ->
+            val dispatched = service.dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                },
+                null,
+            )
+            if (!dispatched && cont.isActive) cont.resume(false)
         }
     }
 
@@ -622,7 +802,7 @@ class ScreenReader(
     suspend fun writingIn(): Rect? = withContext(Dispatchers.Default) {
         if (keyboard() == null) return@withContext null
         val box = windowInUse()?.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return@withContext null
-        Rect().also(box::getBoundsInScreen).takeIf { box.isEditable && !it.isEmpty }
+        Rect().also(box::getBoundsInScreen).takeIf { isEditableInput(box) && !it.isEmpty }
     }
 
     // --- Windows ---
@@ -703,9 +883,10 @@ class ScreenReader(
             val box = Rect().also(node::getBoundsInScreen)
             // A slider is dragged and not pressed, so many apps do not call it clickable. It is a thing of its own.
             val isSlider = isSlider(node)
+            val isEditable = isEditableInput(node) && node.isEnabled
             // Half the screen is not a button, even if the app says so. Then its texts stay separate.
             val isRow = !box.isEmpty && (isSlider || (node.isClickable && isSmall(box)))
-            val mine = if (isRow) Row(node, box, inside = row, knob, canWrite = mayWriteIn(node, app)) else row
+            val mine = if (isRow) Row(node, box, inside = row, knob, app = app, canWrite = mayWriteIn(node, app)) else row
             val start = labels.size
             if (!isSlider && node.isScrollable && !isSideways(node)) {
                 val actions = node.actionList
@@ -720,8 +901,8 @@ class ScreenReader(
             if (mine != null) {
                 mine.add(node, text)
                 if (knob != null) mine.addKnob(knob)
-            } else if (text.isNotEmpty() && !box.isEmpty) {
-                labels += Label(text, emptyList(), roleOf(node), tappable || node.isClickable, box, node, node, stateOf(node), canWrite = mayWriteIn(node, app))
+            } else if ((text.isNotEmpty() || isEditable) && !box.isEmpty) {
+                labels += Label(text, emptyList(), roleOf(node), tappable || node.isClickable || isEditable, box, node, node, stateOf(node), canWrite = mayWriteIn(node, app))
             }
             // The knob is the slider itself once more.
             if (knob == null) for (i in 0 until node.childCount) {
@@ -730,7 +911,7 @@ class ScreenReader(
 
             // A row without any text is an icon. The picture still shows what it is, so it gets a number
             // too, unless it only wraps buttons of its own.
-            if (isRow && (isSlider || mine!!.name != null || labels.size == start)) labels.add(start, mine!!.label())
+            if (isRow && (isSlider || mine!!.name != null || mine.hasEditable || labels.size == start)) labels.add(start, mine!!.label())
         }
 
         /**
@@ -764,10 +945,13 @@ class ScreenReader(
         private val box: Rect,
         private val inside: Row?,
         knob: AccessibilityNodeInfo?,
-        private val canWrite: Boolean,
+        private val app: String,
+        private var canWrite: Boolean,
     ) {
         var name: Pair<AccessibilityNodeInfo, String>? = null
             private set
+        private var editableNode: AccessibilityNodeInfo? = null
+        val hasEditable get() = editableNode != null
         private val more = LinkedHashSet<String>()
         private var state = ""
         private var range: ValueRange? = null
@@ -780,6 +964,10 @@ class ScreenReader(
         }
 
         fun add(part: AccessibilityNodeInfo, text: String) {
+            if (editableNode == null && isEditableInput(part) && part.isEnabled) {
+                editableNode = part
+                canWrite = canWrite || mayWriteIn(part, app)
+            }
             when {
                 text.isEmpty() -> Unit
                 name == null -> name = part to text
@@ -800,10 +988,11 @@ class ScreenReader(
         }
 
         fun label(): Label {
-            val role = roleOf(node).let { if (it == "text" || it == "image") "button" else it }
+            val role = if (editableNode != null) "input" else roleOf(node).let { if (it == "text" || it == "image") "button" else it }
             // The name of a slider is often only in the row around it.
             val name = name ?: inside?.name?.takeIf { role == "slider" }
-            return Label(name?.second.orEmpty(), more.toList(), role, tappable = true, box, name?.first ?: node, node, state, range, canWrite)
+            val press = editableNode ?: node
+            return Label(name?.second.orEmpty(), more.toList(), role, tappable = true, box, name?.first ?: press, press, state, range, canWrite)
         }
     }
 
@@ -855,7 +1044,7 @@ class ScreenReader(
     private fun roleOf(node: AccessibilityNodeInfo): String {
         val type = typeOf(node)
         return when {
-            node.isEditable -> "input"
+            isEditableInput(node) -> "input"
             isSlider(node) -> "slider"
             node.isCheckable -> "switch"
             "Button" in type -> "button"
@@ -981,6 +1170,8 @@ class ScreenReader(
         const val WRITING = 150L
         const val AUTO_WRITING = 60L
         const val WRITE_LOOKS = 6
+        const val LET_THROUGH = 48L // A few frames, until Android sends touches past our windows.
+        const val MOST_WRITTEN = 400 // More than fits in any box that Madad writes in.
         const val VEILED = 60L // Until the card and the ring are really off the screen.
     }
 }

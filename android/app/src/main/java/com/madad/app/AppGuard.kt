@@ -172,8 +172,21 @@ object AppGuard {
         val isChat = words.any { CHAT_COMPOSE_BOX.containsMatchIn(it) } && words.none { EXPLICIT_SEARCH.containsMatchIn(it) }
         if (isChat) return allowChat
         if (isSearchAction || words.any { AUTONOMOUS_SEARCH_BOX.containsMatchIn(it) }) return true
-        return false
+        // Rapido gives its box for the place no name at all. In other apps nobody could tell what such a box is for.
+        return allowChat && isRideApp(packageName)
     }
+
+    private val RIDE_APP = Regex("""rapido|uber|olacabs""", RegexOption.IGNORE_CASE)
+
+    /** An app that finds places while one types. The server has the same list, in steps.ts. */
+    fun isRideApp(packageName: String): Boolean = RIDE_APP.containsMatchIn(packageName)
+
+    /**
+     * True where a video call may be running with its buttons hidden: hardly anything is on the screen then, and no box to
+     * write in. Only there a touch in the middle of the screen is harmless.
+     */
+    fun mayBeVideoCall(packageName: String, roles: List<String>): Boolean =
+        MESSAGING_APP.containsMatchIn(packageName) && roles.size <= 8 && "input" !in roles
 
     /**
      * True ONLY for search/query boxes where triggering IME Enter cannot send a chat message or comment.
@@ -194,21 +207,42 @@ object AppGuard {
         return !isChat && (isSearchAction || words.any { AUTONOMOUS_SEARCH_BOX.containsMatchIn(it) })
     }
 
-    /** Buttons that send, book, call, post, follow, like, delete, pay, or take another external/irreversible action. */
+    /**
+     * Buttons that send, book, call, post, follow, like, delete, pay, or take another external/irreversible action.
+     * "Remove stop" and map-pin pickup confirmations ("Confirm pickup") are reversible steps before booking.
+     * The server has the same list, in steps.ts.
+     */
     private val RISKY_BUTTON = Regex(
         """^(start )?((video|voice|audio|phone|whatsapp) )?call( (?!info|links?|logs?|history|settings|details|ended|duration|recording|forwarding|waiting|barring)\S.*)?$|""" +
             """^((वीडियो|वॉइस|वॉयस|ऑडियो|विडियो) )?कॉल( (करें|कीजिए|लगाएं))?$|""" +
-            """^(send|भेजें|भेजो|post|पोस्ट|share|शेयर|forward|फ़ॉरवर्ड|comment|कमेंट|टिप्पणी|reply|जवाब|""" +
+            """^(send|भेजें|भेजो|post|पोस्ट|share\s+(?:now|post|to\s+story|publicly)|forward|फ़ॉरवर्ड|comment|कमेंट|टिप्पणी|reply|जवाब|""" +
             """follow|फ़ॉलो|unfollow|like|लाइक|subscribe|सब्सक्राइब|submit|सबमिट|""" +
-            """book|बुक|confirm|पुष्टि|buy|खरीदें|pay|भुगतान|checkout|order|place order|schedule|""" +
-            """unsend|अनसेंड|delete|मिटाएं|मिटाओ|remove|हटाएं|block|ब्लॉक|report|रिपोर्ट|uninstall|log ?out|sign ?out|leave group|exit group|cancel (ride|order|booking))(\b|\s|$)|""" +
-            """\bsend\s+(message|now|photo|video|voice)|\b(book|confirm|request)\s+(auto|bike|cab|ride|car|now|order|pickup)|\b(unsend|delete|remove)\s+(for|chat|message|post)|\b(proceed|continue)\s+to\s+pay""",
+            """book|बुक|confirm(?!\s+(?:pickup|pick[- ]up|location|drop|address)\b)|पुष्टि|buy|खरीदें|pay|भुगतान|checkout|order|place order|schedule(?!\s+alarm\b)|""" +
+            """unsend|अनसेंड|delete|मिटाएं|मिटाओ|remove(?!\s+stops?\b)|हटाएं|block|ब्लॉक|report|रिपोर्ट|uninstall|log ?out|sign ?out|leave group|exit group|cancel (ride|order|booking))(\b|\s|$)|""" +
+            """\bsend\s+(message|now|photo|video|voice)|\b(book|confirm|request)\s+(auto|bike|cab|ride|car|now|order)|\b(unsend|delete|remove)\s+(for|chat|message|post)|\b(proceed|continue)\s+to\s+pay""",
         RegexOption.IGNORE_CASE,
     )
 
-    /** True if tapping this label (or any text in [more]) requires a fresh explicit risky-action confirmation. */
+    /**
+     * Hard-gated buttons that ALWAYS require a fresh single-use confirmation bound to that exact UI control
+     * (never unlocked by a same-app commit carry-through): payments, sending/posting/publishing, and destructive actions.
+     */
+    private val HARD_RISKY_BUTTON = Regex(
+        """^(send|भेजें|भेजो|post|पोस्ट|share\s+(?:now|post|to\s+story|publicly)|forward|फ़ॉरवर्ड|comment|कमेंट|टिप्पणी|reply|जवाब|""" +
+            """buy|खरीदें|pay|भुगतान|checkout|place order|""" +
+            """unsend|अनसेंड|delete|मिटाएं|मिटाओ|remove(?!\s+stops?\b)|हटाएं|block|ब्लॉक|report|रिपोर्ट|uninstall|""" +
+            """log ?out|sign ?out|leave group|exit group|cancel (ride|order|booking))(\b|\s|$)|""" +
+            """\bsend\s+(message|now|photo|video|voice)|\b(unsend|delete|remove)\s+(for|chat|message|post)|\b(proceed|continue)\s+to\s+pay""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** True if tapping this label (or any text in [more]) requires a risky-action confirmation. */
     fun isRiskyTarget(text: String, more: List<String> = emptyList()): Boolean =
         RISKY_BUTTON.containsMatchIn(text.trim()) || more.any { RISKY_BUTTON.containsMatchIn(it.trim()) }
+
+    /** True if tapping this label MUST always have a fresh single-use confirmation (never commit carry-through). */
+    fun isHardRiskyTarget(text: String, more: List<String> = emptyList()): Boolean =
+        HARD_RISKY_BUTTON.containsMatchIn(text.trim()) || more.any { HARD_RISKY_BUTTON.containsMatchIn(it.trim()) }
 
     /**
      * True for an unnamed icon positioned beside a bottom chat/compose bar (e.g. an icon-only Send/Voice/Heart

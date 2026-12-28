@@ -82,7 +82,7 @@ class HelpButton(
         setOnClickListener { settings.buttonHidden = false }
     }
 
-    private val root = LinearLayout(context).apply {
+    private val root = OverlayRoot(context).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
         clipToPadding = false
@@ -154,12 +154,15 @@ class HelpButton(
     /** Puts the button back at its place after the phone is turned. */
     fun keepOnScreen() = settle(glide = false)
 
-    /** Lets synthetic accessibility gestures pass straight through the button. */
-    fun passTouches(on: Boolean) {
+    /** Lets Madad's own gestures through to the app. True if the button has caught one since the last call. See [OverlayRoot]. */
+    fun passTouches(on: Boolean): Boolean {
+        root.letsThrough = on
         val next = if (on) place.flags or LayoutParams.FLAG_NOT_TOUCHABLE else place.flags and LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-        if (next == place.flags) return
-        place.flags = next
-        if (root.isAttachedToWindow) windows.updateViewLayout(root, place)
+        if (next != place.flags) {
+            place.flags = next
+            if (root.isAttachedToWindow) windows.updateViewLayout(root, place)
+        }
+        return root.takeCaught()
     }
 
     private fun settle(glide: Boolean) {

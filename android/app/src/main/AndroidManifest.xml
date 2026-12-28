@@ -8,6 +8,8 @@
     <!-- For the photo of a paper that they ask about. They take it themselves. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <!-- Lets Madad create alarms directly via the phone's Clock app. -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
     <!-- Lets us read app names (to say "WhatsApp", and to spot banking apps) and use the phone's own voice. -->
     <queries>
@@ -87,6 +89,9 @@
         </intent>
         <intent>
             <action android:name="android.intent.action.SHOW_ALARMS" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SET_ALARM" />
         </intent>
     </queries>
 
