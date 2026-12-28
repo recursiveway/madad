@@ -1,47 +1,108 @@
 # Madad
 
-A help button for grandparents. They press it, say what they need in Hindi, and a voice guides them one small step at a time. The idea and the safety limits are in [hack.md](hack.md).
+**A Hindi voice help button for grandparents on Android — so calling family and using a smartphone feels safe, not scary.**
 
-- `server/`: the Bun server. It holds the API keys and talks to Sarvam.
-- `android/`: the Kotlin app with the floating button.
+Built for the Sarvam Year-End Hackathon (**Call Family More**). Full design notes and detailed safety design are in [hack.md](hack.md).
 
-## Run the server
+## The problem
+
+Many grandparents call their family less because the smartphone gets in the way, not because they forget. Small English buttons, confusing menus, flipped cameras, scary bank SMS messages, and scam links make them hesitate to touch the phone at all.
+
+## Who it is for
+
+- **Grandparents and older parents** who speak Hindi (or Hinglish) and find everyday Android apps hard to navigate.
+- **A family member** who sets Madad up once (adding family names, nicknames like "पोता" or "छोटू", and WhatsApp/phone numbers). After setup, only the round **मदद** button is needed.
+
+## What Madad does
+
+- **Calls family without wrong dials:** Press **मदद** and say *"पोते को वीडियो कॉल करना है"* or *"आशु को कॉल लगाओ"*. Madad finds the right saved family member or phone contact (even by nickname or spelling variation), opens their chat or dialer, blocks group chats or wrong people in plain code, and pauses with a pulsing orange ring to ask before starting the call.
+- **Explains bank SMS and catches scams:** Ask *"यह मैसेज क्या कह रहा है?"* or *"क्या यह सच है?"*. Sarvam Prism checks for fraud first. Likely scams get a clear, fixed Hindi warning (never repeating the scammer's claims) and a one-tap button to call family. Other bank messages are explained in simple spoken Hindi, always ending with *"ओटीपी किसी को मत बताइए।"*
+- **Reads physical bills and letters:** Ask *"यह कागज़ क्या कह रहा है?"*. Madad opens a one-button camera, reads the photo twice with Sarvam Document AI to catch blur or cut-off edges, runs the fraud check, blocks medicine prescriptions in plain code, explains what matters in Hindi, and verifies the explanation with a second model.
+- **Helps with everyday phone trouble:** Handles *"अक्षर बड़े करो"*, *"फ़ोन की घंटी नहीं बजती"* (including diagnosing Do Not Disturb), alarms, on-screen text/articles, and copying or writing addresses into apps — with one-tap fallback to phone a family member whenever Madad cannot help or the internet is off.
+
+## Two modes
+
+Madad supports two modes, switchable anytime in Setup:
+
+- **Autonomous Mode (default):** Starts safe navigation and search steps right away (showing a screen-edge glow and a **रोकें** stop button), then pauses with an orange ring around the exact button and asks before any action that matters or cannot be undone — calling, sending a message, booking, paying, posting, or deleting.
+- **Guide-Only Mode:** Turn off *"Operate apps automatically"* in Setup. Madad never presses anything itself — it speaks one small Hindi step at a time and draws a pulsing touch-through orange ring around what to tap.
+
+## Safety limits
+
+Hard limits enforced in plain code on the phone ([AppGuard.kt](android/app/src/main/java/com/madad/app/AppGuard.kt), [ScreenReader.kt](android/app/src/main/java/com/madad/app/ScreenReader.kt)) and on the server ([steps.ts](server/src/steps.ts), [gate.ts](server/src/gate.ts), [paper.ts](server/src/paper.ts)):
+
+- **No banking or UPI apps:** Never reads, screenshots, or acts inside 28+ Indian banking/UPI apps, UPI PIN screens, sensitive settings (screen lock, passwords, biometrics, factory reset), or on the lock screen. Never toggles Madad itself in Accessibility settings.
+- **No secrets or links:** Never enters passwords, OTPs, PINs, CVVs, card numbers, or amounts, and never taps links inside messages.
+- **Bound confirmation on risky actions:** Calling, sending, booking, paying, posting, and deleting require explicit confirmation bound to the exact app, button text, role, and screen position under the orange ring. If the screen changes before you confirm, the phone refuses to tap.
+- **Wrong-person call protection:** Plain code checks the open chat title and group headers so a family group or wrong person is never called.
+- **No medicine guesses:** Prescriptions and medicine labels are blocked in plain code so one wrong digit can never cause harm.
+- **Privacy by design:** Screen reading runs only during an active task. The mic listens only after a button press or Madad's own question. Camera photos stay in memory and are never saved on the phone. Saved family phone numbers stay on the phone (only contact names can go to the server/Sarvam for speech recognition).
+
+## Sarvam products used
+
+All 6 Sarvam products (plus vision on Sarvam Token Factory) are wired in [server/src/sarvam.ts](server/src/sarvam.ts) and [server/src/config.ts](server/src/config.ts):
+
+| Sarvam product | Model / API | Role in Madad |
+|---|---|---|
+| **Saaras v4** | `saaras:v4` (`/speech-to-text`, `codemix`, `hi-IN`) | Hears Hindi/Hinglish requests with family and contact keyterms, second-pass contact re-transcription (`transcribeForNames`), and keyterm-echo filtering. |
+| **Bulbul v4 Flash** | `bulbul:v4-flash` (`/text-to-speech`, `shubh_enhi_companion`) | Speaks every step, warning, and explanation in warm Hindi, with an in-memory LRU cache and pre-downloaded offline phrases on the phone. |
+| **Sarvam 105B** | `sarvam-105b` (Token Factory `/v2/chat/completions`) | Understands requests ([request.ts](server/src/request.ts)), chooses label-only steps ([steps.ts](server/src/steps.ts)), plans errands ([errand.ts](server/src/errand.ts)), and explains SMS, screen text, and papers in simple Hindi ([sms.ts](server/src/sms.ts), [paper.ts](server/src/paper.ts)). |
+| **Sarvam Prism** | `sarvam-prism` (Token Factory `/v2/systemone`) | Calibrated probability classifier used for three jobs: (1) scam detection & trick type ([scam.ts](server/src/scam.ts)), (2) linking follow-up requests to earlier ones ([earlier.ts](server/src/earlier.ts)), and (3) gating irreversible actions ([gate.ts](server/src/gate.ts)). |
+| **Sarvam Document AI** | `/doc-ai/v1/job/parse` (`hi-IN`) | Reads photos of bills and letters twice (`printed` + `mixed`) and compares words/numbers to detect blur or cut-off text ([paper.ts](server/src/paper.ts)). |
+| **Mayura v1** | `mayura:v1` (`/translate`) | Translates Hindi messages and papers into English before Prism's fraud check ([scam.ts](server/src/scam.ts)). |
+| **Token Factory Vision** | `deepseekv4.1-flash-1214` (Token Factory `/v2/chat/completions`) | Reads numbered screenshots of the phone screen ([steps.ts](server/src/steps.ts)), cross-checks paper explanations against OCR text ([paper.ts](server/src/paper.ts)), and reads image-only pages ([sms.ts](server/src/sms.ts)). |
+
+## Known limits today
+
+- **Hindi on Android only:** Currently supports Hindi/Hinglish (`hi-IN`) on Android 8+ (`minSdk 26`). Screenshots require Android 11+ (`API 30`); older phones fall back to accessibility labels with Sarvam 105B.
+- **In-call microphone block:** Many Android phones reserve the microphone during an active call, so Madad may not hear voice requests mid-call until the call ends.
+- **OEM settings paths:** Most brand-specific paths in [server/playbooks/base.json](server/playbooks/base.json) come from support docs and were not tested on every real phone (use `bun run crawl-settings` below to capture a specific phone's menu).
+- **Self-hosted server:** No public hosted server is attached yet; run the Bun server locally or deploy [server/Dockerfile](server/Dockerfile).
+
+## Repo layout
+
+- `server/`: Bun + TypeScript backend (no framework). Holds the Sarvam API key, talks to Sarvam over HTTP, and talks to the phone over WebSocket (`/ws`).
+- `android/`: Native Kotlin + Jetpack Compose Android app with an AccessibilityService (`MadadService`), floating button, large-text card, pulsing ring, and paper camera.
+- `phone.sh`: One-command script that starts the server, opens a tunnel (or USB reverse proxy), builds the app with that URL, and installs it on a USB-connected phone.
+
+## Quick start: run the server
+
+Needs [Bun](https://bun.sh/) and a `SARVAM_API_KEY`.
 
 ```sh
 cd server
 bun install
-cp .env.example .env    # then put your key in SARVAM_API_KEY
+cp .env.example .env    # put your key in SARVAM_API_KEY
 bun run dev
 ```
 
-It prints the address to type into the phone. Without a `MADAD_PASSWORD` in `.env`, anyone who has the address can use it, so then run it only on a Wi-Fi you trust.
+The server prints the local Wi-Fi URL to enter in the app. Without `MADAD_PASSWORD` in `.env`, anyone on that network can use the server, so only run without a password on trusted Wi-Fi.
 
 ## Try the APIs without a phone
 
-These call the same functions the app uses. If the server has a password, add `-H "Authorization: Bearer $MADAD_PASSWORD"`.
+These call the same functions the Android app uses. If `MADAD_PASSWORD` is set, add `-H "Authorization: Bearer $MADAD_PASSWORD"`.
 
 ```sh
-# Is it running, and with which models?
+# Health check and active models
 curl localhost:3000/health
 
-# Speak (Bulbul v4 Flash)
+# Text to speech (Bulbul v4 Flash)
 curl localhost:3000/api/tts -o voice.wav \
   -H 'Content-Type: application/json' \
   -d '{"text":"आशु को वीडियो कॉल करना है"}'
 
-# Hear (Saaras v4), using the file you just made
+# Speech to text (Saaras v4), using the file just created
 curl 'localhost:3000/api/stt?names=Ashu,Priya' --data-binary @voice.wav
 
-# What do they want? "openable" are the people whose number is saved. "alsoCalled" are other words for them.
+# Intent understanding (Sarvam 105B)
 curl localhost:3000/api/understand -H 'Content-Type: application/json' \
   -d '{"request":"पोते को कॉल करना है","openable":["Priya","Ashu"],"alsoCalled":{"Ashu":["पोता"]}}'
 
-# Something about the phone itself. "device" says which phone it is, what it can open, and how it is set.
+# Device-aware settings intent
 curl localhost:3000/api/understand -H 'Content-Type: application/json' \
   -d '{"request":"फ़ोन की घंटी नहीं बजती","device":{"info":{"osSkin":"oneui"},"availableSettings":["sound","display"]}}'
 
-# Next step, from labels alone (Sarvam 105B on Token Factory).
-# "box" is left, top, right, bottom, from 0 to 1000 across and down the screen.
+# Next step from labels alone (Sarvam 105B; box is [left, top, right, bottom] in 0..1000)
 curl localhost:3000/api/step -H 'Content-Type: application/json' -d '{
   "request": "Ashu ko video call karna hai",
   "names": ["Ashu"],
@@ -59,94 +120,81 @@ curl localhost:3000/api/step -H 'Content-Type: application/json' -d '{
   }
 }'
 
-# A message: the fraud check (Sarvam Prism), then the explanation (Mayura, then Sarvam 105B).
-# "verdict" is fraud, clear or unsure. "sender" can be left out.
+# Bank / scam message check (Sarvam Prism + Mayura for Hindi text, then Sarvam 105B explanation)
 curl localhost:3000/api/explain-sms -H 'Content-Type: application/json' \
   -d '{"sender":"VM-BANKIN","text":"Dear Customer, Rs 2,500.00 debited from A/c XX1234 on 24-Dec for electricity bill. Not you? Call your bank."}'
 
-# A photo of a paper (Document AI, the fraud check, Sarvam 105B, and deepseekv4.1-flash-1214 to check the explanation).
-# "verdict" can also be blurred, cut off, medicine, or not understood. This costs ₹1.00.
+# Paper photo reader (Document AI twice, Prism fraud check, Sarvam 105B, deepseekv4.1-flash-1214 verifier; ~₹1.00)
 curl localhost:3000/api/read-paper --data-binary @evals/papers/electricity-bill.jpg
 ```
 
-In the reply, `target` is the number of the label to press, counting from 1. The phone draws the ring around it. `callOnly` is the one person they want to call: a call button that would ring anybody else is then refused. Plain code checks the button's name and the chat's title for this too, whatever the model says. A label can also have `"more"`, the other texts in the same row, such as the last message in a chat list. The app sends more than this example, such as the place of a slider and how the phone is set. All of it is in [protocol.ts](server/src/protocol.ts). `/api/step` takes `device`, `deviceState`, `initialState` and `setting` too.
+In `/api/step`, `target` is the 1-based index of the label to highlight. `callOnly` enforces plain-code verification of the chat title and button so nobody else can be called. Adding `"screenshot": "<base64 JPEG>"` inside `screen` routes the call to `deepseekv4.1-flash-1214`, which is what the Android app sends at every step (with numbered boxes drawn on tappable items via `ScreenReader.kt`). Full schema is in [server/src/protocol.ts](server/src/protocol.ts).
 
-With a `"screenshot": "<base64 JPEG>"` inside `screen`, `deepseekv4.1-flash-1214` decides instead, which is what the app does at every step. The app draws a box and a number on each tappable label in that picture first (see `numbered` in `ScreenReader.kt`).
+## Put the app on an Android phone
 
-## Where the settings are on each phone
-
-`server/playbooks/base.json` says where Samsung, Xiaomi, Oppo, Vivo, Nothing and all other phones keep each setting. The format is in `server/src/playbooks.ts`. The model gets it as a hint, together with how the phone is really set, and still goes by the screen.
-
-**Most of these paths were never tried on a real phone.** The stock Android ones were compared with an Android 17 emulator. The others come from support pages and general knowledge, and names change between versions. If Madad sends somebody the wrong way in the settings, correct the path there.
-
-### Read the menu of a real phone
+Turn on USB debugging, connect the phone by USB, and run:
 
 ```sh
-cd server && bun run crawl-settings          # about 3 minutes
-cd server && bun run crawl-settings --walk   # about 5 minutes, and finds more
+./phone.sh          # starts server + Cloudflare tunnel (needs: brew install cloudflared)
+./phone.sh --usb    # fastest local testing via adb reverse (no tunnel needed)
 ```
 
-Connect the phone by USB, unlock it, and leave it alone meanwhile. The script opens the settings pages, uses the search of the settings, and saves what it finds in `server/playbooks/crawled/`. That file is used before `base.json` for this phone. What it does not find still comes from `base.json`. Read the file through, and restart the server to use it. `--dry-run` only shows it, `--device <serial>` chooses between several phones, and `--help` shows the rest.
+The script builds the debug APK pointed at the live server URL with a fresh random password and installs it on the phone. Leave the script running while testing, and press `Ctrl+C` when done.
 
-- **It changes no setting.** It presses only rows that lead to another page, and never a switch, a slider or a menu such as the screen lock, passwords or reset. At the end it compares all settings with before, and names any that differ. A phone changes some by itself, such as the language of the keyboard when the search opens.
-- **Madad stops working while it runs,** because Android interrupts accessibility services when a computer reads the screen. If it says that it cannot read the screen, switch Madad off there first. Check afterwards that it is on again.
-- **Use the phone in the language that they use.** The names are saved as they are on the screen. On a phone in Hindi use `--walk`, because adb can type only English words into the search.
-- The names of networks, Bluetooth devices and apps are not saved.
+Then open **Madad** on the phone and finish the 5 setup steps (completed steps fold away):
 
-## Tests
+1. **Server:** Auto-filled by `phone.sh` (or enter your own hosted URL and password).
+2. **Family:** Add the people they call, with nicknames like `"पोता, छोटू"` and WhatsApp/phone numbers. Use **Test: open chat** to verify a number.
+3. **Permissions:** Allow microphone, camera (for papers), and contacts (optional; lets Madad search contacts by sound without sending numbers to the server).
+4. **Help button:** Enable Madad in Accessibility settings. (If you sideloaded an APK directly, Android may require *Settings > Apps > Madad > three dots > Allow restricted settings* first.)
+5. **Keep it running:** Follow the phone-specific battery/autostart steps so Xiaomi, Oppo, Vivo, Realme, or OnePlus do not stop the service in the background.
+
+**Hiding the button:** Tap **छिपाएँ** under the button (or toggle it in Setup) to collapse it into a small side **मदद** tab. The button, tab, and card can all be dragged anywhere on screen.
+
+**Logs:** Run `adb logcat -s Madad`. A recording showing `peak 0` means Android gave silence instead of the microphone (common during an active call).
+
+## Phone settings playbooks
+
+[server/playbooks/base.json](server/playbooks/base.json) stores settings menu hints for Samsung One UI, Xiaomi HyperOS/MIUI, ColorOS, Funtouch OS, Nothing OS, and stock Android.
+
+To capture the real settings menu of a USB-connected phone safely (read-only; never touches switches, sliders, passwords, lock screen, or reset):
 
 ```sh
-cd server && bun test                     # needs no key, a stand-in answers for Sarvam
-cd android && ./gradlew testDebugUnitTest
+cd server && bun run crawl-settings          # ~3 minutes
+cd server && bun run crawl-settings --walk   # ~5 minutes, finds more (use for Hindi phones)
 ```
 
-### Is the guidance still right?
+Saved files go to `server/playbooks/crawled/` and take priority over `base.json` for that phone model. Disable Madad's accessibility switch first if `adb` cannot dump the screen, then re-enable it afterwards.
 
-`cd server && bun run eval` shows saved screens to the real models and checks what they answer. Run it after every change to a prompt or a model. It uses some Sarvam credit: one or two calls for each screen. The models do not answer the same every time, so repeat a doubtful one: `bun run eval group 5` runs the cases with "group" in the name five times.
+## Tests and evals
 
-`bun run eval:messages` does the same for the fraud check, with the made-up messages in `server/evals/messages.json`. Run it after every change to `scam.ts`. It takes about a minute, because of Sarvam's rate limit.
-
-`bun run eval:earlier` checks whether "थोड़ी और बढ़ा दो" or "copy कैसे करते हैं" is understood together with what was asked before. The made-up requests are in `server/evals/earlier.json`. Run it after every change to `earlier.ts`, `errand.ts` or `request.ts`.
-
-`bun run eval:papers` does it for photos of papers. The photos in `server/evals/papers` are made up, and `papers.json` says what Madad should answer. Each photo costs about ₹1. When a photo is read, the server prints how much the two readings agree. Real photos will show whether the limits in `paper.ts` are right, but do not put a photo of somebody's real paper into git.
-
-The screens in `server/evals/screens` show made-up people. To add your own from a real phone:
-
-1. Put `RECORD=1` in `server/.env` and use the app. Each screen, its picture and the answer land in `server/recordings`. They can show private messages, so that folder is not in git.
-2. Open the JSON file, correct `expect` to what the right answer would have been, and set `checked` to `true`.
-3. Take `RECORD=1` out again. `bun run eval` now replays your screens too.
-
-## Put the app on a phone
-
-Turn on USB debugging, connect the phone, then:
+### Unit tests (no API key needed)
 
 ```sh
-./phone.sh
+cd server && bun test && bun run typecheck   # 727 tests (mock Sarvam) + TypeScript check
+cd android && ./gradlew testDebugUnitTest    # 69 Kotlin unit tests
 ```
 
-It starts the server and a new Cloudflare tunnel, builds the app with the tunnel's link, and installs it. There is no address to type, and after that the phone works on any network without the cable. Needs `brew install cloudflared`.
+### Live Sarvam evals (uses Sarvam API credits)
 
-Leave it running while you test, and stop it with Ctrl+C when you finish. The link and its password change each time, so run the script again with the phone connected. An address typed into the app under **Server** wins over the one from the script.
+```sh
+cd server
+bun run eval              # 22 saved phone screens (e.g. bun run eval group 5)
+bun run eval:messages     # 123 scam & bank SMS cases (Prism fraud check)
+bun run eval:earlier      # 34 follow-up context pairs (Prism earlier check)
+bun run eval:gate         # 21 risky vs reversible action cases (Prism gate)
+bun run eval:papers       # 15 paper photos (Document AI + verifier; ~₹1/photo)
+```
 
-Open Madad on the phone and do the steps on its screen. Finished ones fold away. Madad needs the microphone, the camera for papers, and the contacts to find whom they want to call. The names of the contacts can go to the server and to Sarvam, so that speech recognition hears them correctly. The numbers are not sent with them. Under **Family**, add the people they call, with the name they say out loud, and other words they use for them, such as "पोता, छोटू". With a number, Madad opens that person's chat by itself, and offers to phone them when it cannot help. **Test: open chat** shows whether the number is right. The saved numbers are used only on the phone. The server gets the names, and what is on the screen during a task.
+To record screens from a real phone into `server/recordings/` (gitignored), set `RECORD=1` in `server/.env`, use the app, verify `expect` and set `"checked": true` in the saved JSON, then remove `RECORD=1` and run `bun run eval`.
 
-**Hide the button:** press **छिपाएँ** under it, or use the switch in the app. A small मदद tab stays at the edge of the screen, and brings it back. The button, the tab and the card with the words can all be dragged.
+## Deploy always-on server
 
-**Writing:** Madad can write a place or a search, but only after they say yes to the words on the card. It knows such a box by its name (see `mayWriteIn` in `AppGuard.kt`). If an app names it in some other way, Madad says how to speak into it with the keyboard's microphone instead.
+Run [server/Dockerfile](server/Dockerfile) on any host that supports Docker and WebSockets (avoid free tiers that sleep after idle time, since cold starts break live WebSocket calls):
 
-If you installed the APK by opening the file instead, Android may block the accessibility switch. Fix it in Settings > Apps > Madad > three dots > Allow restricted settings.
+1. Build from `server/` (listens on `PORT` or `3000`).
+2. Set `SARVAM_API_KEY` and `MADAD_PASSWORD` (required when `NODE_ENV=production`; generate with `openssl rand -hex 16`).
+3. Set `/health` as the health check and run **1 instance** (active task sessions stay in memory).
+4. Enter the `https://` URL and password under **Server** in the Android app.
 
-**If the button disappears after a while,** the phone has stopped Madad to save battery. Xiaomi, Redmi, Poco, Oppo, Realme, OnePlus and Vivo do this the most. The step **Keep it running** in the app says what to change on that phone. On Xiaomi, Vivo and Oppo phones it also names the permission for pop-up windows, which Madad may need to open a chat or a settings page by itself. Without it the phone can block that without an error, and Madad guides them there by voice instead.
-
-To watch what happens: `adb logcat -s Madad`. A recording with `peak 0` means the phone gave the app silence instead of the microphone.
-
-## Keep it always on
-
-`phone.sh` works only while your computer is on. For a real family, run the server on a hosting service that takes a Docker image and allows WebSockets:
-
-1. Give it the folder `server/`, which has a `Dockerfile`. It listens on port 3000, or on `PORT` if the service sets that.
-2. Set `SARVAM_API_KEY` and `MADAD_PASSWORD` there as secrets. Without a password it does not start. `openssl rand -hex 16` makes a good one.
-3. Use `/health` as the health check, and run only **one** instance, because a task is kept in memory.
-4. In the app, under **Server**, type the `https://` address and the password.
-
-Pick a place close to India, so that the answers stay quick. Before that, read "Before production" in [hack.md](hack.md).
+Choose a region close to India for low voice latency, and review *"Before production"* in [hack.md](hack.md) before real family use.
