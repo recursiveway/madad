@@ -155,6 +155,8 @@ object Outgoing {
         now: Long,
         screen: Screen,
         autonomous: Boolean = false,
+        findsContacts: Boolean = false,
+        contactNames: List<String> = emptyList(),
     ): JSONObject = JSONObject()
         .put("type", "speak")
         .put("audio", Base64.encodeToString(wav, Base64.NO_WRAP))
@@ -177,6 +179,8 @@ object Outgoing {
                 .put("answer", it.answer.take(Earlier.LONGEST_ANSWER))
         }))
         .apply { if (autonomous) put("autonomous", true) }
+        .apply { if (findsContacts) put("findsContacts", true) }
+        .apply { if (contactNames.isNotEmpty()) put("contactNames", JSONArray(contactNames)) }
         .put("screen", screen.toJson())
 
     /** Why a screen is sent during a task. See protocol.ts for what each one means. */
@@ -189,6 +193,18 @@ object Outgoing {
         .put("deviceState", screen.deviceState?.toJson())
         .put("written", written)
         .put("acted", acted)
+        .put("screen", screen.toJson())
+
+    /**
+     * Whom the phone found for an [Incoming.FindContact], or the one they pressed. Only the names, and at most three.
+     * [names] are the names of all contacts, to listen to their words once more.
+     */
+    fun contacts(found: List<String>, sure: Boolean, more: Boolean, screen: Screen, names: List<String>? = null): JSONObject = JSONObject()
+        .put("type", "contacts")
+        .put("found", JSONArray(found))
+        .put("sure", sure)
+        .put("more", more)
+        .put("names", names?.let(::JSONArray))
         .put("screen", screen.toJson())
 
     /** They pressed one of the two buttons under an [Offer]. */
@@ -219,7 +235,7 @@ sealed interface Incoming {
     /** False when more replies to the same question follow. */
     val isLast: Boolean get() = true
 
-    /** [allows] is true if this was a clear yes to an [Offer]. */
+    /** [allows] is true if this was a clear yes to an [Offer], or a new wish in place of an answer to "shall I go on?". */
     data class Heard(val text: String, val allows: Boolean = false) : Incoming {
         override val isLast get() = false
     }
@@ -245,6 +261,7 @@ sealed interface Incoming {
      * [listen] is true when it is a question, so the microphone opens after it.
      * [callHome] is true when only a person can help now.
      * [offer] is there when Madad asks whether it may do something itself.
+     * [choices] are the contacts they are asked to choose from.
      */
     class Say(
         val text: String,
@@ -258,6 +275,7 @@ sealed interface Incoming {
         val pickText: Boolean = false,
         val openPicker: Boolean = false,
         val readMore: Boolean = false,
+        val choices: List<String> = emptyList(),
     ) : Incoming
 
     /** Write [write] into the box with the number [target], if they allowed exactly these words. Then send the screen. */
@@ -280,6 +298,12 @@ sealed interface Incoming {
         val risky: Boolean = false,
         val openOnly: Boolean = false,
     ) : Incoming
+
+    /**
+     * Look for a person in the phone's contacts. [names] is one name as it may have been said, and [said] are their own words.
+     * With [wantsNames], the server wants all names if nobody surely fits.
+     */
+    class FindContact(val text: String, val names: List<String>, val said: String, val wantsNames: Boolean) : Incoming
 
     /** They asked about a paper. Say this, open the camera, or go back to it, and send the photo that they take. */
     class Photo(val text: String, val audio: ByteArray?) : Incoming
@@ -321,6 +345,7 @@ sealed interface Incoming {
                     pickText = json.optBoolean("pickText", false),
                     openPicker = json.optBoolean("openPicker", false),
                     readMore = json.optBoolean("readMore", false),
+                    choices = strings(json, "choices"),
                 )
                 "fill" -> Fill(json.getString("say"), audio(json), json.getInt("target"), json.getString("text"))
                 "act" -> Act(
@@ -339,6 +364,7 @@ sealed interface Incoming {
                     risky = json.optBoolean("risky", false),
                     openOnly = json.optBoolean("openOnly", false),
                 )
+                "find_contact" -> FindContact(json.getString("say"), strings(json, "names"), optional(json, "said"), json.optBoolean("wantsNames"))
                 "photo" -> Photo(json.getString("say"), audio(json))
                 "wait" -> Wait(json.getInt("target"))
                 "need_picture" -> NeedPicture
@@ -358,6 +384,11 @@ sealed interface Incoming {
         private fun intList(json: JSONObject, key: String): List<Int> {
             val arr = json.optJSONArray(key) ?: return emptyList()
             return List(arr.length()) { arr.optInt(it, -1) }.filter { it >= 0 }
+        }
+
+        private fun strings(json: JSONObject, key: String): List<String> {
+            val arr = json.optJSONArray(key) ?: return emptyList()
+            return List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
         }
 
         private fun audio(json: JSONObject): ByteArray? =

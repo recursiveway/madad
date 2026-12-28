@@ -69,4 +69,20 @@ class AppGuardTest {
         val named = InstalledApp.shareable(found, own = "com.madad.app").map { it.label }
         assertEquals(listOf("Camera", "WhatsApp"), named)
     }
+
+    @Test
+    fun `the last message under a name in WhatsApp's list is no button`() {
+        for (more in listOf(
+            listOf("Video call", "18:29"), listOf("6:29\u202Fpm", "Missed voice call"), listOf("Send me the photo", "Yesterday"), listOf("27/12/26", "वीडियो कॉल"),
+            listOf("Voice call", "शनिवार"),
+        )) assertTrue("$more", AppGuard.isChatRow("com.whatsapp", "Leela", more))
+
+        for (name in listOf("Leela Airtel", "T.R. new no.", "Mohan Office")) assertFalse(name, AppGuard.isRiskyTarget(name))
+        assertFalse(AppGuard.isChatRow("com.whatsapp", "Leela", listOf("Video call"))) // Without a time it can be a button.
+        assertFalse(AppGuard.isChatRow("com.whatsapp", "Video call", listOf("18:29")))
+        assertFalse(AppGuard.isChatRow("com.whatsapp", "", listOf("Video call", "18:29")))
+        // A row in a list of calls can start a call.
+        assertFalse(AppGuard.isChatRow("com.samsung.android.dialer", "Leela", listOf("Call", "18:29")))
+        assertFalse(AppGuard.isChatRow("com.instagram.android", "Leela", listOf("Video call", "18:29")))
+    }
 }

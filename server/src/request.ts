@@ -3,7 +3,7 @@ import { listed } from "./earlier.ts";
 import { isMessaging, opensMessagesDirectly } from "./errand.ts";
 import { type Named, whoFits, withoutDots } from "./names.ts";
 import { isSettingTopic, matchInstalledApp, resolveSettingGuide, SETTING_TOPICS, type SettingTopic } from "./playbooks.ts";
-import type { DeviceContext, Earlier, Screen } from "./protocol.ts";
+import type { DeviceContext, Earlier, Label, Screen } from "./protocol.ts";
 import { askTwice, BadReply, chatJson } from "./sarvam.ts";
 import { asksAboutMessage, asksWhatItMeans, isBrowserOrNewsApp, wantsLinkOpened } from "./sms.ts";
 import { isInCall, RIDE_APP, type Turn, type Vehicle, vehicleIn, vehiclesIn } from "./steps.ts";
@@ -23,6 +23,8 @@ export interface AlarmSpec {
   days?: number[];
   /** Specific one-time calendar date (e.g. "Friday, 1 January 2027") that must be scheduled via Clock's calendar picker. */
   date?: string;
+  /** The name for it, in their own words, such as "BP की दवाई". */
+  label?: string;
 }
 
 export interface Request {
@@ -36,6 +38,8 @@ export interface Request {
   chatWith: string;
   /** One of the saved people to dial directly in the Phone app (normal voice call), or "". */
   dialPerson: string;
+  /** Somebody who is not one of the saved people, to look for in the phone's contacts: for a normal call, or for the number. */
+  findContact: { names: string[]; wantsNumber: boolean } | null;
   /** Saved people who fit equally well, so they must be asked which one they mean. Otherwise empty. */
   askWhich: string[];
   /** Multiple installed ride apps when the user asked to book a ride without naming which app (e.g. ["Rapido", "Uber"]). */
@@ -44,8 +48,17 @@ export interface Request {
   aboutPaper: boolean;
   /** Which setting of the phone this is about, or "". */
   setting: SettingTopic | "";
-  /** Parsed 24-hour alarm schedule (if setting === "alarms" and user specified a clear time). */
+  /** Parsed 24-hour alarm schedule (if setting === "alarms" and user specified a clear time). Only for a further alarm. */
   alarmTime?: AlarmSpec;
+  /**
+   * True if they want an alarm changed that exists already. Android has no way for that from outside, and setting an
+   * alarm always makes one more, so this is done in the Clock app.
+   */
+  changesAlarm: boolean;
+  /** The name that an alarm should get, or "". */
+  alarmLabel: string;
+  /** The answer if they only ask what Madad itself did before, or "". */
+  answer: string;
   /** The page of the settings that the phone can open for it, or "". At most one of chatWith, dialPerson, openSetting and openApp is set. */
   openSetting: string;
   /** The package name of an app on the phone that they want, or "". */
@@ -111,8 +124,11 @@ Reply with JSON:
 - "hindi_search_query": if "search_query" was transliterated into English from a Hindi/Devanagari word they spoke (such as "निहाल" -> "Nihal"), put only the short original Devanagari search word here (e.g. "निहाल") so Madad can try Hindi ONCE if English finds nothing. Otherwise "".
 - "alarm_hour": when "setting" is "alarms" and they stated a specific clock time, the 24-hour clock hour (0 to 23 — e.g. "सुबह 7 बजे" -> 7, "शाम 6:30" -> 18, "रात 10 बजे" -> 22, "सुबह 12 बजे" -> 0, "दोपहर 12 बजे" -> 12). Otherwise -1.
 - "alarm_minute": when "setting" is "alarms" and "alarm_hour" >= 0, the minute (0 to 59 — e.g. "7 बजे" -> 0, "7:30" -> 30). Otherwise -1.
-- "alarm_days": when "setting" is "alarms" and they asked for a REPEATING schedule (such as "हर रोज़"/"daily" -> [1,2,3,4,5,6,7], "weekdays"/"सोमवार से शुक्रवार" -> [2,3,4,5,6], "every Saturday"/"हर शनिवार" -> [7]), list the Android Calendar day numbers (1=Sun, 2=Mon, 3=Tue, 4=Wed, 5=Thu, 6=Fri, 7=Sat). Leave [] for one-time alarms or specific calendar dates.
+- "alarm_days": when "setting" is "alarms" and they asked for a REPEATING schedule (such as "हर रोज़"/"daily" -> all seven days, "weekdays"/"सोमवार से शुक्रवार" -> ["monday","tuesday","wednesday","thursday","friday"], "every Saturday"/"हर शनिवार" -> ["saturday"]), list the names of the days in English. Leave [] for one-time alarms or specific calendar dates.
 - "alarm_date": when "setting" is "alarms" and they asked for a specific one-time date or non-repeating upcoming day (e.g. "1 January", "7 January", "Saturday", "परसों"), write the exact upcoming date in English using today's date from context (e.g. "1 January 2027"). Leave "" for simple today/tomorrow next-occurrence or repeating alarms.
+- "alarm_change": true if they want something done to an alarm that EXISTS already: give it a name, another time, other days or another sound, switch it on or off, or remove it. Such as "इस alarm का नाम रखो ...", "7 बजे वाला अलार्म हटा दो", "सारे alarm बंद कर दो", or correcting the alarm that the Helper has just set ("हर Tuesday के लिए" right after a one-time alarm). False if they want one more alarm, such as "सुबह 7 बजे का अलार्म लगा दो". If true, "goal" says that an existing alarm is changed, which one by its time and days, and what is different afterwards.
+- "alarm_label": when "setting" is "alarms", the name for the alarm or what it is for, in their own words and script ("BP की दवाई का अलार्म लगा दो" -> "BP की दवाई", "इस alarm का नाम रखो पूजा का समय" -> "पूजा का समय"). The time and the day are NEVER a name: "सुबह 7 बजे का अलार्म लगा दो" and "हर Tuesday के लिए" have none, so "".
+- "answer_from_earlier": ONLY if they ask what the Helper itself did before (such as "कौन सा alarm लगाया है तुमने?" or "किसको भेजा?") and a Helper line in the earlier requests says it: the answer in one short Hindi sentence, with nothing that is not in that line. If several lines fit, only the LAST of them counts. Otherwise "".
 - "message_text": ONLY when they want to send, write, reply, or comment with specific words to someone — write the EXACT message text they dictated, preserving their original words and English phrases verbatim (for example, "आप बहुत अच्छा काम कर रहे हो। Keep it up." or "All the best"), without wrapper words like "उन्हें बोलो कि" or "send a message saying". ALWAYS "" for unsending, deleting, opening, searching, or reading messages.
 - "is_asking_message_meaning": true ONLY if they want you to explain, read out, or check whether an SMS, WhatsApp message, or potential scam on screen is real or a fraud (such as "यह मैसेज क्या कह रहा है", "क्या यह मैसेज सच है", "इस मैसेज में लिखा है स्टोरेज भर गया, सच है?"). ALWAYS false for sending/unsending/opening messages, AND false for general Instagram/YouTube captions, English blogs, news articles, or webpages (use "is_reading_screen_text" for those).
 - "is_reading_screen_text": true if they want you to read, translate, summarize, or explain general text, a caption, a title, a post, an English blog, a news article, an e-paper/newspaper, or a webpage in Hindi — either what is already on screen ("ये क्या लिखा हुआ है video के नीचे?", "यह न्यूज़ पेपर पढ़ दो", "आगे पढ़ो") OR after navigating to a post/article ("Instagram पे The Tatva India का latest post खोल के पढ़ के सुनाओ"). ALWAYS false if they only want to open, search, send, or tap something without reading text aloud.
@@ -120,6 +136,9 @@ Reply with JSON:
 - "needs_other_app": true ONLY if they need words (such as an address) taken from a message in ONE app to enter into a DIFFERENT app (such as "जो address आया है वहाँ Rapido करो"). ALWAYS false if they simply want to open, read, search, or reply to someone's messages in an app (such as "Instagram पे नेहा के मैसेज खोलो" or "WhatsApp पे नेहा के मैसेज दिखाओ").
 - "say": one short Hindi sentence in Devanagari script, at most 6 words, that says back what you will now do together, such as "Instagram खोलते हैं।" or "यह मैसेज समझते हैं।". No question, no instructions, and NEVER invent a person's name the user did not say.
 - "confirm_say": one short polite Hindi question in Devanagari script, at most 11 words, asking permission before doing this for them, ending with "?", such as "मैं Instagram खोल दूँ?" or "मैं Instagram पर The Tatva India का लेटेस्ट पोस्ट खोलकर पढ़ दूँ?". NEVER invent a person's name the user did not say. Empty "" ONLY if only_going_on is true, or if they only ask to read what is ALREADY open on screen or a paper.`;
+
+/** In the order of Android's numbers for them, which start with 1 for Sunday. */
+const DAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 
 const SCHEMA = {
   name: "request",
@@ -140,8 +159,12 @@ const SCHEMA = {
       hindi_search_query: { type: "string" },
       alarm_hour: { type: "integer" },
       alarm_minute: { type: "integer" },
-      alarm_days: { type: "array", items: { type: "integer" } },
+      // As names: with numbers, the model counted from Monday, and Tuesday's alarm was set for Monday.
+      alarm_days: { type: "array", items: { type: "string", enum: DAY_NAMES } },
       alarm_date: { type: "string" },
+      alarm_change: { type: "boolean" },
+      alarm_label: { type: "string" },
+      answer_from_earlier: { type: "string" },
       message_text: { type: "string" },
       is_asking_message_meaning: { type: "boolean" },
       is_reading_screen_text: { type: "boolean" },
@@ -153,7 +176,7 @@ const SCHEMA = {
     required: [
       "only_going_on", "goal", "call", "who", "is_group", "is_about_person", "is_about_paper",
       "setting", "app_name", "search_query", "hindi_search_query", "alarm_hour", "alarm_minute",
-      "message_text", "is_asking_message_meaning", "is_reading_screen_text",
+      "alarm_change", "alarm_label", "answer_from_earlier", "message_text", "is_asking_message_meaning", "is_reading_screen_text",
       "play_media", "needs_other_app", "say", "confirm_say",
     ],
     additionalProperties: false,
@@ -201,8 +224,11 @@ interface Reply {
   hindi_search_query?: string;
   alarm_hour?: number;
   alarm_minute?: number;
-  alarm_days?: number[];
+  alarm_days?: string[];
   alarm_date?: string;
+  alarm_change?: boolean;
+  alarm_label?: string;
+  answer_from_earlier?: string;
   message_text?: string;
   is_asking_message_meaning?: boolean;
   is_reading_screen_text?: boolean;
@@ -214,8 +240,31 @@ interface Reply {
 
 const isWhatsApp = (pkg: string) => /whatsapp/i.test(pkg);
 const EXPLICIT_WHATSAPP = /whatsapp|व्हाट्सएप|वाट्सएप|व्हाट्सऐप/iu;
+export const isDialer = (pkg: string) => /dialer|incallui|contacts|\.phone\b/i.test(pkg);
+/** Apps with calls of their own. They open only if they were named, so "video call" never opens the camera. */
+const isOtherCallApp = (pkg: string) => /telegram|signal|instagram|facebook\.orca|apps\.tachyon|skype|snapchat/i.test(pkg);
 /** Apps that can be launched directly for a call when the person is not in Madad's saved Family list. */
-const isCallCapableApp = (pkg: string) => /whatsapp|dialer|phone|telegram|signal/i.test(pkg);
+const isCallCapableApp = (pkg: string) => /whatsapp|dialer|phone/i.test(pkg) || isOtherCallApp(pkg);
+
+/** "TR नाम का number ढूँढिए". Without a contact of that name it is a search like any other, such as for a shop's number. */
+const WANTS_NUMBER = /(?:number|नंबर|नम्बर|contact|कॉन्टैक्ट|कांटेक्ट)/iu;
+/** Said of a number, these want something else done with it than to see it. */
+const CHANGES_NUMBER = /\b(?:save|add|delete|remove|block|edit|change|send|share)\b|सेव|जोड|हटा|मिटा|डिलीट|ब्लॉक|बदल|भेज|शेयर/iu;
+
+const TITLE_FIRST = /^(?:dr|mr|mrs|ms|prof|shri|smt|डॉ|डॉक्टर|डाक्टर|श्री|श्रीमती)\.?$/iu;
+
+/**
+ * "T.R. Mishra" is "T.R.", and "Leela Mishra" is "Leela". The search of the Phone app finds only names with every
+ * word in them, and people are often saved without the surname, or with another word such as "new" or "Airtel".
+ */
+export function firstNameOf(name: string): string {
+  const words = name.trim().split(/\s+/);
+  if (words.length < 2 || TITLE_FIRST.test(words[0]!)) return name.trim();
+  const isInitial = (word: string) => word.replace(/[^\p{L}]/gu, "").length === 1 && !/\p{M}/u.test(word);
+  const initials = words.findIndex((word) => !isInitial(word));
+  if (initials === 1 || initials < 0) return name.trim(); // One letter alone says too little.
+  return words.slice(0, Math.max(initials, 1)).join(" ");
+}
 
 const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] as const;
 const MONTH_NAMES = [
@@ -238,16 +287,31 @@ const MONTHS_RE: [number, RegExp][] = [
   [11, /\bdec(?:ember)?\b|दिसंबर|दिसम्बर/iu],
 ];
 
-/** Android Calendar weekday numbers: 1=Sun, 2=Mon, 3=Tue, 4=Wed, 5=Thu, 6=Fri, 7=Sat. */
+/** Android Calendar weekday numbers: 1=Sun, 2=Mon, 3=Tue, 4=Wed, 5=Thu, 6=Fri, 7=Sat. Written without the dots under letters. */
 const WEEKDAYS_RE: [number, RegExp][] = [
-  [1, /\bsun(?:day)?\b|रविवार|इतवार|संडे/iu],
-  [2, /\bmon(?:day)?\b|सोमवार|मंडे/iu],
-  [3, /\btue(?:s(?:day)?)?\b|मंगलवार|ट्यूज़डे|ट्यूसडे/iu],
-  [4, /\bwed(?:nesday)?\b|बुधवार|वेडनेसडे/iu],
-  [5, /\bthu(?:r(?:s(?:day)?)?)?\b|गुरुवार|बृहस्पतिवार|वीरवार|थर्सडे/iu],
-  [6, /\bfri(?:day)?\b|शुक्रवार|फ्राइडे/iu],
-  [7, /\bsat(?:urday)?\b|शनिवार|सैटरडे/iu],
+  [1, /\bsun(?:day)?\b|रविवार|इतवार|संडे|सन्डे/iu],
+  [2, /\bmon(?:day)?\b|सोमवार|मंडे|मन्डे/iu],
+  [3, /\btue(?:s(?:day)?)?\b|मंगलवार|ट[्]?यू[जस]\s?डे/iu],
+  [4, /\bwed(?:nesday)?\b|बुधवार|वेडने?स\s?डे|वेन्सडे/iu],
+  [5, /\bthu(?:r(?:s(?:day)?)?)?\b|गुरुवार|गुरूवार|बृहस्पतिवार|वीरवार|थर्स\s?डे/iu],
+  [6, /\bfri(?:day)?\b|शुक्रवार|फ्राइ\s?डे|फ्राई\s?डे/iu],
+  [7, /\bsat(?:urday)?\b|शनिवार|सै?टर\s?डे|सेटर\s?डे/iu],
 ];
+
+/** "हर मंगल", "सोम, बुध और शुक्र को". These are names and planets too, so they count only where it is clearly about days. */
+const SHORT_DAYS = ["रवि", "सोम", "मंगल", "बुध", "गुरु", "शुक्र", "शनि"];
+const SHORT_DAY = SHORT_DAYS.join("|");
+const ABOUT_SHORT_DAYS = new RegExp(`हर\\s+(?:${SHORT_DAY})(?![\\p{L}\\p{M}])|(?<![\\p{L}\\p{M}])(?:${SHORT_DAY})\\s+(?:को|के\\s+दिन)(?![\\p{L}\\p{M}])`, "iu");
+
+/** The days of the week that they named, as Android counts them. */
+function weekdaysIn(plain: string): number[] {
+  const days = WEEKDAYS_RE.filter(([, re]) => re.test(plain)).map(([day]) => day);
+  if (ABOUT_SHORT_DAYS.test(plain)) {
+    const words = plain.split(/[^\p{L}\p{M}]+/u);
+    SHORT_DAYS.forEach((short, i) => words.includes(short) && days.push(i + 1));
+  }
+  return [...new Set(days)].sort((a, b) => a - b);
+}
 
 const DAILY_CUE = /हर\s*(?:रोज|दिन)|रोजाना|प्रतिदिन|डेली|(?<![\p{L}\p{M}])रोज(?![\p{L}\p{M}])|\b(?:daily|every\s*day|everyday)\b/iu;
 const WEEKDAYS_CUE = /\bweekdays?\b|सोमवार\s*से\s*शुक्रवार|\bmon(?:day)?\s*(?:to|-)\s*fri(?:day)?\b/iu;
@@ -318,7 +382,7 @@ export function parseAlarmSchedule(
   text: string,
   time: { hour: number; minute: number },
   now = new Date(),
-  llmDays?: number[],
+  llmDays?: string[],
   llmDate?: string,
 ): AlarmSpec {
   const plain = withoutDots(text).normalize("NFC");
@@ -338,9 +402,9 @@ export function parseAlarmSchedule(
   if (WEEKDAYS_CUE.test(plain)) return { hour, minute, days: [2, 3, 4, 5, 6] };
   if (WEEKENDS_CUE.test(plain)) return { hour, minute, days: [1, 7] };
 
-  const mentionedDays = WEEKDAYS_RE.filter(([, re]) => re.test(plain)).map(([day]) => day);
+  const mentionedDays = weekdaysIn(plain);
   if (mentionedDays.length >= 2 || (mentionedDays.length === 1 && REPEAT_CUE.test(plain))) {
-    return { hour, minute, days: [...new Set(mentionedDays)].sort((a, b) => a - b) };
+    return { hour, minute, days: mentionedDays };
   }
 
   // 3) Single non-repeating weekday (e.g. "Saturday का सुबह 7:30", "Friday का 1 बजे", "Tuesday का 1 बजे").
@@ -373,14 +437,104 @@ export function parseAlarmSchedule(
   }
 
   // 5) Fallback to LLM-extracted repeat days or date if spoken in an unusual phrasing.
-  const validLlmDays = Array.isArray(llmDays)
-    ? [...new Set(llmDays.filter((d) => Number.isInteger(d) && d >= 1 && d <= 7))].sort((a, b) => a - b)
-    : [];
+  const validLlmDays = DAY_NAMES.flatMap((name, i) => (Array.isArray(llmDays) && llmDays.includes(name) ? [i + 1] : []));
   if (validLlmDays.length > 0) return { hour, minute, days: validLlmDays };
   const cleanLlmDate = typeof llmDate === "string" ? llmDate.trim() : "";
   if (cleanLlmDate) return { hour, minute, date: cleanLlmDate };
 
   return { hour, minute };
+}
+
+const HINDI_DAYS = ["रविवार", "सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार"];
+
+/** "सुबह 10:45", "शाम 7 बजे" */
+function spokenTime({ hour, minute }: AlarmSpec): string {
+  const part = hour < 4 ? "रात" : hour < 12 ? "सुबह" : hour < 16 ? "दोपहर" : hour < 20 ? "शाम" : "रात";
+  const twelve = hour % 12 || 12;
+  return `${part} ${minute ? `${twelve}:${String(minute).padStart(2, "0")}` : `${twelve} बजे`}`;
+}
+
+function spokenDays(alarm: AlarmSpec, now: Date): string {
+  const days = alarm.days ?? [];
+  if (days.length === 7) return "हर रोज़";
+  if (days.join() === "2,3,4,5,6") return "सोमवार से शुक्रवार";
+  if (days.length) return `हर ${days.map((day) => HINDI_DAYS[day - 1]).join(", ").replace(/, ([^,]+)$/, " और $1")}`;
+  return sameCalendarDay(nextNaturalAlarmDate(alarm.hour, alarm.minute, now), now) ? "आज" : "कल";
+}
+
+/** Says which alarm was set, so that they hear it if it is the wrong one, and so that a later question can be answered. */
+export const alarmIsSet = (alarm: AlarmSpec, now = new Date()) =>
+  `${spokenDays(alarm, now)} ${spokenTime(alarm)} का अलार्म लग गया है।${alarm.label ? ` इसका नाम है, ${alarm.label}।` : ""}`;
+
+/** True if the clock shows an alarm for this time, written as "10:45", "7:00 PM" or "19:00". */
+export function showsAlarm({ hour, minute, days = [] }: AlarmSpec, { labels }: Screen, onlyWithItsDays = false): boolean {
+  const time = new RegExp(`(?<!\\d)0?(?:${hour}|${hour % 12 || 12})[:.]${String(minute).padStart(2, "0")}(?!\\d)`);
+  const fitting = labels.filter(({ text, more }) => time.test(asciiDigits(`${text} ${more ?? ""}`)));
+  // An older alarm for the same time can be there too, switched off.
+  const isOff = ({ role, text, state }: Label) => role === "switch" && (/\((?:off|बंद)\)/iu.test(text) || /^(?:off|बंद)$/iu.test(state ?? ""));
+  if (onlyWithItsDays) {
+    // The day stands next to the time: "Alarm Friday 4:50 PM". The switch has only the time.
+    const daysOf = ({ text, more }: Label) => weekdaysIn(withoutDots(`${text} ${more ?? ""}`).normalize("NFC")).join();
+    if (!fitting.some((label) => label.role !== "switch" && daysOf(label) === [...days].sort((a, b) => a - b).join())) return false;
+  }
+  const switches = fitting.filter(({ role }) => role === "switch");
+  return switches.length ? switches.some((label) => !isOff(label)) : fitting.length > 0;
+}
+
+const asciiDigits = (text: string) => text.replace(/[०-९]/g, (digit) => String(digit.charCodeAt(0) - 0x0966));
+
+/** What is done to an alarm that exists already. The model decides the rest, but with these words it may not make a new one. */
+const REMOVES_ALARM = /हटा|मिटा|निकाल|डिलीट|कैंसल|रद्द|बंद|\b(?:delete|remove|cancel|clear|(?:turn|switch)\s*off)\b/iu;
+const RENAMES_ALARM = /नाम\s+(?:रख|बदल|दे|दो|कर)|\brename\b/iu;
+const SETS_ALARM = /लगा|सेट|जगा|उठा|बना|\b(?:set|create|add|wake)\b/iu;
+/** Added to what they want. Switching an alarm off can be undone, so that needs no question. */
+export const ONLY_SWITCH_OFF = "Only switch alarms off, never delete one.";
+const NO_FURTHER_ALARM = "This is about an alarm that exists already, so do not add one.";
+/** Only these words mean that it should be gone for good. "हटा दो" is meant for an alarm that should not ring any more. */
+const FOR_GOOD = /मिटा|डिलीट|\bdelete\b|हमेशा\s+के\s+लिए/iu;
+
+/** Words that tell when an alarm rings, or which one is meant. With nothing else in it, that is no name. */
+const NO_ALARM_NAME =
+  /^(?:\d+|alarms?|अलार्म|a|p|am|pm|m|बजे|बजकर|मिनट|सुबह|सवेरे|शाम|रात|दोपहर|हर|रोज|रोजाना|दिन|आज|कल|परसों|से|के|का|की|को|पर|लिए|वाला|वाले|वाली|सारे|सब|सभी|एक|और|नया|लगा|लगाओ|लगाना|जगा|जगाना|जगाओ|उठा|उठाना|दो|दे|देना|इस|उस|उसी|इसी|यह|ये|वह|वो|वही|every|daily|for|at|the|all|today|tomorrow)$/iu;
+
+/** The model likes to give "सुबह 7 बजे का अलार्म" as a name, although nobody said one. */
+function nameOfAlarm(raw: unknown): string {
+  const name = typeof raw === "string" ? raw.replace(/\s+/g, " ").trim().slice(0, 60) : "";
+  const words = asciiDigits(withoutDots(name).normalize("NFC")).split(/[^\p{L}\p{M}\d]+/u).filter(Boolean);
+  return words.every((word) => NO_ALARM_NAME.test(word) || SHORT_DAYS.includes(word) || weekdaysIn(word).length > 0) ? "" : name;
+}
+
+const ASKS = /क्या|कौन|किस|कब|कितन|कहां|कहाँ|\b(?:what|which|who|when|where)\b/iu;
+/**
+ * "कौन सा alarm लगाया है तुमने?" asks what was done. Not so "कौन से अलार्म लगे हैं?", which is about all in the phone, and
+ * "क्या आप 6 बजे का alarm set कर दोगे?", which wants a new one.
+ */
+const ASKS_WHICH_ALARM =
+  /(?:\balarm\b|अलार्म).*(?:लगाया(?!\s+(?:जा|कर))|(?:\bset\b|सेट)\s+(?:किया(?!\s+जा)|हुआ))|\b(?:which|what)\s+alarm\s+(?:did|have|was)\b/iu;
+
+/** What Madad said after it set an alarm or gave it another name: there is a time in it. */
+const TELLS_OF_ALARM = /(?=.*(?:अलार्म|\balarm\b))(?=.*(?:\d[:.]\d\d|\d\s*बजे))/iu;
+
+/**
+ * What Madad said when it set the last alarm, or "" if something else was done with an alarm since, or if they ask about
+ * another one ("7 बजे वाला"). Then only the clock can tell. The model itself took an older alarm.
+ */
+function alarmSetLast(plain: string, earlier: Earlier[]): string {
+  const last = earlier.findLast(({ asked, answer }) => /अलार्म|\balarms?\b/iu.test(`${asked} ${answer}`))?.answer ?? "";
+  if (!TELLS_OF_ALARM.test(last) || REMOVES_ALARM.test(last) || last.includes("?")) return "";
+  const told = withoutDots(last).normalize("NFC");
+  const numbers = (text: string) => (asciiDigits(text).match(/\d+/g) ?? []).map(Number);
+  const isThatOne =
+    numbers(plain).every((number) => numbers(told).includes(number)) &&
+    weekdaysIn(plain).every((day) => weekdaysIn(told).includes(day));
+  return isThatOne ? last : "";
+}
+
+/** The model's answer about what was done before must not have a number that was not said then. */
+function onlyKnownNumbers(raw: unknown, earlier: Earlier[]): string {
+  const answer = typeof raw === "string" ? raw.trim() : "";
+  const known = new Set(asciiDigits(listed(earlier)).match(/\d+/g));
+  return (asciiDigits(answer).match(/\d+/g) ?? []).every((number) => known.has(number)) ? answer : "";
 }
 
 /** Parses an explicit Hindi/English alarm clock time (e.g. "सुबह 7 बजे", "शाम 6:30", "7:15 AM") into 24-hour { hour, minute }. */
@@ -570,10 +724,14 @@ export async function understand(
         callOnly: "",
         chatWith: "",
         dialPerson: "",
+        findContact: null,
         askWhich: [],
         askWhichApp: [],
         aboutPaper: false,
         setting: "",
+        changesAlarm: false,
+        alarmLabel: "",
+        answer: "",
         openSetting: "",
         openApp: plainOpen.app,
         targetApp: plainOpen.app,
@@ -628,8 +786,11 @@ export async function understand(
   // Don't hijack to WhatsApp (wa.me) when the user explicitly asked for a different app for a non-call, same-app task
   // (e.g. "Instagram पे शुभम के मैसेज खोलो"). Keep WhatsApp shortcut for calls and cross-app errands ("Neha ने जो पता भेजा है वहाँ Rapido करो").
   const isOtherChatApp = (pkg: string) => /instagram|telegram|signal|messag|\bsms\b|snapchat|facebook\.orca|discord/i.test(pkg);
+  // "Instagram पे आशु को video call करो" is a call there, even if Ashu is saved with a number for WhatsApp.
+  const namesCallApp = isOtherCallApp(matchedApp) && mentionsApp(lastWords, matchedApp, appName);
   const explicitOtherApp =
-    matchedApp !== "" && !isWhatsApp(matchedApp) && raw.call === "none" && (!needsOtherApp || isOtherChatApp(matchedApp));
+    matchedApp !== "" && !isWhatsApp(matchedApp) &&
+    (raw.call === "none" ? !needsOtherApp || isOtherChatApp(matchedApp) : namesCallApp);
   const fitting = raw.is_about_person && !raw.is_group && !explicitOtherApp ? whoFits(raw.who, people) : [];
   const saved = fitting.length === 1 ? fitting[0]! : "";
   // Two people saved under one name cannot be told apart by asking, so then nothing is opened or asked.
@@ -761,6 +922,16 @@ export async function understand(
   if (setting === "ringtone" && !explicitPhoneRingtone && (/\b(?:clock|alarm)\b|अलार्म/iu.test(raw.goal) || isClockScreen)) {
     setting = "alarms";
   }
+  // Now and then the model takes "इस alarm का नाम रखो" for any task in the Clock app.
+  if (
+    !isNonSetting && !setting && /\balarms?\b|अलार्म/iu.test(plainLastWords) &&
+    (raw.alarm_change === true || REMOVES_ALARM.test(plainLastWords) || RENAMES_ALARM.test(plainLastWords))
+  ) {
+    setting = "alarms";
+  }
+  // The model takes this question for a wish now and then: "Change the existing alarm to every Friday".
+  const asksWhichAlarm = ASKS.test(plainLastWords) && ASKS_WHICH_ALARM.test(plainLastWords);
+  if (asksWhichAlarm) setting = "alarms";
   const rawAlarmHour = typeof raw.alarm_hour === "number" && Number.isInteger(raw.alarm_hour) && raw.alarm_hour >= 0 && raw.alarm_hour <= 23 ? raw.alarm_hour : -1;
   const rawAlarmMin = typeof raw.alarm_minute === "number" && Number.isInteger(raw.alarm_minute) && raw.alarm_minute >= 0 && raw.alarm_minute <= 59 ? raw.alarm_minute : 0;
   const baseAlarmTime =
@@ -769,17 +940,29 @@ export async function understand(
         ? { hour: rawAlarmHour, minute: rawAlarmMin }
         : parseAlarmTime(lastWords)
       : undefined;
-  const alarmTime = baseAlarmTime ? parseAlarmSchedule(lastWords, baseAlarmTime, new Date(), raw.alarm_days, raw.alarm_date) : undefined;
+  const removesAlarm = setting === "alarms" && !asksWhichAlarm && REMOVES_ALARM.test(plainLastWords) && !SETS_ALARM.test(plainLastWords);
+  const changesAlarm =
+    setting === "alarms" && !asksWhichAlarm && (raw.alarm_change === true || removesAlarm || (RENAMES_ALARM.test(plainLastWords) && !SETS_ALARM.test(plainLastWords)));
+  const alarmLabel = setting === "alarms" && !asksWhichAlarm ? nameOfAlarm(raw.alarm_label) : "";
+  const alarmTime =
+    baseAlarmTime && !changesAlarm && !asksWhichAlarm
+      ? { ...parseAlarmSchedule(lastWords, baseAlarmTime, new Date(), raw.alarm_days, raw.alarm_date), ...(alarmLabel && { label: alarmLabel }) }
+      : undefined;
+  const answer = asksWhichAlarm
+    ? alarmSetLast(plainLastWords, earlier)
+    : earlier.length && setting !== "alarms" && ASKS.test(plainLastWords)
+      ? onlyKnownNumbers(raw.answer_from_earlier, earlier)
+      : "";
   // Calling channel policy:
   // - Video call OR explicit WhatsApp voice call -> WhatsApp (open_chat for saved family, WhatsApp app otherwise).
   // - Plain voice call / "normal call" -> Normal Phone Dialer (dial for saved family via ACTION_DIAL, Phone app otherwise).
   const explicitWhatsAppCall =
-    raw.call === "video" ||
+    (raw.call === "video" && !namesCallApp) ||
     (raw.call === "voice" &&
       (isWhatsApp(effectiveMatchedApp) ||
         EXPLICIT_WHATSAPP.test(plainLastWords) ||
         (Boolean(screen?.app) && isWhatsApp(screen!.app) && REFERS_OPEN_APP.test(plainLastWords))));
-  const wantsNormalCall = raw.call === "voice" && !explicitWhatsAppCall;
+  const wantsNormalCall = raw.call === "voice" && !explicitWhatsAppCall && !namesCallApp;
   const dialPerson = isNew && saved !== "" && wantsNormalCall ? saved : "";
   const chatWith = isNew && saved !== "" && !dialPerson && !shareSourceOverride ? saved : "";
   // Allow opening an explicitly named app for non-call tasks, AND allow opening a calling/messaging app
@@ -788,6 +971,15 @@ export async function understand(
     isNew && wantsNormalCall && !dialPerson && !effectiveMatchedApp && device
       ? matchInstalledApp("Phone", device.installedApps)
       : "";
+  // Somebody whom only the phone's own contacts know. The search of the Phone app needs every word of a name to fit.
+  const inPhoneApp = effectiveMatchedApp === "" || isDialer(effectiveMatchedApp);
+  const callsContact = isCall && !raw.is_group && wantsNormalCall && !saved && !different.length && inPhoneApp;
+  const wantsNumber =
+    raw.call === "none" && !saved && !different.length && !aboutPaper && !setting && !wantsReadAnything && raw.play_media !== true &&
+    !(raw.message_text ?? "").trim() && !CHANGES_NUMBER.test(plainLastWords) &&
+    inPhoneApp && (searchQuery !== "" || who !== "") && (WANTS_NUMBER.test(plainLastWords) || isDialer(effectiveMatchedApp));
+  const contactNames = [...new Set([searchQuery, fallbackQuery, raw.who.trim()].filter((name) => /\p{L}/u.test(name)))];
+  const findContact = isNew && (callsContact || wantsNumber) && contactNames.length ? { names: contactNames, wantsNumber } : null;
   const mayOpenApp =
     !chatWith &&
     !dialPerson &&
@@ -864,6 +1056,12 @@ export async function understand(
   const goal =
     hijackedByOpenApp && escapedOpenName
       ? raw.goal.trim().replace(new RegExp(`\\s+(?:on|in)\\s+${escapedOpenName}(?=\\b|[.!?]|$)`, "gi"), chromeApp ? " on Chrome" : "")
+      : asksWhichAlarm
+      ? "Look in the Clock app and tell them which alarms are on, with their days, times and names. Change nothing."
+      : removesAlarm && !FOR_GOOD.test(plainLastWords)
+      ? `${raw.goal.trim().replace(/\b(?:delete|remove|clear|cancel)\b/gi, "Turn off")} ${ONLY_SWITCH_OFF}`
+      : changesAlarm
+      ? `${raw.goal.trim()} ${NO_FURTHER_ALARM}`
       : raw.goal.trim();
   const say = !isNew
     ? ""
@@ -897,17 +1095,21 @@ export async function understand(
     callOnly: isCall && !raw.is_group ? who : "",
     chatWith,
     dialPerson,
+    findContact,
     askWhich: isNew && different.length > 1 ? different : [],
     askWhichApp,
     aboutPaper,
     setting,
     ...(alarmTime && { alarmTime }),
+    changesAlarm,
+    alarmLabel,
+    answer,
     openSetting,
     openApp,
     targetApp,
     targetAppName,
-    searchQuery,
-    fallbackQuery,
+    searchQuery: setting === "alarms" ? "" : callsContact ? firstNameOf(searchQuery) : searchQuery, // The name of an alarm is nothing to search for.
+    fallbackQuery: setting === "alarms" ? "" : callsContact ? firstNameOf(fallbackQuery) : fallbackQuery,
     // The newest words with a vehicle in them count, also if they name two and so leave it open.
     vehicle: latestVehicle,
     messageText,
@@ -933,6 +1135,6 @@ export async function understand(
     say,
     confirmSay,
   };
-  console.log(`  understood: ${request.isNew ? "" : "(same task) "}${request.goal}${request.chatWith ? " [open chat]" : ""}${request.dialPerson ? " [dial]" : ""}${request.aboutPaper ? " [paper]" : ""}${setting ? ` [${setting}]` : ""}${alarmTime ? ` [alarm ${String(alarmTime.hour).padStart(2, "0")}:${String(alarmTime.minute).padStart(2, "0")}${alarmTime.days?.length ? ` days=${alarmTime.days.join(",")}` : ""}${alarmTime.date ? ` date=${alarmTime.date}` : ""}]` : ""}${openSetting || openApp ? ` [open ${openSetting || openApp}]` : ""}${searchQuery ? ` [query: ${searchQuery}]` : ""}${fallbackQuery ? ` [hi-fallback: ${fallbackQuery}]` : ""}${messageText ? ` [msg: ${messageText}]` : ""}${request.asksMessageMeaning ? " [explain sms]" : ""}${request.readsScreenText ? " [read screen]" : ""}${request.readAfterNavigate ? " [nav+read]" : ""}${request.askWhich.length ? " [ask which]" : ""}`);
+  console.log(`  understood: ${request.isNew ? "" : "(same task) "}${request.goal}${request.chatWith ? " [open chat]" : ""}${request.dialPerson ? " [dial]" : ""}${findContact ? ` [contact${findContact.wantsNumber ? "'s number" : ""}: ${findContact.names.join(" / ")}]` : ""}${request.aboutPaper ? " [paper]" : ""}${setting ? ` [${setting}]` : ""}${alarmTime ? ` [alarm ${String(alarmTime.hour).padStart(2, "0")}:${String(alarmTime.minute).padStart(2, "0")}${alarmTime.days?.length ? ` days=${alarmTime.days.join(",")}` : ""}${alarmTime.date ? ` date=${alarmTime.date}` : ""}${alarmTime.label ? ` "${alarmTime.label}"` : ""}]` : ""}${changesAlarm ? " [change alarm]" : ""}${answer ? " [answer]" : ""}${openSetting || openApp ? ` [open ${openSetting || openApp}]` : ""}${searchQuery ? ` [query: ${searchQuery}]` : ""}${fallbackQuery ? ` [hi-fallback: ${fallbackQuery}]` : ""}${messageText ? ` [msg: ${messageText}]` : ""}${request.asksMessageMeaning ? " [explain sms]" : ""}${request.readsScreenText ? " [read screen]" : ""}${request.readAfterNavigate ? " [nav+read]" : ""}${request.askWhich.length ? " [ask which]" : ""}`);
   return request;
 }

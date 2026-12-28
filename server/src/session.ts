@@ -1,26 +1,47 @@
 import { whatItGoesOnWith } from "./earlier.ts";
-import { COPY_BUTTON, type Errand, errandFor, findWords, isMessaging, isWritable, mayNeedWords, opensMessagesDirectly, type Plan, planErrand, yesOrNo } from "./errand.ts";
+import { COPY_BUTTON, type Errand, errandFor, findWords, isMessaging, isWritable, mayNeedWords, opensMessagesDirectly, type Plan, planErrand, wantsToStop, yesOrNo } from "./errand.ts";
 import { checkActionGate } from "./gate.ts";
-import { type Named, withoutDots } from "./names.ts";
+import { type Named, newWords, whoFits, withoutDots } from "./names.ts";
 import { explainPaper, readPaper } from "./paper.ts";
 import type { AutoAction, ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage, SwipeDirection } from "./protocol.ts";
 import { record } from "./recordings.ts";
-import { type AlarmSpec, matchPlainOpenAppUtterance, mentionsApp, READ_MORE_CUE, type Request, understand } from "./request.ts";
-import { synthesize, transcribe } from "./sarvam.ts";
+import { alarmIsSet, type AlarmSpec, isDialer, matchPlainOpenAppUtterance, mentionsApp, ONLY_SWITCH_OFF, READ_MORE_CUE, type Request, showsAlarm, understand } from "./request.ts";
+import { synthesize, transcribe, transcribeForNames } from "./sarvam.ts";
 import { asksWhatItMeans, explainMessage, explainScreenImage, explainScreenText, extractPageText, isBrowserOrNewsApp, wantsLinkOpened } from "./sms.ts";
-import { type Decision, decide, detectScreenBlocker, isChatComposeLabel, isInCall, placeSound, type Question, RIDE_APP, titlesOf, topOf, type Turn, type Vehicle, vehiclesIn } from "./steps.ts";
+import { type Decision, decide, detectScreenBlocker, isChatComposeLabel, isInCall, mayBeCall, placeSound, type Question, RIDE_APP, titlesOf, topOf, type Turn, type Vehicle, vehiclesIn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
 const MAX_TURNS = 24;
 
-/** Maximum autonomous actions in one task before pausing to ask the user. */
-const MAX_AUTO_STEPS = 12;
+/**
+ * Maximum autonomous actions in one task before asking whether to go on. Loops are caught earlier, by what repeats, so
+ * this is only for long tasks. Switching off eight alarms took 12, and so did sharing a video.
+ */
+const MAX_AUTO_STEPS = 20;
+
+/** How often in a row the model may want to press something that is not there, before Madad says that it cannot. */
+const MAX_LOST_TARGETS = 2;
+/** How far Madad goes down a list of alarms to find the one that it just set. */
+const MAX_ALARM_PAGES = 8;
 
 /** Number of recent autonomous steps tracked to detect multi-step cycles (e.g. A -> B -> A). */
 const MAX_RECENT_AUTO = 12;
 
 /** Maximum consecutive swipes before stopping to avoid endless chat/list scrolling. */
 const MAX_CONSECUTIVE_SWIPES = 3;
+
+const filledIn = (name: string) => `Opened the Phone app with the number of ${name}`;
+
+const SIZE_NOT_CHANGED = "अक्षर अभी भी पहले जितने ही हैं। मुझसे यह बदला नहीं गया।";
+
+/** The slider for the size of the text. Beside it can be one for the whole display. */
+const textSlider = ({ labels }: Screen): Label | undefined => {
+  const sliders = labels.filter(({ range }) => range);
+  return sliders.find(({ text }) => /font|text|फॉन्ट|टेक्स्ट|अक्षर/iu.test(withoutDots(text))) ?? (sliders.length === 1 ? sliders[0] : undefined);
+};
+
+/** In the settings and the clock a swipe moves less than a page, and there is an end to the list. */
+const MAX_SWIPES_IN_SETTINGS = 6;
 
 /** Maximum consecutive autonomous wait turns before forcing an action or asking the user. */
 const MAX_CONSECUTIVE_WAITS = 3;
@@ -69,12 +90,14 @@ const APP_LOCKER_SAY = "आपको ऐप अनलॉक करना हो�
 const PICK_TEXT_SAY = "जो लिखा हुआ पढ़वाना है, उस पर उँगली से दबाइए।";
 const LINK_IN_TEXT = /https?:\/\/|\bwww\.|\b[a-z0-9-]+\.[a-z]{2,}\/\S/i;
 
+/** "बोलिए" stands on Madad's own card. Alone, and with nothing asked, none of these is a wish. */
+const JUST_CALLING = /^(?:बोलिए|बोलिये|बोलो|हेलो|हैलो|हलो|हेल्लो|hello|सुनो|सुनिए|सुनिये)$/iu;
 /** Pure single-letter / hesitation filler sounds from an accidental mic tap (never valid yes/no answers). */
 const FILLER_ONLY = /^(?:अ+|आ+|इ+|उ+|ए+|ओ+|उम+|अम+|हम+|हम्म+|umm?|uhh?|err?|hmm?)$/iu;
 export function isFillerNoise(text: string): boolean {
   const letters = text.replace(/[^\p{L}\p{M}\p{N}]+/gu, "").trim();
   if (!letters) return true;
-  if (FILLER_ONLY.test(letters)) return true;
+  if (FILLER_ONLY.test(letters) || JUST_CALLING.test(letters)) return true;
   // Single Devanagari/Latin character without vowel/word meaning (e.g. "अ.", "a.")
   return [...letters].length <= 1;
 }
@@ -117,6 +140,28 @@ const ENOUGH = new RegExp(
   "iu",
 );
 
+const STOPPED = "ठीक है, रुक गया।";
+const COSTS_MONEY = "यहाँ पैसे वाला विकल्प आ रहा है, इसलिए मैंने उसे नहीं दबाया।";
+
+/**
+ * "1080p Premium", "Try it free", "Upgrade". Behind these is a page to pay, which nobody asked for. Only short names,
+ * because the title of a video can have such words too.
+ */
+const PAID_OFFER = /\bpremium\b|प्रीमियम|\btry (?:it |.{0,20} )?(?:for )?free\b|\bfree trial\b|^upgrade\b|मुफ़्त\s+(?:में\s+)?आज़मा/iu;
+const isPaidOffer = (item: Label | undefined) =>
+  Boolean(
+    item &&
+      ((item.text.length <= 40 && PAID_OFFER.test(item.text)) ||
+        // "1080p" with "Premium • Enhanced bitrate" under it. Under a video stands the name of a channel, which can be any word.
+        (/^\d{3,4}p\b/i.test(item.text.trim()) && PAID_OFFER.test(item.more ?? ""))),
+  );
+
+const isClock = ({ app }: Screen) => /clock|alarm/i.test(app);
+
+/** An alarm in the list that is on, such as "05:30 alarm (on)". */
+const isAlarmOn = (item: Label | undefined, screen: Screen) =>
+  Boolean(item?.role === "switch" && isClock(screen) && (/\((?:on|चालू)\)/iu.test(item.text) || /^(?:on|चालू)$/iu.test(item.state ?? "")));
+
 const WHERE_IS_IT = "वह किसमें आया है, WhatsApp में या मैसेज में?";
 const ALL_RIGHT = "ठीक है, रहने देते हैं।";
 
@@ -142,7 +187,53 @@ interface PendingTask {
   alarmTime?: AlarmSpec;
 }
 
+/** Whom Madad looks for in the phone's own contacts, until it is clear who that is. */
+interface ContactWish {
+  who: string;
+  /** They only want to see the number. Then Madad offers the call. */
+  wantsNumber: boolean;
+  /** What to do instead if nobody is saved like that, because the number of a shop is a search like any other. */
+  otherwise?: PendingTask;
+  /** Their whole sentence, as it was heard first. */
+  said: string;
+  /** True once their words were listened to again, which is done only once. */
+  heardAgain?: boolean;
+  /** Set while the phone looks for what was heard then: the names that had only sounded alike before that. */
+  similar?: string[];
+}
+
+const ORDINALS = [/^(?:पहला|पहले|पहली|first|1)$/iu, /^(?:दूसरा|दूसरे|दूसरी|second|2)$/iu, /^(?:तीसरा|तीसरे|तीसरी|third|last|आखिरी|3)$/iu];
+
+/** Which of the [choices] they mean, or "" if their words do not tell. "तीसरा" does not mean the last of two. */
+export function chosenOf(text: string, choices: string[]): string {
+  if (choices.length === 1 && yesOrNo(text)) return choices[0]!;
+  const words = withoutDots(text).normalize("NFC").split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
+  const nth = ORDINALS.findIndex((ordinal) => words.some((word) => ordinal.test(word)));
+  if (nth >= 0 && choices[nth]) return choices[nth];
+  // Two people with one name are told apart by the end of their number.
+  const byNumber = choices.filter((name) => words.some((word) => /^\d{2,}$/.test(word) && new RegExp(`\\D${word}\\D*$`).test(name)));
+  if (byNumber.length === 1) return byNumber[0]!;
+  const fitting = whoFits(text, choices.map((name) => ({ name })));
+  return fitting.length === 1 ? fitting[0]! : "";
+}
+
+const eitherOf = (names: string[]) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} या ${names.at(-1)}` : names[0] ?? "");
+
+/** The home screen, where a task in the settings has lost its way. */
+const isHomeScreen = ({ app }: Screen) => /launcher|\.home\b|quickstep/i.test(app);
+
+/** Android's own question whether an app may use the camera and so on. Whether to allow that is always left to them. */
+export const isPermissionQuestion = ({ app }: Screen) => /permissioncontroller|packageinstaller|com\.lbe\.security/i.test(app);
+const ALLOWS = /^(?:while using the app|allow|allow all|allow all the time|allow only while using the app|allow full access|only this time|अनुमति दें|ऐप(?:्लिकेशन)? (?:का )?इस्तेमाल करते समय.*|सिर्फ़ इस बार.*)$/iu;
+const NAMES_A_BUTTON = /["“”'‘’][^"“”'‘’]{2,40}["“”'‘’]|\b(?:allow|while using|only this time)\b/i;
+const ON_PERMISSION_QUESTION =
+  `This is Android's own question whether an app may use something of the phone. Madad must never press anything here, because that is their choice. ` +
+  `Use kind="ask", target=0, and say in one or two short Hindi sentences: which app asks for what (such as कैमरा or माइक), and which button to press if they want that. ` +
+  `Write the button's words exactly as they stand in the picture, between “ and ”, such as “While using the app”.`;
+
 /** Risky action bound to the exact app and UI item shown under the orange ring when asking permission. */
+const DELETE_BUTTON = /\b(?:delete|remove)\b|मिटा|हटा|डिलीट/iu;
+
 interface PendingRisky {
   decision: Decision;
   app: string;
@@ -281,6 +372,21 @@ export class Session {
   private taskOpensMessages = false;
   private taskWantsScroll = false;
   private pendingTask: PendingTask | null = null;
+  private contactWish: ContactWish | null = null;
+  /** Their last words as sound. A name in them can be heard better once the names of the contacts are known. */
+  private spoken: Uint8Array<ArrayBuffer> | null = null;
+  /** Names from the contacts that the phone sent along to listen for. */
+  private contactNames: string[] = [];
+  /** The contact whose number the phone filled in, by the name it is saved under. */
+  private dialed = "";
+  /** True if they asked for the number and not for a call, so the call is an offer. */
+  private showsNumber = false;
+  /** The contacts that they were asked to choose from. */
+  private choices: string[] = [];
+  /** The page of the settings that this task opened, and whether it was opened once more after the way led out of it. */
+  private openedSetting = "";
+  private reopened = false;
+  private findsContacts = false;
   private pendingRisky: PendingRisky | null = null;
   private searchQuery = "";
   private fallbackQuery = "";
@@ -312,9 +418,29 @@ export class Session {
   private lastBlocker = "";
   private approvedCommits: string[] = [];
   private pendingAlarm: AlarmSpec | null = null;
+  /** How often Madad looked for that alarm in the clock. */
+  private alarmLooks = 0;
+  /** True if the phone could not tell whether it was set. Then an older alarm for the same time must not be taken for it. */
+  private alarmUnsure = false;
   private alarmDate = "";
+  /** They want an alarm changed that exists already, and the name that one should get. */
+  private changesAlarm = false;
+  private alarmLabel = "";
+  /** How many alarms were switched off in this task, and whether the last press should have done one more. */
+  private alarmsOff = 0;
+  private switchesAlarmOff = false;
+  private lostTargets = 0;
+  /**
+   * True if they spoke in what can be a call, or a call was started, and nothing led out of it since. A WhatsApp page that
+   * is still opening has as few things on it as a video call that hides its buttons.
+   */
+  private mayBeInCall = false;
   /** True while the phone looks whether the button that turns the camera around has done it. */
   private awaitsFlip = false;
+  /** True once the phone was asked to look again, because the text had not got its new size yet. */
+  private awaitsSize = false;
+  /** Where the slider for the text stood when this task first saw it. */
+  private firstTextSize: number | undefined;
   private work: AbortController | null = null;
   /** The question being answered, and the replies to it so far. */
   private question: number | undefined;
@@ -344,9 +470,13 @@ export class Session {
         this.device = message.device;
         this.latestState = message.device?.state;
         this.autonomous = message.autonomous === true;
+        this.findsContacts = message.findsContacts === true;
+        this.contactNames = message.contactNames ?? [];
         await this.hear(message.audio, message.openable, message.earlier ?? [], message.screen, work.signal);
       } else if (this.turns.length === 0) {
         this.send({ type: "error", reason: "forgotten" });
+      } else if (message.type === "contacts") {
+        await this.foundContacts(message, work.signal);
       } else if (message.type === "photo") {
         await this.readPhoto(message.photo, work.signal);
       } else if (message.type === "permission") {
@@ -364,6 +494,8 @@ export class Session {
           this.triedQueries.delete(this.lastTypedQuery);
         }
         this.lastTypedQuery = "";
+        if (this.switchesAlarmOff && message.acted !== false) this.alarmsOff++;
+        this.switchesAlarmOff = false;
         if (message.acted === false && this.history.length) {
           this.history[this.history.length - 1] += " (failed on device — try another way)";
         }
@@ -395,20 +527,29 @@ export class Session {
 
   private async hear(audio: string, openable: string[], earlier: Earlier[], screen: Screen, signal: AbortSignal) {
     const words = this.people.flatMap(({ name, alsoCalled = [] }) => [name, ...alsoCalled]);
-    const text = await transcribe(Uint8Array.fromBase64(audio), words, signal);
+    this.spoken = Uint8Array.fromBase64(audio);
+    const text = await transcribe(this.spoken, words, signal, this.contactNames);
     signal.throwIfAborted();
     console.log(`heard: ${text || "(nothing)"}`);
     if (!text) return this.send({ type: "error", reason: "not_heard" });
 
-    const answer = this.asked ? yesOrNo(text) : undefined;
+    const askedToDelete = this.asked?.kind === "risky" && DELETE_BUTTON.test(this.pendingRisky?.item?.text ?? "");
+    const askedToGoOn = this.asked?.kind === "task";
+    const answer = this.asked ? yesOrNo(text, askedToDelete ? "delete" : askedToGoOn ? "go_on" : undefined) : undefined;
     if (!answer && !this.asked && isFillerNoise(text)) {
       console.log("  ignoring filler/noise transcript");
       return this.send({ type: "error", reason: "not_heard" });
     }
-    this.send({ type: "heard", text, ...(answer && { allows: true }) });
     const isFirst = this.turns.length === 0;
+    const stops = answer === undefined && !isFirst && this.autonomous && this.taskApproved && wantsToStop(text);
+    // Any other wish allows the steps for it, as at any other time. Else the phone would refuse them all.
+    const wantsMore = askedToGoOn && this.autonomous && answer === undefined && !stops;
+    this.send({ type: "heard", text, ...((answer || wantsMore) && { allows: true }) });
     this.remember({ who: "user", text });
     if (answer !== undefined) return this.answered(answer, screen, signal);
+    // A touch in the middle of the screen brings back the hidden buttons of a call, but anywhere else it presses something.
+    this.mayBeInCall = mayBeCall(screen);
+    if (stops) return this.say(STOPPED, { done: true }, signal);
     const refused = this.asked?.kind === "risky" ? this.pendingRisky : null;
     this.asked = null;
     this.pendingTask = null;
@@ -418,6 +559,11 @@ export class Session {
     this.leaving = null;
     this.didNotOpen = false;
     this.lastStep = null; // They spoke, so they get an answer even if it is the same step again.
+
+    const { choices } = this;
+    this.choices = [];
+    const chosen = choices.length ? chosenOf(text, choices) : "";
+    if (chosen) return this.dialContact(chosen, screen, signal);
 
     // If we are already reading an article/page and the user says "आगे पढ़ो" / "और पढ़ो", immediately scroll and read more.
     if (this.readsScreenText && READ_MORE_CUE.test(withoutDots(text).normalize("NFC"))) {
@@ -447,13 +593,18 @@ export class Session {
     if (!keepsErrand || asksWhatItMeans(text) || wantsLinkOpened(text)) this.errand = null;
     const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal, this.device, before, screen);
     signal.throwIfAborted();
-    const plan = await this.planFor(request, before.length > 0 || keepsErrand, before, text, screen, signal);
+    // They were asked under which name somebody is saved, so what they say is that name, even if it sounds like nothing new.
+    const asksAgain = this.contactWish && !request.isNew ? { names: [text], wantsNumber: this.contactWish.wantsNumber } : null;
+    const wantedContact = this.autonomous && this.findsContacts && !isInCall(screen) ? request.findContact ?? asksAgain : null;
+    const plan = wantedContact ? null : await this.planFor(request, before.length > 0 || keepsErrand, before, text, screen, signal);
     signal.throwIfAborted();
     const namesApp = this.namesAnotherApp(text, screen, request.openApp);
     const { openSetting, openApp } = this.stillToOpen(request, screen, namesApp);
     // If they want something else instead, such as a call, then this is no longer about the paper.
     const stillPaper = this.aboutPaper && (request.aboutPaper || !request.isNew);
     if (stillPaper && ENOUGH.test(withoutDots(text))) return this.say(PAPER_LEFT, { done: true }, signal);
+    // "कौन सा अलार्म लगाया?" is about what Madad did. The first alarm on the screen can be any other one.
+    if (request.answer && before.length) return this.say(request.answer, { done: true }, signal);
 
     // If Madad just asked a clarifying question (e.g. "which Shubham?") during an already-approved autonomous task,
     // keep the task approval when the user's answer stays in the same app/task instead of asking permission twice.
@@ -493,6 +644,8 @@ export class Session {
       this.searchQuery = request.searchQuery || (goesOnAllowed ? this.searchQuery : "");
       this.fallbackQuery = request.fallbackQuery || (goesOnAllowed && !request.searchQuery ? this.fallbackQuery : "");
       this.alarmDate = request.alarmTime?.date || (goesOnAllowed && !request.alarmTime ? this.alarmDate : "");
+      this.changesAlarm = request.changesAlarm || (goesOnAllowed && this.changesAlarm);
+      this.alarmLabel = request.alarmLabel || (goesOnAllowed ? this.alarmLabel : "");
       this.messageText = request.messageText || (goesOnAllowed ? this.messageText : "");
       this.vehicle = request.vehicle;
       this.asksMessageMeaning = request.asksMessageMeaning;
@@ -515,6 +668,8 @@ export class Session {
         this.taskWantsScroll = WANTS_SCROLL.test(text);
         this.taskApproved = false;
         this.history = [];
+        this.alarmsOff = 0;
+        this.lostTargets = 0;
         this.autoSteps = 0;
         this.consecutiveSwipes = 0;
         this.swipeReversals = 0;
@@ -531,18 +686,7 @@ export class Session {
         this.approvedCommits = [];
       } else {
         this.taskWantsScroll = this.taskWantsScroll || WANTS_SCROLL.test(text);
-        // Any user clarification or correction earns a fresh autonomous step budget and clears old loop state.
-        this.autoSteps = 0;
-        this.consecutiveSwipes = 0;
-        this.swipeReversals = 0;
-        this.consecutiveWaits = 0;
-        this.lastSwipeDir = "";
-        this.lastAutoKey = "";
-        this.lastAutoScreen = null;
-        this.repeatedAuto = 0;
-        this.recentAutoSteps = [];
-        this.lastBlocker = "";
-        this.lastTypedQuery = "";
+        this.startCountingAnew();
         if (this.searchQuery.toLowerCase() !== prevSearchQuery.toLowerCase()) {
           this.triedQueries.clear();
           this.usedFallbackQuery = false;
@@ -564,10 +708,32 @@ export class Session {
       if (setting !== this.setting) this.settingApp = ""; // That was the page of another setting.
       this.setting = setting;
       this.initialState = this.latestState;
+      this.firstTextSize = undefined;
       this.wasAtMessages = isMessaging(screen.app);
       this.copyButton = undefined;
       this.errand = plan && errandFor(plan, text, screen.app, this.device);
       if (this.errand && plan?.goal) this.goal = plan.goal; // It says for what the words are needed, and in which app.
+    }
+    if (wantedContact) {
+      this.taskApproved = true;
+      const isShop = wantedContact.wantsNumber && Boolean(request.findContact) && !isDialer(openApp);
+      this.contactWish = {
+        said: text,
+        who: wantedContact.names.at(-1)!, // As they said it, and not as a search would have it.
+        wantsNumber: wantedContact.wantsNumber,
+        ...(wantedContact.wantsNumber && request.findContact && {
+          otherwise: { dialPerson: "", openChat: "", openSetting: "", openApp, openAppName: request.targetAppName, evenInCall: false },
+        }),
+      };
+      const say = "नाम ढूँढ रहा हूँ।";
+      this.lastSaidAt = Date.now();
+      this.stayedQuiet = false;
+      return this.send({ type: "find_contact", say, names: wantedContact.names, said: text, ...(!isShop && { wantsNames: true }) });
+    }
+    this.contactWish = null;
+    if (request.isNew) {
+      this.dialed = "";
+      this.showsNumber = false;
     }
     // The camera closed when they pressed the button, so it opens again even if they only said "आगे".
     if (this.aboutPaper) return this.askForPhoto(TAKE_PHOTO, signal);
@@ -696,6 +862,8 @@ export class Session {
   private async startAutonomousTask(pending: PendingTask, screen: Screen, signal: AbortSignal) {
     if (pending.alarmTime && !isInCall(screen)) {
       this.pendingAlarm = pending.alarmTime;
+      this.alarmLooks = 0;
+      this.alarmUnsure = false;
       this.alarmDate = pending.alarmTime.date ?? "";
       this.leaving = screen;
       const daysTag = pending.alarmTime.days?.length ? ` (days=${pending.alarmTime.days.join(",")})` : "";
@@ -708,6 +876,7 @@ export class Session {
         {
           hour: pending.alarmTime.hour,
           minute: pending.alarmTime.minute,
+          ...(pending.alarmTime.label && { text: pending.alarmTime.label }),
           ...(pending.alarmTime.days?.length && { days: pending.alarmTime.days }),
         },
         signal,
@@ -734,6 +903,8 @@ export class Session {
     }
     if (pending.openSetting && !isInCall(screen)) {
       this.leaving = screen;
+      this.openedSetting = pending.openSetting;
+      this.reopened = false;
       this.history.push(`Opened ${pending.openSetting} settings`);
       this.autoSteps++;
       return this.sendAct("open_setting", "सेटिंग्स खोल रहा हूँ।", { app: pending.openSetting }, signal);
@@ -760,7 +931,8 @@ export class Session {
     acted: boolean | undefined,
     signal: AbortSignal,
   ): Promise<boolean> {
-    if (acted === true && !isAppLockerScreen(screen)) {
+    const looksForIt = this.alarmLooks > 0; // Then `acted` is about a swipe, or nothing was done.
+    if ((acted === true || looksForIt) && !isAppLockerScreen(screen)) {
       // Android ACTION_SET_ALARM has no calendar-date extra; keep going in Clock UI to pick the exact date!
       if (alarm.date) {
         console.log(`  alarm time ${formatAlarmTime(alarm)} created; continuing in Clock UI to schedule date "${alarm.date}"`);
@@ -768,29 +940,119 @@ export class Session {
         return false;
       }
       const needsConfirmButton = screen.labels.some(({ text }) => SAVE_OR_PERMISSION_BTN.test(text.trim()));
+      if (!needsConfirmButton && !showsAlarm(alarm, screen, this.alarmUnsure)) {
+        // The clock can still be opening, and in a long list the new alarm can be further down.
+        const canGoOn = isClock(screen) && screen.canScrollDown === true && acted !== false && this.alarmLooks <= MAX_ALARM_PAGES;
+        if (!looksForIt || canGoOn) {
+          console.log(`  no alarm for ${formatAlarmTime(alarm)} on the screen, so ${looksForIt ? "looking further down" : "looking again"}`);
+          this.alarmLooks++;
+          this.pendingAlarm = alarm;
+          if (looksForIt) await this.sendAct("swipe", "", { direction: "up" }, signal);
+          else this.send({ type: "wait", target: 0 });
+          return true;
+        }
+        // Some phones open the clock without setting anything. Then the steps on the screen do it.
+        this.history.push(
+          `Asked the phone for an alarm at ${formatAlarmTime(alarm)}, but did not see it${this.alarmLooks > 1 ? " on the way down this list" : ""}. Only if it is really not in the list with the right days, add it`,
+        );
+        return false;
+      }
       if (!needsConfirmButton) {
         console.log(`  fast-path done: alarm set for ${formatAlarmTime(alarm)}${alarm.days?.length ? ` (days=${alarm.days.join(",")})` : ""}`);
-        await this.say("अलार्म लग गया है। हो गया।", { done: true }, signal);
+        await this.say(alarmIsSet(alarm), { done: true }, signal);
         return true;
       }
       return false;
     }
-    if (acted === false && !isInCall(screen)) {
+    if (acted === false && !looksForIt && !isInCall(screen)) {
+      // A clock that opens slowly counts as failed too, although it has set the alarm. So it is looked for in the list first.
+      const lookFor = () => {
+        this.pendingAlarm = alarm;
+        this.alarmLooks = 1;
+        this.alarmUnsure = true;
+      };
       if (this.device?.availableSettings.includes("alarms")) {
         this.leaving = screen;
-        this.history.push("Direct alarm intent failed, opening Alarms settings");
+        this.history.push("Opened the alarms");
+        lookFor();
         await this.sendAct("open_setting", "अलार्म खोल रहा हूँ।", { app: "alarms" }, signal);
         return true;
       }
       const clockApp = this.device?.installedApps.find(({ app, name }) => /clock|alarm/i.test(app) || /^clock$/i.test(name))?.app ?? "";
       if (clockApp && clockApp !== screen.app) {
         this.leaving = screen;
-        this.history.push("Direct alarm intent failed, opening Clock app");
+        this.history.push("Opened Clock");
+        lookFor();
         await this.sendAct("open_app", "Clock खोल रहा हूँ।", { app: clockApp }, signal);
         return true;
       }
     }
     return false;
+  }
+
+  /** The phone has looked through its contacts, or they pressed the name of one of the `choices`. */
+  private async foundContacts(message: Extract<ClientMessage, { type: "contacts" }>, signal: AbortSignal) {
+    const wish = this.contactWish;
+    const { more, screen } = message;
+    let { found, sure } = message;
+    if (!wish) return this.send({ type: "wait", target: 0 });
+    console.log(`  contacts: ${found.join(", ") || "nobody"}${more ? ", and more" : ""}${found.length && !sure ? " (only similar)" : ""}`);
+    const isShop = wish.otherwise && !isDialer(wish.otherwise.openApp);
+    const { similar } = wish;
+    wish.similar = undefined;
+    if (!sure && !wish.heardAgain && message.names?.length && this.spoken) {
+      wish.heardAgain = true;
+      const heard = await transcribeForNames(this.spoken, message.names, signal);
+      signal.throwIfAborted();
+      const names = heard.map((text) => newWords(wish.said, text)).filter(Boolean);
+      console.log(`  heard again, for ${message.names.length} names: ${heard.join(" / ") || "(nothing)"}`);
+      if (names.length) {
+        wish.similar = found;
+        return this.send({ type: "find_contact", say: "", names: [...new Set(names)], said: heard.join(" ") });
+      }
+    } else if (similar) {
+      // Two signs for one name are enough: it sounds alike, and it was heard once it was known. Else they are asked.
+      const both = sure ? found.filter((name) => similar.includes(name)) : [];
+      found = both.length ? both : [...new Set([...(sure ? found : []), ...similar])].slice(0, 3);
+      sure = both.length > 0;
+    }
+    if (found.length === 1 && sure) return this.dialContact(found[0]!, screen, signal);
+    if (wish.otherwise && isShop && !sure) {
+      this.contactWish = null;
+      return this.startAutonomousTask(wish.otherwise, screen, signal);
+    }
+    this.choices = found;
+    this.awaitingClarification = true;
+    const names = eitherOf(found);
+    const say = !found.length
+      ? `फ़ोन में “${wish.who}” नाम नहीं मिला। यह किस नाम से सेव है?`
+      : !sure
+      ? found.length > 1
+        ? `“${wish.who}” नाम नहीं मिला। मिलते-जुलते नाम हैं: ${names}। इनमें से कौन?`
+        : `“${wish.who}” नाम नहीं मिला। क्या आप ${names} कह रहे हैं?`
+      : more
+      ? `इस नाम के कई लोग हैं, जैसे ${names}। इनमें से कौन? या पूरा नाम बोलिए।`
+      : `${names}, इनमें से कौन?`;
+    return this.say(say, { listen: true, choices: found }, signal);
+  }
+
+  /** Fills in the number of a contact. Nobody is called yet: the call button is a risky step, and asked about as always. */
+  private async dialContact(name: string, screen: Screen, signal: AbortSignal) {
+    this.showsNumber = this.contactWish?.wantsNumber === true;
+    this.contactWish = null;
+    this.choices = [];
+    this.awaitingClarification = false;
+    this.taskApproved = true;
+    this.startCountingAnew();
+    this.callOnly = this.dialed = name;
+    this.goal = `Call ${name}. The Phone app is open with their number filled in, and it can call nobody else, so only its call button is left to press.`;
+    this.searchQuery = this.fallbackQuery = "";
+    this.triedQueries.clear();
+    this.targetApp = this.device?.installedApps.find(({ app }) => isDialer(app) && !/contacts/i.test(app))?.app ?? this.targetApp;
+    this.leaving = screen;
+    this.history.push(filledIn(name));
+    this.autoSteps++;
+    return this.sendAct("dial", `${name} का नंबर खोल रहा हूँ।`, { app: name }, signal);
   }
 
   /** They said yes or no to what Madad asked to do itself. */
@@ -805,6 +1067,8 @@ export class Session {
       console.log(`  task permission: ${allowed ? "yes" : "no"}`);
       if (!allowed) return this.say(ALL_RIGHT, { done: true }, signal);
       this.taskApproved = true;
+      this.awaitingClarification = false;
+      this.startCountingAnew();
       if (pending) return this.startAutonomousTask(pending, screen, signal);
       const decision = await this.choose(screen, false, false, signal);
       return this.actAutonomous(decision, screen, signal);
@@ -860,6 +1124,32 @@ export class Session {
       if (allowed && box) return this.fill(box, errand.words, signal);
     }
     return this.act(await this.choose(screen, false, false, signal), screen, "changed", signal);
+  }
+
+  /** What they say in between earns a fresh budget of steps, and clears what the loop checks remember. */
+  private startCountingAnew() {
+    this.autoSteps = 0;
+    this.lostTargets = 0;
+    this.consecutiveSwipes = 0;
+    this.swipeReversals = 0;
+    this.consecutiveWaits = 0;
+    this.lastSwipeDir = "";
+    this.lastAutoKey = "";
+    this.lastAutoScreen = null;
+    this.repeatedAuto = 0;
+    this.recentAutoSteps = [];
+    this.lastBlocker = "";
+    this.lastTypedQuery = "";
+  }
+
+  /** After many steps, Madad asks once whether to go on, and does nothing until they answer. */
+  private askToGoOn(again: boolean, signal: AbortSignal) {
+    this.asked = { kind: "task", opensApp: false };
+    this.pendingTask = null;
+    this.awaitingClarification = true;
+    const soFar = this.alarmsOff > 1 ? `${this.alarmsOff} अलार्म बंद कर दिए हैं, अभी और बाकी हैं।` : "काम अभी पूरा नहीं हुआ है।";
+    const offer: Offer = { yes: "हाँ, आगे करो", write: "", kind: "task", needsScreen: true };
+    return this.say(`${soFar} आगे भी कर दूँ?`, { listen: true, again, offer }, signal);
   }
 
   /** The phone says whether the words really are in the box. */
@@ -948,6 +1238,11 @@ export class Session {
       this.leaving = null;
     }
     if (isMessaging(screen.app)) this.wasAtMessages = true;
+    // They were asked whether to go on, and only have to answer.
+    if (this.asked?.kind === "task") {
+      if (why === "stuck") return this.askToGoOn(true, signal);
+      return this.send({ type: "wait", target: 0 });
+    }
     // In read-only screen reading mode, user-initiated reading arrives via "pick" or "speak"; ignore passive UI updates
     // (such as an Instagram video/scroll firing "screen interrupted") so Madad never restarts reading the same post.
     if (this.hasReadScreenText && this.readsScreenText && !this.readAfterNavigate) {
@@ -987,15 +1282,39 @@ export class Session {
       console.log(`  fast-path done: ${name} is open`);
       return this.say(`${name} खुल गया है। हो गया।`, { done: true }, signal);
     }
+    // The page was opened directly, so one "back" too many leads out of the settings. Nobody finds a setting from there.
+    if (this.autonomous && this.taskApproved && this.openedSetting && this.settingApp && !this.reopened && isHomeScreen(screen)) {
+      console.log(`  that led out of the settings, so opening ${this.openedSetting} again`);
+      this.reopened = true;
+      this.leaving = screen;
+      this.consecutiveSwipes = this.swipeReversals = 0;
+      this.lastSwipeDir = "";
+      this.history.push(`That led out of the settings, so the page "${this.openedSetting}" was opened once more. Going back from it leaves the settings`);
+      return this.sendAct("open_setting", "सेटिंग्स फिर से खोल रहा हूँ।", { app: this.openedSetting }, signal);
+    }
     const goingNowhere = this.stayedQuiet && Date.now() - this.lastSaidAt > SAY_AGAIN_AFTER_MS;
     const stuck = why === "stuck" || (why === "changed" && goingNowhere);
     if (await this.goOnWithErrand(screen, stuck, signal)) return;
+    if (this.setting === "font_size") this.firstTextSize ??= textSlider(screen)?.range?.[2];
+    if (this.autonomous && this.taskApproved && isPermissionQuestion(screen)) return this.askAboutPermission(screen, signal);
     const decision = await this.choose(screen, true, stuck, signal);
     if (this.autonomous && this.taskApproved) {
       await this.actAutonomous(decision, screen, signal);
     } else {
       await this.act(decision, screen, stuck ? "stuck" : "changed", signal);
     }
+  }
+
+  /** Says which button allows an app to use the camera and so on. They press it themselves, and then the task goes on. */
+  private async askAboutPermission(screen: Screen, signal: AbortSignal) {
+    const { say } = await this.choose(screen, false, false, signal, ON_PERMISSION_QUESTION);
+    // Some phones hide these buttons from an app like Madad, but not from the picture of the screen.
+    const button = screen.labels.find(({ text }) => ALLOWS.test(text.trim()))?.text.trim();
+    const words = NAMES_A_BUTTON.test(say) && !/रहा\s+हूँ|रही\s+हूँ/u.test(say)
+      ? say
+      : `यह ऐप फ़ोन की कोई चीज़ इस्तेमाल करने की इजाज़त माँग रहा है। देनी हो तो ${button ? `“${button}”` : "इजाज़त देने वाला बटन"} दबाइए।`;
+    console.log("  a permission is their own choice, so not pressing anything");
+    return this.say(words, {}, signal);
   }
 
   /** Goes from the message to the app that needs the words, once these are known or copied. True if that was the answer. */
@@ -1064,7 +1383,7 @@ export class Session {
   private async choose(screen: Screen, mayWait: boolean, stuck: boolean, signal: AbortSignal, extraHint = "") {
     const {
       turns, people, goal, callOnly, opened, device, initialState, latestState: deviceState, setting, didNotOpen,
-      autonomous, taskApproved, searchQuery, fallbackQuery, usedFallbackQuery, triedQueries, alarmDate, vehicle, messageText,
+      autonomous, taskApproved, searchQuery, fallbackQuery, usedFallbackQuery, triedQueries, alarmDate, changesAlarm, alarmLabel, vehicle, messageText,
       asksMessageMeaning, readsScreenText, readAfterNavigate, history,
     } = this;
     const isAutoActive = autonomous && taskApproved;
@@ -1081,6 +1400,8 @@ export class Session {
       ...(triedQueries.size > 0 && { triedQueries: [...triedQueries] }),
       ...(!usedFallbackQuery && fallbackQuery && { fallbackQuery }),
       ...(alarmDate && { alarmDate }),
+      ...(changesAlarm && { changesAlarm }),
+      ...(alarmLabel && { alarmLabel }),
       ...(extraHint && { extraHint }),
       ...(vehicle && { vehicle }),
       ...(messageText && { messageText }),
@@ -1175,6 +1496,19 @@ export class Session {
     return this.say(say, { target, pickText: true, readMore: isBrowserOrNewsApp(screen.app, screen.appName) && screen.canScrollDown === true }, signal);
   }
 
+  /**
+   * True if neither the phone nor its slider says that the size of the text has changed since they asked, and the slider
+   * is not at an end where it can go no further.
+   */
+  private sizeIsAsBefore(screen: Screen): boolean {
+    const [before, now] = [this.initialState?.fontScale, this.latestState?.fontScale];
+    if (!before || !now || Math.abs(before - now) > 0.01) return false;
+    const range = textSlider(screen)?.range;
+    if (!range) return true;
+    const [min, max, current] = range;
+    return current > min && current < max && (this.firstTextSize === undefined || this.firstTextSize === current);
+  }
+
   /** Executes an approved autonomous decision, pausing for confirmation on risky actions or loops. */
   private async actAutonomous(decision: Decision, screen: Screen, signal: AbortSignal, retriedCycle = false): Promise<void> {
     if (decision.kind !== "wait") this.consecutiveWaits = 0;
@@ -1211,14 +1545,48 @@ export class Session {
       case "ask":
         this.awaitingClarification = true;
         return this.say(decision.say, { target: decision.target, listen: true }, signal);
-      case "done":
+      case "done": {
+        // The phone itself says how large the text is, and that is surer than what the model saw.
+        if (this.setting === "font_size" && this.sizeIsAsBefore(screen)) {
+          console.log(`  "done", but the text is still as large as before`);
+          // The phone changes it only about a second after the slider has moved.
+          if (!this.awaitsSize && /^(?:Slid|Tapped) /.test(this.history.at(-1) ?? "")) {
+            this.awaitsSize = true;
+            return this.send({ type: "wait", target: 0 });
+          }
+          if (retriedCycle) return this.say(SIZE_NOT_CHANGED, { done: true }, signal);
+          const retryDecision = await this.choose(
+            screen, false, true, signal,
+            `STOP: It is not done. The text on the phone is exactly as large as when they asked. "100%" is only the normal size. Move the slider for the font size, or press "+" or "-" beside it. If that is not on this screen, find it.`,
+          );
+          return this.actAutonomous(retryDecision, screen, signal, true);
+        }
+        // "हटा दो" could also mean for good, so they hear which of the two it was.
+        const onlyOff = this.goal.endsWith(ONLY_SWITCH_OFF);
+        const n = this.alarmsOff;
+        const say =
+          onlyOff && n > 0
+            ? `${n > 1 ? `${n} अलार्म` : "अलार्म"} बंद कर ${n > 1 ? "दिए हैं, मिटाए" : "दिया है, मिटाया"} नहीं।`
+            : onlyOff && /हटा|मिटा|डिलीट/u.test(decision.say)
+              ? "अलार्म बंद हैं, मिटाए नहीं।" // They were off already.
+              : decision.say;
+        return this.say(say, { done: true }, signal);
+      }
       case "cannot_help":
-        return this.say(decision.say, { done: true, callHome: decision.kind === "cannot_help" }, signal);
+        return this.say(decision.say, { done: true, callHome: true }, signal);
       case "step": {
         const item = screen.labels[decision.target - 1];
         const needsTarget =
           decision.action === "tap" || decision.action === "hold" || decision.action === "slide" || decision.action === "type";
-        const actionable = decision.action !== "other" && (!needsTarget || decision.target > 0 || decision.showsCallButtons === true);
+        const showsCallButtons = decision.showsCallButtons === true && this.mayBeInCall;
+        const actionable = decision.action !== "other" && (!needsTarget || decision.target > 0 || showsCallButtons);
+        // Right after a press, the old page can still be there while its buttons are gone. "This does not work" would then
+        // be wrong, and the good news follows a second later. So the phone looks again first.
+        if (!actionable && decision.action !== "other" && this.lostTargets < MAX_LOST_TARGETS) {
+          console.log("  nothing there to press, so looking again first");
+          this.lostTargets++;
+          return this.send({ type: "wait", target: 0 });
+        }
         if (!actionable) {
           // Never speak the model's "दबा रहा हूँ" / "टाइप कर रहा हूँ" progress status when nothing is actually executed.
           const soundsLikeProgress = /रहा\s+हूँ|रही\s+हूँ/u.test(decision.say);
@@ -1235,8 +1603,10 @@ export class Session {
             console.log("  refusing to type unsafe or empty words autonomously");
             return this.say("मैं यह सुरक्षित रूप से नहीं लिख सकता। कृपया ख़ुद देख लीजिए।", { target: decision.target }, signal);
           }
+          // The name of an alarm is no search: it stays as they said it, and "OK" is a press of its own.
+          if (isClock(screen)) decision = { ...decision, submit: false };
           // Enforce search-language policy in code: English/Latin first, then at most 1 Hindi/Devanagari fallback (non-ride apps).
-          if (!isComposeBox) {
+          if (!isComposeBox && !isClock(screen)) {
             const englishFirst =
               HAS_DEVANAGARI.test(words) &&
               HAS_LATIN.test(this.searchQuery) &&
@@ -1283,6 +1653,15 @@ export class Session {
             console.log("  open chat is already visible, stopping instead of scrolling chat history");
             return this.say("मैसेज खुल गए हैं। आप ऊपर-नीचे स्क्रॉल करके देख सकते हैं। हो गया।", { done: true }, signal);
           }
+          // Asked only once: a page that loads more at its end lets them go on.
+          if (dir === "up" && screen.canScrollDown === false && screen.canScrollUp === true && !retriedCycle) {
+            console.log("  already at the end of the list, so asking for another step");
+            const retryDecision = await this.choose(
+              screen, false, true, signal,
+              `STOP: This list is already at its end, so swiping up shows nothing new. If everything they wanted is done, use "done". Otherwise choose another step.`,
+            );
+            return this.actAutonomous(retryDecision, screen, signal, true);
+          }
           const isOpposite =
             (this.lastSwipeDir === "up" && dir === "down") ||
             (this.lastSwipeDir === "down" && dir === "up") ||
@@ -1291,17 +1670,31 @@ export class Session {
           const nextReversals = isOpposite ? this.swipeReversals + 1 : this.swipeReversals;
           // Allow 1 overshoot reversal (e.g. scrolled past YouTube's Share button and scrolling back up);
           // stop on true oscillation (up -> down -> up) or MAX_CONSECUTIVE_SWIPES.
-          if (nextReversals >= 2 || this.consecutiveSwipes >= MAX_CONSECUTIVE_SWIPES) {
+          const mostSwipes = this.setting && (screen.app === this.settingApp || isClock(screen)) ? MAX_SWIPES_IN_SETTINGS : MAX_CONSECUTIVE_SWIPES;
+          if (nextReversals >= 2 || this.consecutiveSwipes >= mostSwipes) {
             console.log(`  stopping autonomous swipe loop (consecutive=${this.consecutiveSwipes}, reversals=${nextReversals}, dir=${dir}, last=${this.lastSwipeDir})`);
             const say = this.taskOpensMessages
               ? "मैसेज खुल गए हैं। आप ऊपर-नीचे स्क्रॉल करके देख सकते हैं। हो गया।"
-              : "मैंने स्क्रॉल कर दिया है। आगे आप देखकर चुन लीजिए।";
+              : this.taskWantsScroll
+              ? "मैंने स्क्रॉल कर दिया है। आगे आप देखकर चुन लीजिए।"
+              : "मैंने यहाँ ढूँढा, पर वह नहीं मिला। काम पूरा नहीं हो पाया।";
             return this.say(say, { done: true }, signal);
           }
         }
         if (this.autoSteps >= MAX_AUTO_STEPS) {
-          console.log("  reached autonomous step limit, handing back to user");
-          return this.say("आगे अपने आप नहीं हो पा रहा। आप एक बार देखकर दबा दीजिए।", { target: decision.target }, signal);
+          console.log("  reached autonomous step limit, asking whether to go on");
+          return this.askToGoOn(false, signal);
+        }
+        const saidPaid = this.turns.some(({ who, text }) => who === "user" && PAID_OFFER.test(text));
+        if (isPaidOffer(item) && !saidPaid) {
+          const offer = [item!.text, item!.more].filter(Boolean).join(" ").slice(0, 80);
+          console.log(`  "${offer}" costs money and they did not ask for it, so not pressing it`);
+          if (retriedCycle) return this.say(COSTS_MONEY, { done: true }, signal);
+          const retryDecision = await this.choose(
+            screen, false, true, signal,
+            `STOP: Never tap item ${decision.target} ("${offer}"). It costs money, and they did not ask for that. Choose the best option that is free, such as the highest quality without "Premium", or close the offer. If there is no free way, use "ask".`,
+          );
+          return this.actAutonomous(retryDecision, screen, signal, true);
         }
         // The phone can be asked before the button has got its new name. A second press would turn the camera back.
         const lastHist = this.history.at(-1) ?? "";
@@ -1384,7 +1777,12 @@ export class Session {
             : item && /book|बुक/i.test(item.text)
             ? "हाँ, बुक करो"
             : "हाँ, कर दो";
-          const question = decision.confirmSay || (item?.text ? `क्या "${item.text}" पर दबा दूँ?` : "क्या यह बटन दबा दूँ?");
+          // They hear the saved name, and not the one they said. It is how they notice if Madad found somebody else.
+          // Only right after the number was filled in: later, or if that failed, the Phone app can show another one.
+          const callsDialed = decision.startsCall && isDialer(screen.app) && this.dialed !== "" && this.history.at(-1) === filledIn(this.dialed);
+          const question = callsDialed
+            ? this.showsNumber ? `${this.dialed} का नंबर यह रहा। कॉल लगा दूँ?` : `${this.dialed} को कॉल लगा दूँ?`
+            : decision.confirmSay || (item?.text ? `क्या "${item.text}" पर दबा दूँ?` : "क्या यह बटन दबा दूँ?");
           return this.say(question, {
             target: decision.target,
             listen: true,
@@ -1399,7 +1797,12 @@ export class Session {
   private async executeDecision(decision: Decision, screen: Screen, risky: boolean, signal: AbortSignal) {
     const item = screen.labels[decision.target - 1];
     const labelName = item?.text || `item ${decision.target}`;
+    this.awaitsSize = false;
     this.awaitsFlip = false;
+    this.lostTargets = 0;
+    this.mayBeInCall =
+      decision.startsCall === true || (!risky && (isInCall(screen) || (this.mayBeInCall && decision.showsCallButtons === true)));
+    this.switchesAlarmOff = decision.action === "tap" && isAlarmOn(item, screen);
     const slideDir: SwipeDirection = decision.direction === "left" ? "left" : "right";
     const note =
       decision.action === "tap" ? (decision.target ? `Tapped "${labelName}"` : "Touched the middle of the screen, so that the buttons of the call come back")
@@ -1411,6 +1814,7 @@ export class Session {
       : "Went to home screen";
     const briefNote = decision.note ? ` (${decision.note.replace(/\s+/g, " ").trim().slice(0, 90)})` : "";
     this.history.push(`${note}${briefNote}`);
+    this.awaitsSize = false;
     this.autoSteps++;
     if (decision.action === "swipe") {
       const dir = decision.direction ?? "up";
@@ -1435,7 +1839,7 @@ export class Session {
     if (this.recentAutoSteps.length > MAX_RECENT_AUTO) {
       this.recentAutoSteps.splice(0, this.recentAutoSteps.length - MAX_RECENT_AUTO);
     }
-    if (decision.action === "type" && decision.write && !(item && isChatComposeLabel(item))) {
+    if (decision.action === "type" && decision.write && !isClock(screen) && !(item && isChatComposeLabel(item))) {
       const normalized = decision.write.trim().toLowerCase();
       this.triedQueries.add(normalized);
       this.lastTypedQuery = normalized;
@@ -1568,10 +1972,10 @@ export class Session {
 
   private async say(
     text: string,
-    how: { target?: number; again?: boolean; done?: boolean; listen?: boolean; callHome?: boolean; offer?: Offer; pickText?: boolean; openPicker?: boolean; readMore?: boolean },
+    how: { target?: number; again?: boolean; done?: boolean; listen?: boolean; callHome?: boolean; offer?: Offer; pickText?: boolean; openPicker?: boolean; readMore?: boolean; choices?: string[] },
     signal: AbortSignal,
   ) {
-    const { target = 0, again = false, done = false, listen = false, callHome = false, offer, pickText = false, openPicker = false, readMore = false } = how;
+    const { target = 0, again = false, done = false, listen = false, callHome = false, offer, pickText = false, openPicker = false, readMore = false, choices = [] } = how;
     const audio = await this.voice(text, signal);
     if (!offer) this.asked = null; // The two buttons are gone, so a later "हाँ" is about something else.
     this.stayedQuiet = false;
@@ -1581,6 +1985,7 @@ export class Session {
       ...(pickText && { pickText }),
       ...(openPicker && { openPicker }),
       ...(readMore && { readMore }),
+      ...(choices.length && { choices }),
     });
     if (done) this.forget();
   }
@@ -1627,8 +2032,22 @@ export class Session {
     this.taskWantsScroll = false;
     this.pendingTask = null;
     this.pendingRisky = null;
+    this.contactWish = null;
+    this.spoken = null;
+    this.contactNames = [];
+    this.dialed = "";
+    this.showsNumber = false;
+    this.choices = [];
+    this.openedSetting = "";
+    this.reopened = false;
     this.pendingAlarm = null;
     this.alarmDate = "";
+    this.changesAlarm = false;
+    this.alarmLabel = "";
+    this.alarmsOff = 0;
+    this.switchesAlarmOff = false;
+    this.lostTargets = 0;
+    this.mayBeInCall = false;
     this.searchQuery = "";
     this.fallbackQuery = "";
     this.usedFallbackQuery = false;

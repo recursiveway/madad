@@ -58,6 +58,13 @@ export function soundOf(word: string): string {
 }
 
 /** A saved person, and the other words they use for that person, such as "पोता" or "छोटू". */
+/** The words of [after] that were not heard before, such as "T R" if "अक्षर मिश्रा को call करो" now is "T.R. Mishra को call करो". */
+export function newWords(before: string, after: string): string {
+  const wordsOf = (text: string) => text.normalize("NFC").split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
+  const known = new Set(wordsOf(before).map(soundOf));
+  return wordsOf(after).filter((word) => !known.has(soundOf(word))).join(" ");
+}
+
 export interface Named {
   name: string;
   alsoCalled?: string[];

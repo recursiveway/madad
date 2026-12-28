@@ -8,6 +8,8 @@
     <!-- For the photo of a paper that they ask about. They take it themselves. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <!-- To find whom they want to call. The list and the numbers stay on the phone, see Contacts.kt. Madad works without it too. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <!-- Lets Madad create alarms directly via the phone's Clock app. -->
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
@@ -29,6 +31,9 @@
         </intent>
         <intent>
             <action android:name="android.settings.DISPLAY_SETTINGS" />
+        </intent>
+        <intent>
+            <action android:name="android.settings.TEXT_READING_SETTINGS" />
         </intent>
         <intent>
             <action android:name="android.settings.SOUND_SETTINGS" />

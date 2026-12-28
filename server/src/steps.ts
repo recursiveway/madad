@@ -98,6 +98,10 @@ export interface Question {
   extraHint?: string;
   /** The vehicle that they asked for, for a ride. */
   vehicle?: Vehicle;
+  /** They want an alarm changed that exists already, and not one more. */
+  changesAlarm?: boolean;
+  /** The name that an alarm should get. */
+  alarmLabel?: string;
   /** Exact verbatim message text dictated by the user to type/send, if any. */
   messageText?: string;
   /** Compact log of autonomous actions already executed in this task. */
@@ -143,7 +147,7 @@ const AUTONOMOUS_SETTINGS = `Settings and sliders (autonomous):
 /** Lightweight navigation hints for common apps; the live screenshot always wins. */
 function appHint(app: string): string {
   if (/instagram/i.test(app)) {
-    return "App hint (Instagram): Direct Messages / Inbox is usually the paper-plane or messenger icon at the top right of the Home screen (or a Messages tab). Inside Messages, tap the Search bar at the top to search a person's name, then open their conversation row. Trust the screenshot.";
+    return "App hint (Instagram): Direct Messages / Inbox is usually the paper-plane or messenger icon at the top right of the Home screen (or a Messages tab). Inside Messages, tap the Search bar at the top to search a person's name, then open their conversation row. For the latest post of an account, open the account's profile first (in the search results, the row with its name and round picture, not a post), then tap the first post in its grid that is not pinned. Trust the screenshot.";
   }
   if (/spotify/i.test(app)) {
     return "App hint (Spotify): Bottom tabs have Home, Search, and Your Library. In Search, tap the search box, enter the song/artist/playlist, then tap the matching song or Play button. Once the requested song is playing (a Pause icon or mini-player showing the song), use \"done\". Trust the screenshot.";
@@ -152,7 +156,7 @@ function appHint(app: string): string {
     return "App hint (YouTube Music): Tap the Search magnifying glass icon at the top right, enter the song/artist/playlist and submit, then tap the matching track or Play button. Once the requested song is playing (a Pause button or Now Playing bar for that song), use \"done\". Trust the screenshot.";
   }
   if (/google\.android\.youtube$/i.test(app)) {
-    return "App hint (YouTube): On the Home screen, tap the Search magnifying-glass icon at the top right, type the query with submit=true, then tap the matching video. While a video is playing, player controls (Settings gear icon for Quality/Speed/Captions, Pause, Fullscreen) auto-hide after a few seconds — tap the video player area near the top of the screen first to reveal the Settings gear icon, then tap Settings -> Quality -> Advanced (or Higher picture quality). NEVER tap 'More actions' (three dots) on recommended videos below the player for playback quality! Once you tap the requested resolution (e.g. 2160p50 / 1080p) and the quality sheet closes back to the video player, the quality change is COMPLETE — return \"done\" immediately (NEVER try to change volume unless they explicitly asked for volume/आवाज़). To share a playing video, tap the 'Share' button directly below the video title/channel row (scroll up slightly if scrolled down). Trust the screenshot.";
+    return "App hint (YouTube): On the Home screen, tap the Search magnifying-glass icon at the top right, type the query with submit=true, then tap the matching video. While a video is playing, player controls (Settings gear icon for Quality/Speed/Captions, Pause, Fullscreen) auto-hide after a few seconds — tap the video player area near the top of the screen first to reveal the Settings gear icon, then tap Settings -> Quality -> Advanced (or Higher picture quality). NEVER tap 'More actions' (three dots) on recommended videos below the player for playback quality! Once you tap the requested resolution (e.g. 2160p50 / 1080p) and the quality sheet closes back to the video player, the quality change is COMPLETE — return \"done\" immediately (NEVER try to change volume unless they explicitly asked for volume/आवाज़). NEVER tap an option called 'Premium' (such as '1080p Premium'), 'Try it free' or 'Upgrade' unless they asked for it: take the highest quality without that word. To share a playing video, tap the 'Share' button directly below the video title/channel row. If the title row is not visible, do not keep scrolling: first close what covers it ('Hide controls', or the 'Close' X of a panel). Trust the screenshot.";
   }
   if (/whatsapp/i.test(app)) {
     return "App hint (WhatsApp): On the Chats screen, tap the person's row if visible, or tap the Search bar / magnifying glass at the top to search their name. Inside an open chat, type into the Message box with submit=false, and mark tapping Send as risky=true so the user confirms first. Trust the screenshot.";
@@ -161,7 +165,7 @@ function appHint(app: string): string {
     return "App hint (Ride app): BEFORE selecting a vehicle or tapping Book/Confirm, verify the visible drop destination on screen matches the user's requested destination. If an earlier ride's checkout/fare screen for a different destination is still open, press Back (or tap the drop address field) to enter the requested destination first — NEVER tap Book for a stale destination. If the app shows an error popup like 'don't service your drop location' or 'unavailable', DO NOT tap Okay and re-enter the same destination — immediately use kind=\"ask\" to tell the user in Hindi and ask for another location. During checkout after tapping Book, Rapido may show a pickup-pin screen ('Update pickup' / 'Confirm pickup') or a fare confirmation sheet for the same destination & fare — DO NOT press Back on pickup or same-fare sheets (Back cancels checkout); tap Confirm/Update pickup or proceed unless the destination or fare is wrong. Trust the screenshot.";
   }
   if (/clock|alarm|deskclock/i.test(app)) {
-    return "App hint (Clock): NEVER tap the alarm time digits (like '09:56' or '5:00 AM') to expand an alarm card — tapping the time opens the Time Picker dialog! To expand a collapsed alarm card and reveal 'Schedule alarm' (calendar icon), tap the Expand / down-arrow button ('Expand alarm' or the chevron icon on the right side of that alarm's card). Once expanded, tap 'Schedule alarm', use the next-month arrow '>' if the target month isn't shown, tap the exact day number, tap 'OK', and tap 'Save' if shown. NEVER return 'done' for a specific-date alarm while the card still says 'Tomorrow' or 'Today'. Trust the screenshot.";
+    return "App hint (Clock): NEVER tap the alarm time digits (like '09:56' or '5:00 AM') to expand an alarm card — tapping the time opens the Time Picker dialog! To expand a collapsed alarm card and reveal 'Schedule alarm' (calendar icon), tap the Expand / down-arrow button ('Expand alarm' or the chevron icon on the right side of that alarm's card). Once expanded, tap 'Schedule alarm', use the next-month arrow '>' if the target month isn't shown, tap the exact day number, tap 'OK', and tap 'Save' if shown. NEVER return 'done' for a specific-date alarm while the card still says 'Tomorrow' or 'Today'. The round letters of an expanded card are the days it repeats on (S M T W T F S): tap one to switch that day on or off. To name an alarm, expand its card, tap its label row ('Add label', 'Alarm name' or the name it has), type the name into the box, then tap 'Save' or 'OK' (never the time or a pencil icon next to it). To stop an alarm from ringing, switch it off with the switch on its card; NEVER tap 'Delete' unless they said delete or मिटा/डिलीट. When you are done with one alarm, \"say\" its days, time and name exactly as the card shows them. Trust the screenshot.";
   }
   return "";
 }
@@ -173,7 +177,7 @@ Reply with JSON:${needsCallFields ? `
 - "call_reaches": the names of everyone whom a call started from this screen would reach. In an open chat, that is the title of the chat at the top. In a list with ticks, list every ticked name. On other screens [].
 - "reaches_right": true only if "call_reaches" is exactly the one person they want to call, and nobody else.
 - "starts_call": true only if the target starts a call immediately when pressed.
-- "who_fits": the names of all items in the list that could be the person they asked for, if choosing between multiple people. Otherwise [].` : ""}
+- "who_fits": the names of all items in the list that could be the person they asked for, if choosing between multiple people. Otherwise []. When you ask which one, read out at most three names in "say", and add "या पूरा नाम बोलिए" if there are more.` : ""}
 - "note": in English, under 12 words: screen state (including any error/empty message) and next item.
 - "kind": one of the kinds below.
 - "action": for "step": "tap", "hold", ${aboutSettings ? '"slide", ' : ""}"type", "swipe", "back", "home", or "other". Otherwise "other".
@@ -450,12 +454,14 @@ const DND_FIRST = `Before anything else, unless they want the phone to be quiet:
 const ABOUT_RINGING = ["ring_volume", "ringtone", "silent_or_vibrate"];
 
 /** Opening a page can fail without anybody noticing, so the way from the main page is always there too. */
-function settingGuide({ setting = "", device, deviceState }: Question): string {
+function settingGuide({ setting = "", device, deviceState, changesAlarm }: Question): string {
   const guide = resolveSettingGuide(setting, device);
   if (!guide) return "";
   const { openSetting, steps, stepsFromRoot, searchTerms, control } = guide;
   const way = (names: string[]) => names.join(" → ");
-  const lines = setting === "alarms"
+  const lines = setting === "alarms" && changesAlarm
+    ? ["This is in the Clock app, in its list of alarms. The alarm is there already: find it by its time and days, and change that one. Never press + for this, because that makes one more."]
+    : setting === "alarms"
     ? ["This is in the Clock app, on its page for alarms: they press the + button, choose the time and save it."]
     : control === "quick_settings"
     ? [`This is not in the settings. It is a button in the quick settings: they pull down from the top edge of the screen, twice if needed. Its name: ${searchTerms.join(" / ")}`]
@@ -520,6 +526,7 @@ function buildPrompt(question: Question, extra: string): string {
     screen.screenshot ? "The picture shows the same screen." : "There is no picture this time.",
     nowLine,
     alarmDateLine,
+    question.alarmLabel ? `Exact name for the alarm (keep it as it is): "${clean(question.alarmLabel)}"` : "",
     goal ? `What they want now: ${clean(goal)}` : "The last thing they said is what they want now.",
     searchQuery ? `Search/query from their request: "${clean(searchQuery)}"` : "",
     question.triedQueries?.length
@@ -593,6 +600,21 @@ export function isUnnamedRiskyIcon(item: Label | undefined, screen: Screen): boo
  */
 const CALL_BUTTON =
   /^(start )?((video|voice|audio|phone|whatsapp) )?call( (?!info|links?|logs?|history|settings|details|ended|duration|recording|forwarding|waiting|barring)\S.*)?$|^((वीडियो|वॉइस|वॉयस|ऑडियो|विडियो) )?कॉल( (करें|कीजिए|लगाएं))?$/i;
+
+/** When a chat's last message came, as WhatsApp writes it in its list. */
+const WHEN = /^(?:\d{1,2}[:.]\d{2}(?:\s?[ap]\.?m\.?)?|\d{1,2}\/\d{1,2}\/\d{2,4}|yesterday|today|(?:mon|tues|wednes|thurs|fri|satur|sun)day|आज|कल|बीता कल|(?:सोम|मंगल|बुध|गुरु|शुक्र|शनि|रवि)वार)$/iu;
+
+/**
+ * True if one of the other texts in a row says that a press does something serious. The phone checks each of them too, and
+ * refuses the press if nobody allowed it. In WhatsApp's list of chats, "Video call" under a name is only the last message.
+ * No other app counts, because a row in a list of calls can start a call. The phone has the same rule, in AppGuard.kt.
+ */
+export function hasRiskyMore({ text, more }: Label, app: string): boolean {
+  const parts = (more ?? "").split(" | ").map((part) => part.trim()).filter(Boolean);
+  const isRisky = (part: string) => RISKY_BUTTON.test(part) || CALL_BUTTON.test(part);
+  const isChatRow = app.startsWith("com.whatsapp") && text.trim() !== "" && !isRisky(text.trim()) && parts.some((part) => WHEN.test(part));
+  return !isChatRow && parts.some(isRisky);
+}
 
 /** Pressing one of these leaves a chat, a call or a question. */
 const LEAVES = /^(back|navigate up|cancel|close|end call|hang up|leave call|वापस जाएं|रद्द करें|कॉल काटें)$/i;
@@ -837,6 +859,14 @@ export const BACK_BY_SWIPE = "स्क्रीन के बाएँ कि�
 const choose = (question: Question, extra: string, signal: AbortSignal) =>
   askTwice(() => chooseOnce(question, extra, signal));
 
+/** The number of the only slider, or of the one that the note names. The model can name the right one and give a wrong number. */
+export function sliderMeant({ labels }: Screen, note: string): number {
+  const sliders = labels.flatMap((label, i) => (isSlider(label) ? [{ number: i + 1, name: label.text.trim().toLowerCase() }] : []));
+  const named = sliders.filter(({ name }) => name && note.toLowerCase().includes(name));
+  const meant = sliders.length === 1 ? sliders : named;
+  return meant.length === 1 ? meant[0]!.number : 0;
+}
+
 async function chooseOnce(question: Question, extra: string, signal: AbortSignal): Promise<Decision> {
   const { screen, autonomous = false } = question;
   const kinds: Kind[] = ["step", "ask", "done", "explain_message", "cannot_help"];
@@ -871,6 +901,13 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
   });
 
   const decision = check(raw, kinds, autonomous);
+  if (decision.kind === "step" && decision.action === "slide" && !isSlider(screen.labels[decision.target - 1])) {
+    const meant = sliderMeant(screen, decision.note ?? "");
+    if (meant) {
+      console.log(`  item ${decision.target} is no slider, so taking #${meant}`);
+      decision.target = meant;
+    }
+  }
   // A ring around the wrong thing is worse than no ring, so the target must be something it could know.
   const item = screen.labels[decision.target - 1];
   const seen = item && (item.text || item.more || screen.screenshot || isSlider(item));
@@ -886,7 +923,7 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
   const isNonRiskyTarget = Boolean(
     item &&
       !RISKY_BUTTON.test(item.text.trim()) &&
-      !(item.more && RISKY_BUTTON.test(item.more.trim())) &&
+      !hasRiskyMore(item, screen.app) &&
       !CALL_BUTTON.test(item.text) &&
       !isUnnamedRiskyIcon(item, screen),
   );
@@ -955,7 +992,7 @@ async function chooseOnce(question: Question, extra: string, signal: AbortSignal
   const riskyLabel = Boolean(
     item &&
       (RISKY_BUTTON.test(item.text.trim()) ||
-        (item.more ? RISKY_BUTTON.test(item.more.trim()) : false) ||
+        hasRiskyMore(item, screen.app) ||
         isUnnamedRiskyIcon(item, screen)),
   );
   if (autonomous && decision.kind === "step" && presses && (decision.startsCall || riskyLabel)) {

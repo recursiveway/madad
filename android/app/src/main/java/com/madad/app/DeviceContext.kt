@@ -175,6 +175,7 @@ enum class SettingDestination(
 ) {
     SETTINGS("settings", Settings.ACTION_SETTINGS),
     DISPLAY("display", Settings.ACTION_DISPLAY_SETTINGS),
+    TEXT_SIZE("text_size", "android.settings.TEXT_READING_SETTINGS"), // The page with the slider for the text itself. New in Android 13.
     SOUND("sound", Settings.ACTION_SOUND_SETTINGS),
     WIFI("wifi", Settings.ACTION_WIFI_SETTINGS),
     BLUETOOTH("bluetooth", Settings.ACTION_BLUETOOTH_SETTINGS),

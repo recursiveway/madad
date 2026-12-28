@@ -173,6 +173,9 @@ function duration(ms: number): string {
 
 const freeSpace = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
 
+/** Android 17 reads its slider for the text out as "100%" at the normal size, and the model took that for the end of it. */
+const NORMAL_IS_100 = '. A slider for the size can call this "100%", which is not its largest: go by its range';
+
 /** Facts about one setting that explain a trouble with it, such as Do Not Disturb when the phone does not ring. */
 export function diagnoseSetting(topic: string, state?: DeviceState): string[] {
   if (!state) return [];
@@ -206,12 +209,12 @@ export function diagnoseSetting(topic: string, state?: DeviceState): string[] {
     else say(s.alarmVolume, () => `The alarm volume is ${level(s.alarmVolume!, s.alarmVolumeMax)}`);
   }
   if (isAbout("font_size")) {
-    say(s.fontScale, () => `fontScale is ${scale(s.fontScale)}, and 1.0 is the normal size of the text`);
+    say(s.fontScale, () => `fontScale is ${scale(s.fontScale)}, and 1.0 is the normal size of the text${NORMAL_IS_100}`);
     if (Math.round(s.fontScale * 100) >= 130) {
       notes.push("The text is large already. If they want it even bigger, Display size or Magnification may help");
     }
   }
-  if (isAbout("display_size")) say(s.densityScale, () => `densityScale is ${scale(s.densityScale)}, and 1.0 is the normal size of everything`);
+  if (isAbout("display_size")) say(s.densityScale, () => `densityScale is ${scale(s.densityScale)}, and 1.0 is the normal size of everything${NORMAL_IS_100}`);
   if (isAbout("brightness", "auto_brightness")) {
     say(s.autoBrightness, () => `Auto brightness is ${onOff(s.autoBrightness!)}${s.autoBrightness ? ", so the phone changes the brightness by itself" : ""}`);
     say(s.brightness, () => `brightness is ${s.brightness}. This is not the percentage on the screen`);

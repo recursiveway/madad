@@ -2,7 +2,7 @@
   {
     "osSkin": "aosp",
     "settings": {
-      "font_size": {"preferredIntents": ["display", "accessibility"], "stepsFromIntent": {"display": ["Display size and text", "Font size"], "accessibility": ["Display size and text", "Font size"]}, "stepsFromRoot": ["Display (or Display & touch)", "Display size and text", "Font size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
+      "font_size": {"preferredIntents": ["text_size", "display", "accessibility"], "stepsFromIntent": {"text_size": ["Font size"], "display": ["Display size and text", "Font size"], "accessibility": ["Display size and text", "Font size"]}, "stepsFromRoot": ["Display (or Display & touch)", "Display size and text", "Font size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
       "display_size": {"preferredIntents": ["display", "accessibility"], "stepsFromIntent": {"display": ["Display size and text", "Display size"], "accessibility": ["Display size and text", "Display size"]}, "stepsFromRoot": ["Display (or Display & touch)", "Display size and text", "Display size"], "searchTerms": ["Display size", "Screen zoom", "डिसप्ले साइज़"], "control": "slider"},
       "brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Brightness level"]}, "stepsFromRoot": ["Display (or Display & touch)", "Brightness level"], "searchTerms": ["Brightness", "चमक", "रोशनी"], "control": "slider"},
       "auto_brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Adaptive brightness"]}, "stepsFromRoot": ["Display (or Display & touch)", "Adaptive brightness"], "searchTerms": ["Adaptive brightness", "Auto brightness", "अडैप्टिव"], "control": "switch"},
@@ -33,7 +33,7 @@
   {
     "osSkin": "nothingos",
     "settings": {
-      "font_size": {"preferredIntents": ["display", "accessibility"], "stepsFromIntent": {"display": ["Font and display size", "Font size"], "accessibility": ["Display size and text", "Font size"]}, "stepsFromRoot": ["Display", "Font and display size", "Font size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
+      "font_size": {"preferredIntents": ["text_size", "display", "accessibility"], "stepsFromIntent": {"text_size": ["Font size"], "display": ["Font and display size", "Font size"], "accessibility": ["Display size and text", "Font size"]}, "stepsFromRoot": ["Display", "Font and display size", "Font size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
       "display_size": {"preferredIntents": ["display", "accessibility"], "stepsFromIntent": {"display": ["Font and display size", "Display size"], "accessibility": ["Display size and text", "Display size"]}, "stepsFromRoot": ["Display", "Font and display size", "Display size"], "searchTerms": ["Display size", "Screen zoom", "डिसप्ले साइज़"], "control": "slider"},
       "brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Brightness level"]}, "stepsFromRoot": ["Display", "Brightness level"], "searchTerms": ["Brightness", "चमक", "रोशनी"], "control": "slider"},
       "auto_brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Adaptive brightness"]}, "stepsFromRoot": ["Display", "Adaptive brightness"], "searchTerms": ["Adaptive brightness", "Auto brightness", "अडैप्टिव"], "control": "switch"},
@@ -95,7 +95,7 @@
   {
     "osSkin": "hyperos_or_miui",
     "settings": {
-      "font_size": {"preferredIntents": ["display", "accessibility"], "stepsFromIntent": {"display": ["Text size"]}, "stepsFromRoot": ["Display & brightness (or Display)", "Text size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
+      "font_size": {"preferredIntents": ["text_size", "display", "accessibility"], "stepsFromIntent": {"text_size": ["Font size"], "display": ["Text size"]}, "stepsFromRoot": ["Display & brightness (or Display)", "Text size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
       "display_size": {"preferredIntents": ["display", "accessibility"], "stepsFromRoot": ["Display & brightness (or Display)"], "searchTerms": ["Display size", "Screen zoom", "डिसप्ले साइज़"], "control": "slider"},
       "brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Brightness level"]}, "stepsFromRoot": ["Display & brightness (or Display)", "Brightness level"], "searchTerms": ["Brightness", "चमक", "रोशनी"], "control": "slider"},
       "auto_brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Brightness level", "Automatic brightness"]}, "stepsFromRoot": ["Display & brightness (or Display)", "Brightness level", "Automatic brightness"], "searchTerms": ["Adaptive brightness", "Auto brightness", "अडैप्टिव"], "control": "switch"},
@@ -126,7 +126,7 @@
   {
     "osSkin": "coloros",
     "settings": {
-      "font_size": {"preferredIntents": ["display", "accessibility"], "stepsFromIntent": {"display": ["Font & display size"]}, "stepsFromRoot": ["Display & brightness (or Wallpapers & style)", "Font & display size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
+      "font_size": {"preferredIntents": ["text_size", "display", "accessibility"], "stepsFromIntent": {"text_size": ["Font size"], "display": ["Font & display size"]}, "stepsFromRoot": ["Display & brightness (or Wallpapers & style)", "Font & display size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
       "display_size": {"preferredIntents": ["display", "accessibility"], "stepsFromIntent": {"display": ["Font & display size"]}, "stepsFromRoot": ["Display & brightness (or Wallpapers & style)", "Font & display size"], "searchTerms": ["Display size", "Screen zoom", "डिसप्ले साइज़"], "control": "slider"},
       "brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Brightness"]}, "stepsFromRoot": ["Display & brightness", "Brightness"], "searchTerms": ["Brightness", "चमक", "रोशनी"], "control": "slider"},
       "auto_brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Auto brightness"]}, "stepsFromRoot": ["Display & brightness", "Auto brightness"], "searchTerms": ["Adaptive brightness", "Auto brightness", "अडैप्टिव"], "control": "switch"},
@@ -157,7 +157,7 @@
   {
     "osSkin": "funtouch",
     "settings": {
-      "font_size": {"preferredIntents": ["display", "accessibility"], "stepsFromIntent": {"display": ["Font & display size"]}, "stepsFromRoot": ["Display & brightness", "Font & display size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
+      "font_size": {"preferredIntents": ["text_size", "display", "accessibility"], "stepsFromIntent": {"text_size": ["Font size"], "display": ["Font & display size"]}, "stepsFromRoot": ["Display & brightness", "Font & display size"], "searchTerms": ["Font size", "Text size", "फ़ॉन्ट", "अक्षर"], "control": "slider"},
       "display_size": {"preferredIntents": ["display", "accessibility"], "stepsFromIntent": {"display": ["Font & display size"]}, "stepsFromRoot": ["Display & brightness", "Font & display size"], "searchTerms": ["Display size", "Screen zoom", "डिसप्ले साइज़"], "control": "slider"},
       "brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Brightness"]}, "stepsFromRoot": ["Display & brightness", "Brightness"], "searchTerms": ["Brightness", "चमक", "रोशनी"], "control": "slider"},
       "auto_brightness": {"preferredIntents": ["display"], "stepsFromIntent": {"display": ["Auto brightness"]}, "stepsFromRoot": ["Display & brightness", "Auto brightness"], "searchTerms": ["Adaptive brightness", "Auto brightness", "अडैप्टिव"], "control": "switch"},
