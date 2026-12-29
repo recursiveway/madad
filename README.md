@@ -144,7 +144,7 @@ The script builds the debug APK pointed at the live server URL with a fresh rand
 Then open **Madad** on the phone and finish the 5 setup steps (completed steps fold away):
 
 1. **Server:** Auto-filled by `phone.sh` (or enter your own hosted URL and password).
-2. **Family:** Add the people they call, with nicknames like `"पोता, छोटू"` and WhatsApp/phone numbers. Use **Test: open chat** to verify a number.
+2. **Who should Madad call for help?** Add up to five close people, with nicknames like `"पोता, छोटू"` and WhatsApp/phone numbers. Use **Test: open chat** to verify a number.
 3. **Permissions:** Allow microphone, camera (for papers), and contacts (optional; lets Madad search contacts by sound without sending numbers to the server).
 4. **Help button:** Enable Madad in Accessibility settings. (If you sideloaded an APK directly, Android may require *Settings > Apps > Madad > three dots > Allow restricted settings* first.)
 5. **Keep it running:** Follow the phone-specific battery/autostart steps so Xiaomi, Oppo, Vivo, Realme, or OnePlus do not stop the service in the background.

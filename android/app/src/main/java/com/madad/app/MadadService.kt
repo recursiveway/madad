@@ -305,8 +305,12 @@ class MadadService : AccessibilityService() {
     }
 
     private fun actions(): List<Card.Action> = buildList {
+        // One or two have room for the whole sentence. More of them share the lines, with only their names.
+        val many = offered.size > 2
         for (person in offered) {
-            add(Card.Action("${person.name} को फ़ोन करें", R.drawable.ic_call, big = true) { call(person) })
+            val sentence = "${person.name} को फ़ोन करें"
+            val group = if (many) Card.Group.PEOPLE else null
+            add(Card.Action(if (many) person.name else sentence, R.drawable.ic_call, big = true, group, sentence) { call(person) })
         }
         if (mode != Mode.THINKING) for (name in choices) {
             add(Card.Action(name, R.drawable.ic_call, big = true) { choose(name) })
@@ -322,10 +326,11 @@ class MadadService : AccessibilityService() {
             add(Card.Action("नहीं", icon = null) { answer(false) })
         } else {
             if (canPickText && mode != Mode.LISTENING && mode != Mode.THINKING) {
+                val group = if (many) Card.Group.READING else null
                 if (canReadMore && lastScreen?.canScrollDown == true) {
-                    add(Card.Action("आगे पढ़ें", icon = null, big = true, onPress = ::scrollAndReadMore))
+                    add(Card.Action("आगे पढ़ें", icon = null, big = true, group, onPress = ::scrollAndReadMore))
                 }
-                add(Card.Action("दूसरा टेक्स्ट चुनें", icon = null, big = true, onPress = ::startTextPicker))
+                add(Card.Action("दूसरा टेक्स्ट चुनें", icon = null, big = true, group, onPress = ::startTextPicker))
             }
             if (said != null && mode != Mode.LISTENING && mode != Mode.THINKING) {
                 add(Card.Action("फिर से सुनिए", R.drawable.ic_hear, onPress = ::repeat))
@@ -1412,6 +1417,6 @@ class MadadService : AccessibilityService() {
         const val WRITING_LINE = 64 // dp
         const val CARD_STAYS_LONG = 60_000L
         const val LONG_TEXT = 60
-        const val MOST_OFFERED = 2
+        const val MOST_OFFERED = 5
     }
 }

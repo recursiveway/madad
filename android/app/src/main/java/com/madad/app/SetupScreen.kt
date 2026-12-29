@@ -328,11 +328,12 @@ private fun PeopleStep(
     }
 
     val names = people.map { it.name.trim() }.filter { it.isNotEmpty() }
-    Step("Family", done, summary = names.joinToString()) {
+    Step("Who should Madad call for help?", done, summary = names.joinToString()) {
         Text(
-            if (people.isEmpty()) "Add the people they call. With a number, Madad opens that person's WhatsApp chat by itself, and they only press the call button."
-            else "If Madad cannot help, it offers to phone the first person here.",
+            if (people.isEmpty()) "Add up to five close people. If a message looks like fraud, or Madad cannot help, it offers to phone them."
+            else "If a message looks like fraud, or Madad cannot help, it offers to phone the first five people here.",
         )
+        Text("Add the names they say, such as पोता or छोटू, so that Madad knows whom they mean.")
         people.forEachIndexed { index, person ->
             if (index > 0) HorizontalDivider()
             PersonRow(
@@ -351,7 +352,7 @@ private fun PeopleStep(
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(onClick = { onPickContact(::add) }) { Text("Add from contacts") }
+            Button(onClick = { onPickContact(::add) }) { Text("Add from contacts") }
             TextButton(onClick = { add(Person("", "")) }) { Text("Type instead") }
         }
     }
