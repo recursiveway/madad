@@ -42,6 +42,8 @@ export const fake = {
   beforePrism: async () => {},
   /** What Document AI reads on a photo, in each of its two modes. */
   page: { printed: [{ text: "Bill 1,240.00" }], mixed: [{ text: "Bill 1240" }] } as Record<string, object[]>,
+  /** The languages that it was told to read in. */
+  pageLanguages: [] as string[],
   /** How many times /text-to-speech and /translate were called. */
   ttsCalls: 0,
   translateCalls: 0,
@@ -91,7 +93,11 @@ const server = Bun.serve({
       const kind = { choice: scam > 0.5 ? "scam" : "money", probabilities: { scam, money: 1 - scam } };
       return Response.json({ answers: { kind, trick: { choice: trick, probabilities: { [trick]: 0.9 } } } });
     },
-    "/doc-ai/v1/job/parse": async (req) => Response.json({ job_id: (await req.formData()).get("content_type"), status: "pending" }),
+    "/doc-ai/v1/job/parse": async (req) => {
+      const form = await req.formData();
+      fake.pageLanguages.push(String(form.get("language")));
+      return Response.json({ job_id: form.get("content_type"), status: "pending" });
+    },
     "/doc-ai/v1/job/:id/status": () => Response.json({ status: "completed" }),
     "/doc-ai/v1/job/:id/results": (req) => Response.json({ documents: [{ pages: [{ blocks: fake.page[req.params.id] }] }] }),
     "/chat/completions": async (req) => {
@@ -137,6 +143,7 @@ export function resetFake(): void {
   fake.planned = [];
   fake.beforePrism = async () => {};
   fake.page = { printed: [{ text: "Bill 1,240.00" }], mixed: [{ text: "Bill 1240" }] };
+  fake.pageLanguages = [];
   fake.ttsCalls = 0;
   fake.translateCalls = 0;
 }

@@ -150,6 +150,8 @@ export type ClientMessage =
       written?: boolean;
       /** After an autonomous `act`, whether the phone carried out the action. */
       acted?: boolean;
+      /** Why the words could not be written, in a few words for the log. Never what is on the screen. */
+      problem?: string;
       screen: Screen;
     })
   /**

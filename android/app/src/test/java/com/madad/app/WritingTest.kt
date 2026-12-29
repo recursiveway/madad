@@ -80,6 +80,36 @@ class WritingTest {
     }
 
     @Test
+    fun `a thing to buy in the hint is no box for a phone number`() {
+        val shop = "com.flipkart.android"
+        for (hint in listOf(
+            "mobiles", "Search \"headphones\"", "Search for earphones", "smartphone", "Bluetooth headphone", "हेडफोन", "ईयरफ़ोन", "Search for smartphones",
+        )) {
+            assertTrue(hint, AppGuard.mayWriteAutonomous(shop, "Flipkart", listOf(hint), true, isSearchAction = true))
+            assertTrue(hint, AppGuard.maySubmitBox(shop, "Flipkart", listOf(hint), true, isSearchAction = true))
+        }
+        for (hint in listOf(
+            "Mobile", "Mobile no.", "Enter mobile number", "Phone", "Phone number", "etPhone", "app:id/phonenumber", "app:id/mobile_no", "app:id/etMobileNumber",
+            "मोबाइल", "फोन", "फ़ोन नंबर", "Search by phone",
+        )) {
+            assertFalse(hint, AppGuard.mayWriteAutonomous(shop, "Flipkart", listOf(hint), true, allowChat = true, isSearchAction = true))
+            assertFalse(hint, mayWrite("Search", hint))
+        }
+    }
+
+    @Test
+    fun `writes only where the cursor is in the right box`() {
+        assertTrue(isRightCursor(isAtBox = true, hasMoved = false, isRideApp = false))
+        // A search page that opened has its real box somewhere else than the bar that led there.
+        assertTrue(isRightCursor(isAtBox = false, hasMoved = true, isRideApp = false))
+        // It was in another box before, and still is.
+        assertFalse(isRightCursor(isAtBox = false, hasMoved = false, isRideApp = false))
+        // The box for where they are must never get the place where they go.
+        assertFalse(isRightCursor(isAtBox = false, hasMoved = true, isRideApp = true))
+        assertTrue(isRightCursor(isAtBox = true, hasMoved = true, isRideApp = true))
+    }
+
+    @Test
     fun `follows a box while they write in it`() {
         assertTrue(isSameName("Drop location", "Lal Qila", "input"))
         assertFalse(isSameName("Drop location", "Lal Qila", "button"))

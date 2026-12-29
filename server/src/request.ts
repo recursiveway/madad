@@ -108,7 +108,7 @@ Reply with JSON:
 - "who": the name of the person or group to call, message, or view messages from, as they said it, otherwise "". A family word such as "पोते" or "छोटी बेटी" counts as a name. It is "" if they give neither, such as "इसको" or "इनको".
 - "is_group": true only if they clearly want a whole group, such as "पूरी फ़ैमिली को" or "ग्रुप में".
 - "is_about_person": true if the task is to call, message, or open/read the messages of "who". False for a group and for everything else.
-- "is_about_paper": true if they want to know what a real physical paper, document, or product package says, one that they hold or that came to their home, such as "यह कागज़ क्या कह रहा है", "चिट्ठी पढ़ दो", "पर्ची में क्या लिखा है", "बिजली का बिल आया है, कितना है", or "मेरे पास एक document है, हिंदी में बताओ". In Hindi, "मेरे पास एक document / कागज़ / बिल / चिट्ठी है" (without saying "फ़ोन में", "स्क्रीन पर", "WhatsApp पे", or "इसपे") means a real physical paper in their hand — set "is_about_paper" to true and "app_name" to "", EVEN IF WhatsApp or another app happens to be open on the phone screen! Keep "is_about_paper" false when they are clearly asking about something ON THE PHONE SCREEN (such as "यह न्यूज़ पेपर पढ़ दो", "स्क्रीन पे ये document पढ़ो", "WhatsApp पे जो document आया है", "यह article हिंदी में समझाओ", "यह blog पढ़कर सुनाओ"), or if they want to send or pay something.
+- "is_about_paper": true if they want to know what a real physical paper, document, or product package says, one that they hold or that came to their home, such as "यह कागज़ क्या कह रहा है", "चिट्ठी पढ़ दो", "पर्ची में क्या लिखा है", "बिजली का बिल आया है, कितना है", or "मेरे पास एक document है, हिंदी में बताओ". In Hindi, "मेरे पास एक document / agreement / कागज़ / बिल / चिट्ठी है" (without saying "फ़ोन में", "स्क्रीन पर", "WhatsApp पे", or "इसपे") means a real physical paper in their hand — set "is_about_paper" to true and "app_name" to "", EVEN IF WhatsApp or another app happens to be open on the phone screen! Keep "is_about_paper" false when they are clearly asking about something ON THE PHONE SCREEN (such as "यह न्यूज़ पेपर पढ़ दो", "स्क्रीन पे ये document पढ़ो", "WhatsApp पे जो document आया है", "यह article हिंदी में समझाओ", "यह blog पढ़कर सुनाओ"), or if they want to send or pay something.
 - "setting": the setting of the phone that this is about. Always choose one when they want something of the phone switched on or off, or made bigger, smaller, louder, quieter, brighter or darker: "ब्लूटूथ बंद कर दो" is "bluetooth", "हॉटस्पॉट चालू करो" is "hotspot", "टॉर्च जला दो" is "torch", "काली स्क्रीन कर दो" is "dark_mode". Often they only tell you the trouble:
   - The phone does not ring, or too quietly: "ring_volume". It only shakes: "silent_or_vibrate". Another tune for incoming phone calls: "ringtone" (ONLY for phone call ringtone in Settings — NEVER say "in the Clock app" when setting is "ringtone"; changing an alarm's sound/tone inside Clock is "alarms"). Videos, songs or YouTube are too quiet or too loud: "media_volume".
   - The text is too small: "font_size". Everything on the screen is too small: "display_size". The screen is too dark or too bright: "brightness". It turns off too soon: "screen_timeout".
@@ -189,9 +189,11 @@ const SCHEMA = {
  */
 const PAPER_WORD = new RegExp(
   "(?<![\\p{L}\\p{M}])(?:" +
-    "(?:कागज|कागद|चिट्ठि|चिट्ठी|चिट्टी|पर्च|लेटर|नोटिस|फॉर्म|फार्म|कार्ड|रसीद|दस्तावेज|डॉक्यूमेंट|पेपर|लिफाफ|रिपोर्ट|निमंत्रण|न्योत|प्रिस्क्रिप्शन)[\\p{L}\\p{M}]*|" +
+    "(?:कागज|कागद|चिट्ठि|चिट्ठी|चिट्टी|पर्च|लेटर|नोटिस|फॉर्म|फार्म|कार्ड|रसीद|दस्तावेज|डॉक्यूमेंट|पेपर|लिफाफ|रिपोर्ट|निमंत्रण|न्योत|प्रिस्क्रिप्शन|" +
+    "एग्रीमेंट|अग्रीमेंट|कॉन्ट्रैक्ट|कांट्रैक्ट|करारनाम|इकरारनाम|अनुबंध|समझौत|सर्टिफिकेट|प्रमाणपत्र|वसीयत|हलफनाम|शपथपत्र|स्टांप|स्टाम्प|पॉलिसी|आवेदन)[\\p{L}\\p{M}]*|" +
     "बिल|बिलों|खत|पत्र|" +
-    "(?:paper|letter|bill|notice|form|card|receipt|document|prescription|report|slip|envelope|invitation)s?" +
+    "(?:paper|letter|bill|notice|form|card|receipt|document|prescription|report|slip|envelope|invitation|" +
+    "agreement|contract|certificate|affidavit|deed|stamp\\s+paper|policy|application\\s+form)s?" +
     ")(?![\\p{L}\\p{M}])",
   "iu",
 );
@@ -202,7 +204,14 @@ const PAPER_WORD = new RegExp(
 const DIGITAL_NEWS_TERM = /न्यूज\s*पेपर|news\s*paper|e[-\s]?paper|ई[-\s]?पेपर/iu;
 const DIGITAL_NEWS_TERM_ALL = new RegExp(DIGITAL_NEWS_TERM.source, "giu");
 const PHYSICAL_PAPER_ONLY = /हाथ\s+में|कागज|कागद|चिट्ठ|पर्च|बिल|असली|physical|real\s+paper/iu;
-const IN_HAND_PAPER = /मेरे\s+पास\s+(?:एक\s+)?(?:document|डॉक्यूमेंट|कागज|कागद|चिट्ठि|चिट्ठी|पर्च|बिल|दस्तावेज|लेटर|नोटिस|फॉर्म|फार्म|रिपोर्ट|रसीद|paper)|हाथ\s+में/iu;
+/**
+ * Up to three words may come in between, "मेरे पास यह घर का agreement है", but not where it is: "मेरे पास WhatsApp पर एक document".
+ * A bank card or an insurance policy is often not meant as a paper, so for those the model must say so.
+ */
+const IN_HAND_PAPER = new RegExp(
+  `मेरे\\s+पास\\s+(?:(?!(?:पर|पे|में)\\s)[^\\s।,.?!]+\\s+){0,3}?${PAPER_WORD.source.replace(/कार्ड\||card\||\|पॉलिसी|policy\|/g, "")}|हाथ\\s+में`,
+  "iu",
+);
 const ON_PHONE_CUE = /(?:फोन|phone|स्क्रीन|screen)\s+(?:में|पर|पे)(?!\s*(?:नहीं|नही))|इसपे|इस\s+पर|इसमें|\b(?:on\s+(?:my\s+)?phone|on\s+screen|in\s+(?:this\s+)?app)\b/iu;
 const READ_OR_EXPLAIN_CUE = /समझ|बता|पढ|डिटेल|detail|हिंदी|hindi|explain|read|translate|क्या\s+लिखा/iu;
 const saysPaper = (text: string) => PAPER_WORD.test(withoutDots(text).replace(DIGITAL_NEWS_TERM_ALL, " "));

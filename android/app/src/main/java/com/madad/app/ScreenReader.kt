@@ -86,6 +86,13 @@ internal fun withoutContent(names: List<String>, content: String): List<String> 
 }
 
 /**
+ * True if the cursor is in the box that Madad touched, or in the one that this opened: a search page often has its real box
+ * somewhere else than the bar that led there. A cursor that was elsewhere before the touch and still is there belongs to
+ * another box. In a ride app only the place counts, because the box for where they are is right above the one for where they go.
+ */
+internal fun isRightCursor(isAtBox: Boolean, hasMoved: Boolean, isRideApp: Boolean): Boolean = isAtBox || (hasMoved && !isRideApp)
+
+/**
  * Something to drag, going by its class name, whether it has a range, and what can be done with it. A loading
  * bar, a bar that shows the free storage and the stars of a rating have a range too, but nobody drags those.
  */
@@ -475,9 +482,10 @@ class ScreenReader(
 
     /**
      * Writes [text] into [label] during an approved autonomous task, optionally submitting via IME Enter
-     * ONLY in search boxes (never in chat compose boxes). Generically resolves clickable search-bar wrappers
-     * (e.g. X, Instagram Explore/results pills, Launcher search) to their inner or click-spawned EditText.
-     * If the app tells Android about no box at all, the words go in the way that a keyboard writes them.
+     * ONLY in search boxes (never in chat compose boxes). Every app builds its search bar in its own way, so this does what
+     * a person does: touch the bar, wait until something can be written in, and write. The words go straight into the box
+     * if Android knows it, and otherwise the way that a keyboard writes them.
+     * Null if the words are in the box, or else why not, in a few words for the log.
      */
     suspend fun writeAutonomous(
         label: Label,
@@ -485,63 +493,97 @@ class ScreenReader(
         submit: Boolean,
         allowChat: Boolean,
         lastScreen: Screen? = null,
-    ): Boolean = withContext(Dispatchers.Default) {
-        if (!AppGuard.isWritable(text) || isBlockedWindow()) return@withContext false
+    ): String? = withContext(Dispatchers.Default) {
+        val problem = tryToWrite(label, text, submit, allowChat, lastScreen)
+        if (problem != null) Log.w(TAG, "Could not write: $problem")
+        problem
+    }
+
+    private suspend fun tryToWrite(label: Label, text: String, submit: Boolean, allowChat: Boolean, lastScreen: Screen?): String? {
+        if (!AppGuard.isWritable(text)) return "these words may not be written"
+        if (isBlockedWindow()) return "locked or a money app"
         val target = label.press
-        if (!target.refresh() || !target.isVisibleToUser) return@withContext false
-        val activeWindow = windowInUse() ?: return@withContext false
-        if (activeWindow.id != target.windowId && popupsOver(activeWindow).none { it.id == target.windowId }) return@withContext false
+        if (!target.refresh() || !target.isVisibleToUser) return "the box is gone"
+        val activeWindow = windowInUse() ?: return "no window"
+        if (activeWindow.id != target.windowId && popupsOver(activeWindow).none { it.id == target.windowId }) return "the box is in another window"
 
-        val initialApp = target.packageName?.toString().orEmpty()
-        if (AppGuard.isMoneyApp(initialApp, appName(initialApp)) || AppGuard.isSettingsApp(initialApp, settingsApps)) return@withContext false
+        val app = target.packageName?.toString().orEmpty()
+        if (AppGuard.isMoneyApp(app, appName(app)) || AppGuard.isSettingsApp(app, settingsApps)) return "a money or settings app"
 
-        val extraNames = listOfNotNull(label.text.takeIf { it.isNotBlank() }) + label.more
-        val targetRect = Rect().also(target::getBoundsInScreen)
+        val names = listOfNotNull(label.text.takeIf { it.isNotBlank() }) + label.more
+        val at = Rect().also(target::getBoundsInScreen)
 
         // 1) Look for an editable node directly on label.press, label.node, a child inside a clickable wrapper,
         // or the already-focused FOCUS_INPUT node if the blinking cursor is already inside this target box.
-        val focused = freshRoot(activeWindow)?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { isEditableInput(it) && it.isEnabled }
-        val focusedHere = focused?.takeIf { isSameBox(boundsOf(it), targetRect.toIntRect()) }
+        val cursorBefore = freshRoot(activeWindow)?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focused = cursorBefore?.takeIf { isEditableInput(it) && it.isEnabled }
+        val focusedHere = focused?.takeIf { isSameBox(boundsOf(it), at.toIntRect()) }
         var box = findEditableNode(target, maxDepth = 8, maxVisited = 80)
             ?: (if (label.node !== target && label.node.refresh()) findEditableNode(label.node, maxDepth = 8, maxVisited = 80) else null)
             ?: focusedHere
-        val safeToClickPill = !AppGuard.isRiskyTarget(label.text, label.more) && !AppGuard.isLinkTarget(label.text, initialApp) &&
-            (lastScreen == null || !isUnnamedRiskyIcon(label.text, label.more, targetRect, lastScreen))
+        val mayTouch = !AppGuard.isRiskyTarget(label.text, label.more) && !AppGuard.isLinkTarget(label.text, app) &&
+            (lastScreen == null || !isUnnamedRiskyIcon(label.text, label.more, at, lastScreen))
+        val known = box
 
-        // 2) If it's a clickable search pill that spawns a real EditText when tapped (Instagram/Launcher/X), tap it once and grab focus.
-        if (box == null && safeToClickPill) {
-            val clicked = (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) || run {
-                !targetRect.isEmpty && dispatchTap(targetRect.centerX().toFloat(), targetRect.centerY().toFloat(), durationMs = 50L)
-            }
-            if (!clicked) {
-                Log.w(TAG, "Could not touch the box to write in")
-                return@withContext false
-            }
-            box = waitForSpawnedEditBox(targetRect, attempts = 10, stepMs = 110L, exclude = focused)
-            if (box == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                Log.i(TAG, "This app tells about no box, so writing like a keyboard")
-                return@withContext writeLikeKeyboard(initialApp, targetRect, text, submit, allowChat, extraNames)
+        // 2) A bar that only looks like a box opens the real one when it is touched (Instagram, Launcher, X, Blinkit).
+        if (box == null) {
+            if (!mayTouch) return "no box, and touching this is not safe"
+            box = openBox(target, at, except = focused)
+        } else {
+            refusal(box, submit, allowChat, names)?.let { return it }
+            if (writeIntoEditableNode(box, text, submit, allowChat, names)) return null
+            // 3) Some search bars (e.g. Instagram Explore #1) expose a placeholder EditText that opens a new Search
+            // screen with a fresh EditText when clicked, and that click was just done.
+            if (mayTouch) {
+                box = waitForSpawnedEditBox(at, attempts = 6, stepMs = 110L, exclude = known)
+                    ?: if (isTyping()) null else openBox(target, at, except = known, isClicked = true)
             }
         }
-
-        val initialBox = box ?: return@withContext false.also { Log.w(TAG, "Found no box to write in") }
-        val initialBoxApp = initialBox.packageName?.toString().orEmpty()
-        if (!mayWriteAutonomous(initialBox, initialBoxApp, allowChat, isSearchAction = submit, extraNames = extraNames)) {
-            Log.w(TAG, "Refused autonomous write in box: ${initialBox.viewIdResourceName}")
-            return@withContext false
+        if (box != null && box != known) {
+            refusal(box, submit, allowChat, names)?.let { return it }
+            if (writeIntoEditableNode(box, text, submit, allowChat, names)) return null
         }
-        if (writeIntoEditableNode(initialBox, text, submit, allowChat, extraNames)) return@withContext true
 
-        // 3) Some search bars (e.g. Instagram Explore #1) expose a non-focused placeholder EditText that opens a
-        // new Search screen with a fresh EditText when clicked. If writing to the allowed initial node failed
-        // right after clicking it, poll briefly for the newly mounted replacement EditText and write there safely.
-        if (safeToClickPill) {
-            val replacement = waitForSpawnedEditBox(targetRect, attempts = 6, stepMs = 110L, exclude = initialBox)
-            if (replacement != null && writeIntoEditableNode(replacement, text, submit, allowChat, extraNames)) {
-                return@withContext true
-            }
+        // 4) Whatever the app tells about its boxes, it must take words from a keyboard.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return if (box == null) "no box appeared" else "the box did not take the words"
         }
-        false
+        Log.i(TAG, if (box == null) "This app tells about no box, so writing like a keyboard" else "The box did not take the words, so writing like a keyboard")
+        return writeLikeKeyboard(app, at, cursorBefore, text, submit, allowChat, names)
+    }
+
+    /**
+     * Touches the bar at [at] and waits for the box that it opens. Many apps say that a click was done although nothing came
+     * of it, so what counts is what happens on the screen. If nothing does, it is touched once more, like with a finger.
+     * That second touch is only for boxes: another button could buy or send something twice.
+     */
+    private suspend fun openBox(
+        target: AccessibilityNodeInfo,
+        at: Rect,
+        except: AccessibilityNodeInfo?,
+        isClicked: Boolean = false,
+    ): AccessibilityNodeInfo? {
+        if (isClicked || (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK))) {
+            waitForSpawnedEditBox(at, attempts = 6, stepMs = 110L, exclude = except)?.let { return it }
+            if (isTyping() || !isStillThere(target, at)) return waitForSpawnedEditBox(at, attempts = 14, stepMs = 110L, exclude = except)
+            Log.i(TAG, "The click opened nothing, so touching it like a finger")
+        }
+        if (at.isEmpty || isBlockedWindow() || !dispatchTap(at.exactCenterX(), at.exactCenterY(), durationMs = 50L)) return null
+        return waitForSpawnedEditBox(at, attempts = 18, stepMs = 110L, exclude = except)
+    }
+
+    /** True if [node] is where it was, in the window in use. Otherwise a finger would touch something else there. */
+    private fun isStillThere(node: AccessibilityNodeInfo, at: Rect): Boolean =
+        node.refresh() && node.isVisibleToUser && Rect().also(node::getBoundsInScreen) == at && windowInUse()?.id == node.windowId
+
+    private fun isTyping() = isKeyboardConnected() || openKeyboard() != null
+
+    /** Why Madad may not write in [box], or null if it may. */
+    private fun refusal(box: AccessibilityNodeInfo, submit: Boolean, allowChat: Boolean, names: List<String>): String? {
+        val app = box.packageName?.toString().orEmpty()
+        if (mayWriteAutonomous(box, app, allowChat, isSearchAction = submit, extraNames = names)) return null
+        Log.w(TAG, "Refused the box ${box.viewIdResourceName}, called ${boxNames(box, names)}, type ${box.inputType}")
+        return "not allowed in this box"
     }
 
     /** True while a box has the keyboard, also in an app that does not tell about its boxes. */
@@ -551,58 +593,60 @@ class ScreenReader(
     /**
      * Writes [text] into the box that has the keyboard, in place of what is in it. Rapido's box for the place takes words
      * from a keyboard, but Android's list of what is on the screen does not have it. All the checks are the same as for
-     * other boxes, and the cursor must not be known to be somewhere else than at [at].
+     * other boxes, and the cursor must not be known to be in a wrong box: see [isRightCursor]. [cursorBefore] is where it
+     * was before Madad touched the box at [at]. Null if the words are there, or else why not.
      */
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private suspend fun writeLikeKeyboard(
-        app: String, at: Rect, text: String, submit: Boolean, allowChat: Boolean, extraNames: List<String>,
-    ): Boolean {
+        app: String, at: Rect, cursorBefore: AccessibilityNodeInfo?, text: String, submit: Boolean, allowChat: Boolean, extraNames: List<String>,
+    ): String? {
         val method = service.inputMethod
         val editor = method?.currentInputEditorInfo
         val connection = method?.currentInputConnection
-        if (method?.currentInputStarted != true || editor == null || connection == null) {
-            Log.w(TAG, "No box has the keyboard")
-            return false
-        }
+        if (method?.currentInputStarted != true || editor == null || connection == null) return "no box has the keyboard"
         val window = windowInUse()
-        if (isBlockedWindow() || editor.packageName != app || window?.root?.packageName?.toString() != app) {
-            Log.w(TAG, "The keyboard belongs to another app")
-            return false
-        }
-        val focused = freshRoot(window)?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && !isSameBox(boundsOf(focused), at.toIntRect())) {
-            Log.w(TAG, "The cursor is in another box")
-            return false
+        if (isBlockedWindow() || editor.packageName != app || window?.root?.packageName?.toString() != app) return "the keyboard belongs to another app"
+        val cursor = freshRoot(window)?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (cursor != null) {
+            if (cursor.isPassword) return "the cursor is in a password box"
+            val isAtBox = isSameBox(boundsOf(cursor), at.toIntRect())
+            if (!isRightCursor(isAtBox, hasMoved = cursor != cursorBefore, isRideApp = AppGuard.isRideApp(app))) {
+                Log.w(TAG, "The cursor is at ${boundsOf(cursor)} in ${cursor.className}, and the box at $at")
+                return "the cursor is in another box"
+            }
         }
 
         val before = connection.getSurroundingText(MOST_WRITTEN, MOST_WRITTEN, 0)
         val names = listOfNotNull(editor.hintText, editor.label, editor.fieldName).map { it.toString() } +
+            cursor?.takeIf(::isEditableInput)?.let { boxNames(it) }.orEmpty() +
             withoutContent(extraNames, before?.text?.toString().orEmpty())
         // Without a type it is no box for text, so here that is not taken for plain text.
         val isPlain = editor.inputType != InputType.TYPE_NULL && isPlainText(editor.inputType)
         if (!AppGuard.mayWriteAutonomous(app, appName(app), names, isPlain, settingsApps, allowChat, isSearchAction = submit)) {
-            Log.w(TAG, "Refused to write like a keyboard")
-            return false
+            Log.w(TAG, "Refused the box with the keyboard, called $names, type ${editor.inputType}")
+            return "not allowed in this box"
         }
 
         if (before != null) {
             val start = minOf(before.selectionStart, before.selectionEnd)
             val end = maxOf(before.selectionStart, before.selectionEnd)
             connection.deleteSurroundingText(start, before.text.length - end)
+        } else {
+            connection.performContextMenuAction(android.R.id.selectAll) // It does not tell what is in it.
         }
         connection.commitText(text, 1, null) // What is selected is replaced too.
         var isThere = false
         for (look in 0 until WRITE_LOOKS) {
             delay(AUTO_WRITING)
             // Some boxes never tell what is in them. The picture of the next screen shows it.
-            val now = connection.getSurroundingText(MOST_WRITTEN, MOST_WRITTEN, 0) ?: return true
+            val now = connection.getSurroundingText(MOST_WRITTEN, MOST_WRITTEN, 0) ?: return null
             isThere = now.text.contains(text, ignoreCase = true)
             if (isThere) break
         }
         if (isThere && submit && AppGuard.maySubmitBox(app, appName(app), names, isPlain, settingsApps, isSearchAction = true)) {
             connection.performEditorAction(editor.imeOptions and EditorInfo.IME_MASK_ACTION)
         }
-        return isThere
+        return if (isThere) null else "the box did not take the words from the keyboard"
     }
 
     private suspend fun writeIntoEditableNode(

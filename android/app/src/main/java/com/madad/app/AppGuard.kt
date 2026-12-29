@@ -103,11 +103,18 @@ object AppGuard {
         RegexOption.IGNORE_CASE,
     )
 
+    /**
+     * A box for a phone number. Shops show things to buy as the hint of their search box, a new one every few seconds, and
+     * Madad could not write there while it was "mobiles" or "headphones".
+     */
+    private const val PHONE_WORDS =
+        """(?<!head|ear|smart|micro|mega|gramo|xylo|saxo)phone(?!s\b)|mobile(?!s\b)|(?<!हेड|ईयर|इयर|स्मार्ट|माइक्रो)(?:फोन|फ़ोन)|मोबाइल"""
+
     /** One of these is enough to leave the box alone, even if it is also called one of the above. */
     private val PRIVATE_BOX = Regex(
         """otp|\bpin\b|passw|passcode|passkey|cvv|\bcode\b|captcha|amount|rupee|price|₹|\brs\b|\bupi\b|account|\bcard\b|ifsc|aadhaa?r|\bpan\b|""" +
-            """message|\bchat|comment|reply|caption|e-?mail|phone|mobile|\bnumber\b|user ?name|log ?in|sign ?in|coupon|promo|""" +
-            "ओटीपी|पिन|पासवर्ड|कोड|राशि|रकम|रुपए|रुपये|खाता|कार्ड|आधार|मैसेज|संदेश|चैट|जवाब|टिप्पणी|ईमेल|मोबाइल|फोन|फ़ोन|नंबर",
+            """message|\bchat|comment|reply|caption|e-?mail|$PHONE_WORDS|\bnumber\b|user ?name|log ?in|sign ?in|coupon|promo|""" +
+            "ओटीपी|पिन|पासवर्ड|कोड|राशि|रकम|रुपए|रुपये|खाता|कार्ड|आधार|मैसेज|संदेश|चैट|जवाब|टिप्पणी|ईमेल|नंबर",
         RegexOption.IGNORE_CASE,
     )
     private val MESSAGING_APP = Regex("""whatsapp|messag|\bmms\b|\.sms|telegram|signal|truecaller""", RegexOption.IGNORE_CASE)
@@ -131,8 +138,8 @@ object AppGuard {
     /** Hard-blocked fields even in approved autonomous mode: secrets, money, credentials, personal identifiers. */
     private val SECRET_FIELD = Regex(
         """otp|\bpin\b|passw|passcode|passkey|cvv|\bcode\b|captcha|amount|rupee|price|₹|\brs\b|\bupi\b|account|\bcard\b|ifsc|aadhaa?r|\bpan\b|""" +
-            """e-?mail|phone|mobile|\bnumber\b|user ?name|log ?in|sign ?in|coupon|promo|""" +
-            "ओटीपी|पिन|पासवर्ड|कोड|राशि|रकम|रुपए|रुपये|खाता|कार्ड|आधार|ईमेल|मोबाइल|फोन|फ़ोन|नंबर",
+            """e-?mail|$PHONE_WORDS|\bnumber\b|user ?name|log ?in|sign ?in|coupon|promo|""" +
+            "ओटीपी|पिन|पासवर्ड|कोड|राशि|रकम|रुपए|रुपये|खाता|कार्ड|आधार|ईमेल|नंबर",
         RegexOption.IGNORE_CASE,
     )
 

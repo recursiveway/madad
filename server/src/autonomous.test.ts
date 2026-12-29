@@ -2705,3 +2705,42 @@ describe("live session of 2026-12-28, 16:31 to 16:44", () => {
     });
   });
 });
+
+describe("a box that the phone cannot write in", () => {
+  const BLINKIT = "com.grofers.customerapp";
+  const SEARCH = page(BLINKIT, "Blinkit", label("Search for atta, dal, coke and more", 40), label("moisturizer", 200));
+  const failed = (screen: Screen): ClientMessage => ({ ...screenMsg(screen, false), problem: "no box has the keyboard" }) as ClientMessage;
+  const writes = (target = 1) => step({ action: "type", target, write: "headphones", submit: true, say: "", risky: false });
+
+  const start = async (...replies: object[]) => {
+    fake.heard = "इसपे headphone ढूंढो।";
+    fake.replies = [appWish({ goal: "Search for headphones on Blinkit", app_name: "Blinkit", search_query: "headphones" }), ...replies];
+    await session.handle(speak({ screen: SEARCH }));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "type", target: 1, text: "headphones" });
+  };
+
+  test("asks them to write it after the second failure, and shows where", async () => {
+    await start(writes(), writes());
+    await session.handle(failed(SEARCH));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "type" });
+    await session.handle(failed(SEARCH));
+    expect(sent.at(-1)).toMatchObject({ type: "say", target: 1 });
+    expect(all("say").at(-1)!.say).toContain("headphones");
+    expect(all("say").at(-1)!.done).toBeFalsy();
+  });
+
+  test("goes on by itself once they wrote it", async () => {
+    await start(writes(), writes(), step({ kind: "done", action: "other", target: 0, say: "हेडफ़ोन मिल गए। हो गया।" }));
+    await session.handle(failed(SEARCH));
+    await session.handle(failed(SEARCH));
+    await session.handle(screenMsg(page(BLINKIT, "Blinkit", label("headphones", 40), label("boAt headphones", 300))));
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true });
+  });
+
+  test("goes on if the box is gone after the second failure", async () => {
+    await start(writes(), writes(), step({ action: "tap", target: 1, say: "", risky: false }));
+    await session.handle(failed(SEARCH));
+    await session.handle(failed(page(BLINKIT, "Blinkit", label("Earbuds & Headsets", 300))));
+    expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap" });
+  });
+});

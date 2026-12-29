@@ -186,13 +186,14 @@ object Outgoing {
     /** Why a screen is sent during a task. See protocol.ts for what each one means. */
     enum class Why { CHANGED, INTERRUPTED, STUCK }
 
-    /** [written] is given after a [Incoming.Fill]; [acted] is given after an autonomous [Incoming.Act]. */
-    fun screen(screen: Screen, why: Why, written: Boolean? = null, acted: Boolean? = null): JSONObject = JSONObject()
+    /** [written] is given after a [Incoming.Fill]; [acted] is given after an autonomous [Incoming.Act], and [problem] if it could not write. */
+    fun screen(screen: Screen, why: Why, written: Boolean? = null, acted: Boolean? = null, problem: String? = null): JSONObject = JSONObject()
         .put("type", "screen")
         .put("why", why.name.lowercase())
         .put("deviceState", screen.deviceState?.toJson())
         .put("written", written)
         .put("acted", acted)
+        .put("problem", problem)
         .put("screen", screen.toJson())
 
     /**

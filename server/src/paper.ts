@@ -21,13 +21,16 @@ const UNREADABLE = "[?]";
 
 const shareOf = (a: Set<string>, b: Set<string>) => a.intersection(b).size / Math.max(a.size, b.size, 1);
 
-/** Tables come as HTML in one mode, and in both a number may have Hindi digits. */
+/** Those of all Indian scripts. In each of them, the code of the zero ends in 6. */
+const INDIAN_DIGIT = /[०-९০-৯੦-੯૦-૯୦-୯௦-௯౦-౯೦-೯൦-൯]/g;
+
+/** Tables come as HTML in one mode, and in both a number may have the digits of its language. */
 const plain = (text: string) =>
   text
     .replace(/<\/t[dh]>/g, " | ")
     .replace(/<\/tr>|<br\s*\/?>/g, "\n")
     .replace(/<[^>]*>/g, " ")
-    .replace(/[०-९]/g, (digit) => String(digit.charCodeAt(0) - 0x966))
+    .replace(INDIAN_DIGIT, (digit) => String((digit.charCodeAt(0) & 0xf) - 6))
     .replace(/[^\S\n]+/g, " ")
     .replace(/\s*\n\s*/g, "\n")
     .trim();
@@ -53,9 +56,32 @@ export function agree(first: string, second: string): string | null {
 /** The text of a paper, or why they should take another photo. */
 export type Reading = { text: string; problem?: undefined } | { problem: "blurred" | "cut off" };
 
-export async function readPaper(photo: Uint8Array<ArrayBuffer>, signal: AbortSignal): Promise<Reading> {
+/** Languages of papers, as they are called in Hindi and English. Hindi is not in it, because it is what is taken otherwise. */
+const LANGUAGES: [RegExp, string][] = [
+  [/गुजराती|gujarati/iu, "gu-IN"],
+  [/मराठी|marathi/iu, "mr-IN"],
+  [/पंजाबी|punjabi|गुरुमुखी/iu, "pa-IN"],
+  [/बंगाली|बांग्ला|बंगला|bengali|bangla/iu, "bn-IN"],
+  [/तमिल|tamil/iu, "ta-IN"],
+  [/तेलुगु|तेलुगू|telugu/iu, "te-IN"],
+  [/कन्नड|kannada/iu, "kn-IN"],
+  [/मलयालम|malayalam/iu, "ml-IN"],
+  [/उड़िया|उडिया|ओड़िया|ओडिया|odia|oriya/iu, "od-IN"],
+  [/उर्दू|urdu/iu, "ur-IN"],
+];
+
+/**
+ * The language that the paper is in, going by what they said, such as "वो गुजराती में है". Sarvam wants to
+ * be told, although "hi-IN" also read a clear page in Gujarati and reads the English on a page. "मुझे मराठी में बताओ" is the language that they want to hear.
+ */
+export function paperLanguage(said: string[]): string {
+  const text = said.join(" ").normalize("NFC").replace(/[^\s।,.?!]+\s+(?:में|मे|me|mein)\s+(?:बता|समझा|सुना|पढ|पढ़|चाहिए|explain)/giu, " ");
+  return LANGUAGES.find(([name]) => name.test(text))?.[1] ?? "hi-IN";
+}
+
+export async function readPaper(photo: Uint8Array<ArrayBuffer>, language: string, signal: AbortSignal): Promise<Reading> {
   const inTime = AbortSignal.any([signal, AbortSignal.timeout(config.readTimeoutMs)]);
-  const [printed, mixed] = await Promise.all([parsePage(photo, "printed", inTime), parsePage(photo, "mixed", inTime)]);
+  const [printed, mixed] = await Promise.all([parsePage(photo, "printed", language, inTime), parsePage(photo, "mixed", language, inTime)]);
   const text = agree(printed.text, mixed.text);
   if (text === null) return { problem: "blurred" };
   // What is left of a bill can be easy to read, but without the amount.

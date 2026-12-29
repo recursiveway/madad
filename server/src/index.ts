@@ -177,7 +177,7 @@ const server = Bun.serve({
       POST: route(async (req) => {
         const photo = new Uint8Array(await req.arrayBuffer());
         if (photo.length === 0) throw new BadRequest("Send a JPEG photo as the body");
-        const paper = await readPaper(photo, req.signal);
+        const paper = await readPaper(photo, "hi-IN", req.signal);
         if (paper.problem) return Response.json({ verdict: paper.problem });
         return Response.json({ ...(await explainPaper(paper.text, req.signal)), text: paper.text });
       }),

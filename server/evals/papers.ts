@@ -30,7 +30,7 @@ const runs = Object.entries(papers)
 
 async function read(name: string, { expect, says = [] }: Paper) {
   const signal = AbortSignal.timeout(60_000);
-  const paper = await readPaper(await Bun.file(`${import.meta.dir}/papers/${name}.jpg`).bytes(), signal);
+  const paper = await readPaper(await Bun.file(`${import.meta.dir}/papers/${name}.jpg`).bytes(), "hi-IN", signal);
   const { verdict, say } = paper.problem ? { verdict: paper.problem, say: "" } : await explainPaper(paper.text, signal);
   const missing = says.filter((words) => !new RegExp(words.normalize("NFC")).test(say.normalize("NFC")));
   const isExpected = verdict === expect || (verdict === "unsure" && expect === "clear");

@@ -365,10 +365,10 @@ export interface Page {
  * Reads a photo of one page with Sarvam Document AI.
  * Never log its results: they hold a link that opens the photo without a key.
  */
-export async function parsePage(photo: Uint8Array<ArrayBuffer>, contentType: "printed" | "mixed", signal: AbortSignal): Promise<Page> {
+export async function parsePage(photo: Uint8Array<ArrayBuffer>, contentType: "printed" | "mixed", language: string, signal: AbortSignal): Promise<Page> {
   const form = new FormData();
   form.set("file", new File([photo], "paper.jpg", { type: "image/jpeg" }));
-  form.set("language", "hi-IN"); // This reads the English on a page too. Without it, English comes out badly.
+  form.set("language", language); // "hi-IN" reads the English on a page too. Without a language, English comes out badly.
   form.set("content_type", contentType);
   // With the key, a second try after a dropped connection does not start, and cost, a second job.
   const headers = { "Idempotency-Key": crypto.randomUUID() };

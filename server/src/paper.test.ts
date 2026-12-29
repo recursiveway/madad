@@ -1,6 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { fake, request, resetFake, step } from "./fake-sarvam.ts";
-import { agree, explainPaper, readPaper } from "./paper.ts";
+import { agree, explainPaper, paperLanguage, readPaper } from "./paper.ts";
 import type { ClientMessage, Screen, ServerMessage } from "./protocol.ts";
 import { Session } from "./session.ts";
 
@@ -29,17 +29,31 @@ test.each([
   ["nothing to read", "", ""],
 ])("is not clear: %s", (_, first, second) => expect(agree(first, second)).toBeNull());
 
+test("compares the numbers of every Indian script", () => {
+  expect(agree("ભાડું ૧૨,૦૦૦ રૂપિયા", "ભાડું 12000 રૂપિયા")).toBe("ભાડું 12,000 રૂપિયા");
+  expect(agree("ભાડું ૧૨,૦૦૦ રૂપિયા", "ભાડું ૭૨,૦૦૦ રૂપિયા")).toBeNull();
+  expect(agree("வாடகை ௧௨௦", "வாடகை 120")).toBe("வாடகை 120");
+});
+
+test.each([
+  ["मेरे पास एक agreement है, वो गुजराती में है।", "gu-IN"],
+  ["यह कागज़ Marathi में लिखा है, समझा दो", "mr-IN"],
+  ["यह कागज़ पढ़ दो", "hi-IN"],
+  ["यह English में है, हिंदी में बताओ", "hi-IN"],
+  ["यह कागज़ मुझे गुजराती में बताओ", "hi-IN"],
+])("%s: is in %s", (said, language) => expect(paperLanguage([said])).toBe(language));
+
 const photo = new Uint8Array([1]);
 
 test("reads a photo in both modes, and leaves out what the model says about pictures", async () => {
   const picture = { text: "A brown table", layout_tag: "image", bbox_norm: [0, 0, 1, 1] };
   fake.page = { printed: [{ text: "Bill 1,240.00", bbox_norm: [0.1, 0.1, 0.9, 0.2] }, picture], mixed: [{ text: "Bill 1240" }] };
-  expect(await readPaper(photo, never)).toEqual({ text: "Bill 1,240.00" });
+  expect(await readPaper(photo, "hi-IN", never)).toEqual({ text: "Bill 1,240.00" });
 });
 
 test("sees that a paper is not whole", async () => {
   fake.page.printed = [{ text: "Bill 1,240.00", bbox_norm: [0.4, 0.1, 1, 0.2] }];
-  expect(await readPaper(photo, never)).toEqual({ problem: "cut off" });
+  expect(await readPaper(photo, "hi-IN", never)).toEqual({ problem: "cut off" });
 });
 
 // --- Explaining ---
@@ -211,3 +225,26 @@ test.each([["यह क्या लिखा है", false], ["बिल्क
     expect(sent.at(-1)!.type === "photo").toBe(opens);
   },
 );
+
+const AGREEMENT = "मेरे पास एक agreement है लेकिन मुझे समझ में नहीं आ रहा उसपे क्या लिखा हुआ है क्योंकि वो गुजराती में है।";
+test.each([
+  [AGREEMENT, true],
+  ["मेरे पास यह घर का एग्रीमेंट है, इसमें क्या लिखा है बताओ", false], // "इसमें" can also be the screen, so the model decides.
+  ["मेरे पास एक सर्टिफिकेट है, पढ़ दो", true],
+  ["मेरे पास WhatsApp पर एक document आया है, पढ़ दो", false],
+  ["मेरे पास SBI card है, balance बताओ", false],
+])("%s: opens the camera is %p, although the model does not take it for a paper", async (text, opens) => {
+  const { sent, say } = phone();
+  fake.replies = [step()];
+  await say(text, { ...aboutPaper, is_about_paper: false });
+  expect(sent.at(-1)!.type === "photo").toBe(opens);
+});
+
+test("reads a paper in the language that they said it is in", async () => {
+  const { sent, session, say } = phone();
+  await say(AGREEMENT, { ...aboutPaper, is_reading_screen_text: true });
+  expect(sent.at(-1)).toMatchObject({ type: "photo" });
+  fake.replies = [BILL, RIGHT];
+  await session.handle(PHOTO);
+  expect(fake.pageLanguages).toEqual(["gu-IN", "gu-IN"]);
+});

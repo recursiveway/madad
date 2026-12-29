@@ -985,6 +985,7 @@ class MadadService : AccessibilityService() {
                 val label = labelNumber(act.target)
                 val beforeSeq = uiEventSeq
                 if (label != null && act.action in AIMED) aimAt(label)
+                var writeProblem: String? = null
                 val ok = when (act.action) {
                     "tap" -> {
                         val tapped = if (act.target == 0) {
@@ -1030,8 +1031,9 @@ class MadadService : AccessibilityService() {
                         slid
                     }
                     "type" -> {
-                        val wrote = label != null &&
-                            reader.writeAutonomous(label, act.write, act.submit, allowChat = taskApproved, lastScreen = lastScreen)
+                        writeProblem = if (label == null) "the box is not on the screen"
+                        else reader.writeAutonomous(label, act.write, act.submit, allowChat = taskApproved, lastScreen = lastScreen)
+                        val wrote = writeProblem == null
                         pointAt(null)
                         if (wrote) {
                             // Ride apps fetch remote place suggestions while typing — wait a bit longer so suggestions populate.
@@ -1069,7 +1071,7 @@ class MadadService : AccessibilityService() {
                 val screen = reader.readWithPicture(includeDeviceState = act.action == "slide") ?: return@enter refuse()
                 lastScreen = screen
                 val written = if (act.action == "type") ok else null
-                sendAndWait(Outgoing.screen(screen, Why.CHANGED, written = written, acted = ok), ANSWER_TIMEOUT)
+                sendAndWait(Outgoing.screen(screen, Why.CHANGED, written = written, acted = ok, problem = writeProblem), ANSWER_TIMEOUT)
             }
         }
     }

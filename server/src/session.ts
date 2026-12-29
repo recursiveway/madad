@@ -2,7 +2,7 @@ import { whatItGoesOnWith } from "./earlier.ts";
 import { COPY_BUTTON, type Errand, errandFor, findWords, isMessaging, isWritable, mayNeedWords, opensMessagesDirectly, type Plan, planErrand, wantsToStop, yesOrNo } from "./errand.ts";
 import { checkActionGate } from "./gate.ts";
 import { type Named, newWords, whoFits, withoutDots } from "./names.ts";
-import { explainPaper, readPaper } from "./paper.ts";
+import { explainPaper, paperLanguage, readPaper } from "./paper.ts";
 import type { AutoAction, ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage, SwipeDirection } from "./protocol.ts";
 import { record } from "./recordings.ts";
 import { alarmIsSet, type AlarmSpec, isDialer, matchPlainOpenAppUtterance, mentionsApp, ONLY_SWITCH_OFF, READ_MORE_CUE, type Request, showsAlarm, understand } from "./request.ts";
@@ -18,6 +18,8 @@ const MAX_TURNS = 24;
  * this is only for long tasks. Switching off eight alarms took 12, and so did sharing a video.
  */
 const MAX_AUTO_STEPS = 20;
+/** The phone itself tries several ways to write each time. After this many failures they are asked to write it. */
+const MAX_FAILED_WRITINGS = 2;
 
 /** How often in a row the model may want to press something that is not there, before Madad says that it cannot. */
 const MAX_LOST_TARGETS = 2;
@@ -393,6 +395,9 @@ export class Session {
   private usedFallbackQuery = false;
   private triedQueries = new Set<string>();
   private lastTypedQuery = "";
+  /** What the last step wrote, and where. Null if it wrote nothing. */
+  private lastWriting: { words: string; item: Label } | null = null;
+  private failedWritings = 0;
   private vehicle: Vehicle | "" = "";
   private messageText = "";
   private asksMessageMeaning = false;
@@ -489,6 +494,7 @@ export class Session {
         this.latestState = message.deviceState ?? this.latestState;
         if (message.written !== undefined) this.wrote(message.written);
         if (message.acted !== undefined) console.log(`  acted: ${message.acted ? "ok" : "failed"}`);
+        const isStuckWriting = this.couldNotWrite(message.acted, message.problem);
         if (message.acted === false && this.lastTypedQuery) {
           // A transient accessibility typing failure should not permanently burn this search query.
           this.triedQueries.delete(this.lastTypedQuery);
@@ -504,6 +510,7 @@ export class Session {
           this.pendingAlarm = null;
           if (await this.afterAlarmIntent(alarm, message.screen, message.acted, work.signal)) return;
         }
+        if (isStuckWriting && (await this.askToWrite(message.screen, work.signal))) return;
         await this.look(message.screen, message.why, work.signal);
       }
     } catch (error) {
@@ -683,6 +690,7 @@ export class Session {
         this.triedQueries.clear();
         this.usedFallbackQuery = false;
         this.lastTypedQuery = "";
+        this.lastWriting = null;
         this.approvedCommits = [];
       } else {
         this.taskWantsScroll = this.taskWantsScroll || WANTS_SCROLL.test(text);
@@ -1140,6 +1148,7 @@ export class Session {
     this.recentAutoSteps = [];
     this.lastBlocker = "";
     this.lastTypedQuery = "";
+    this.lastWriting = null;
   }
 
   /** After many steps, Madad asks once whether to go on, and does nothing until they answer. */
@@ -1158,6 +1167,29 @@ export class Session {
     if (!this.errand) return;
     this.errand.isWritten = isThere;
     if (!isThere) this.errand.mayWrite = "no"; // Trying again would only fail again, so they say or paste it themselves.
+  }
+
+  /** Counts how often in a row the same words could not be written. True once it is no use to try again. */
+  private couldNotWrite(acted: boolean | undefined, problem: string | undefined): boolean {
+    if (acted === undefined || !this.lastWriting) return false;
+    if (acted) {
+      this.failedWritings = 0;
+      return false;
+    }
+    if (problem) console.log(`  because: ${problem.slice(0, 80)}`);
+    return ++this.failedWritings >= MAX_FAILED_WRITINGS;
+  }
+
+  /** Asks them to write the words themselves. False if the box is not there any more, and then the task just goes on. */
+  private async askToWrite(screen: Screen, signal: AbortSignal): Promise<boolean> {
+    const { words, item } = this.lastWriting!;
+    const target = screen.labels.findIndex((label) => sameItem(label, item)) + 1;
+    if (!target || isAppLockerScreen(screen)) return false;
+    console.log("  could not write it, so asking them to");
+    this.failedWritings = 0;
+    this.lastWriting = null;
+    await this.say(`यहाँ मुझसे लिखा नहीं जा रहा। जहाँ घेरा है, वहाँ दबाकर "${words}" लिख दीजिए। आगे मैं कर दूँगा।`, { target }, signal);
+    return true;
   }
 
   private async fill(target: number, text: string, signal: AbortSignal) {
@@ -1212,8 +1244,9 @@ export class Session {
   }
 
   private async readPhoto(photo: string, signal: AbortSignal) {
-    console.log("photo of a paper");
-    const paper = await readPaper(Uint8Array.fromBase64(photo), signal);
+    const language = paperLanguage(this.turns.filter(({ who }) => who === "user").map(({ text }) => text));
+    console.log(`photo of a paper (${language})`);
+    const paper = await readPaper(Uint8Array.fromBase64(photo), language, signal);
     signal.throwIfAborted();
     if (paper.problem) {
       if (++this.badPhotos < MAX_PHOTOS) return this.askForPhoto(TAKE_ANOTHER[paper.problem], signal);
@@ -1831,6 +1864,9 @@ export class Session {
       this.swipeReversals = 0;
       this.lastSwipeDir = "";
     }
+    const writes = decision.action === "type" && item && decision.write ? { words: decision.write.trim(), item } : null;
+    if (!writes || writes.words.toLowerCase() !== this.lastWriting?.words.toLowerCase()) this.failedWritings = 0;
+    this.lastWriting = writes;
     const stepKey = autoStepKey(decision, item);
     const snapshot: Screen = { ...screen, screenshot: undefined };
     this.lastAutoKey = stepKey;
@@ -2053,6 +2089,7 @@ export class Session {
     this.usedFallbackQuery = false;
     this.triedQueries.clear();
     this.lastTypedQuery = "";
+    this.lastWriting = null;
     this.vehicle = "";
     this.awaitsFlip = false;
     this.messageText = "";
