@@ -39,7 +39,8 @@ test.each([
   ["मेरे पास एक agreement है, वो गुजराती में है।", "gu-IN"],
   ["यह कागज़ Marathi में लिखा है, समझा दो", "mr-IN"],
   ["यह कागज़ पढ़ दो", "hi-IN"],
-  ["यह English में है, हिंदी में बताओ", "hi-IN"],
+  ["यह English में है, हिंदी में बताओ", "en-IN"],
+  ["उसपे English और गुजराती में कुछ लिखा हुआ है, पढ़ के सुनाओ", "gu-IN"],
   ["यह कागज़ मुझे गुजराती में बताओ", "hi-IN"],
 ])("%s: is in %s", (said, language) => expect(paperLanguage([said])).toBe(language));
 
@@ -53,7 +54,7 @@ test("reads a photo in both modes, and leaves out what the model says about pict
 
 test("sees that a paper is not whole", async () => {
   fake.page.printed = [{ text: "Bill 1,240.00", bbox_norm: [0.4, 0.1, 1, 0.2] }];
-  expect(await readPaper(photo, "hi-IN", never)).toEqual({ problem: "cut off" });
+  expect(await readPaper(photo, "hi-IN", never)).toEqual({ problem: "cut off", text: "Bill 1,240.00" });
 });
 
 // --- Explaining ---
@@ -247,4 +248,89 @@ test("reads a paper in the language that they said it is in", async () => {
   fake.replies = [BILL, RIGHT];
   await session.handle(PHOTO);
   expect(fake.pageLanguages).toEqual(["gu-IN", "gu-IN"]);
+});
+
+// --- Poor photos ---
+
+const LETTER = "Dear customer, the meeting of the housing society about the new water tank will be held in the hall on";
+const roughly = { printed: [{ text: `${LETTER} 15 January 2027 at 6` }], mixed: [{ text: `${LETTER} 18 March 2021 at 9` }] };
+const cutOff = { printed: [{ text: `${LETTER} 15 January`, bbox_norm: [0.1, 0.1, 1, 0.9] }], mixed: [{ text: `${LETTER} 15 January` }] };
+const ABOUT = "यह सोसाइटी की चिट्ठी है। पानी की नई टंकी पर मीटिंग होगी।";
+
+test("a photo of which only the numbers are unsure can still be told roughly", async () => {
+  fake.page = roughly;
+  expect(await readPaper(photo, "hi-IN", never)).toMatchObject({ problem: "blurred", text: expect.stringContaining("water tank") });
+  fake.page = { printed: [{ text: LETTER }], mixed: [{ text: "Something else, with hardly any of the same words in it at all" }] };
+  expect(await readPaper(photo, "hi-IN", never)).toEqual({ problem: "blurred" });
+});
+
+test("tells no number of a blurred photo to the model, also not one that was read twice the same", async () => {
+  fake.replies = [ABOUT, RIGHT];
+  const { say } = await explainPaper(`${LETTER} 15 January, pay 4500`, never, "blurred");
+  expect(fake.asked[0]).not.toMatch(/4500|15 January/);
+  expect(say).toStartWith(ABOUT);
+  expect(say).toContain("रकम, तारीख और नंबर मैं नहीं बता सकता");
+});
+
+test("leaves out only the sentence with what could not be read", async () => {
+  fake.replies = ["यह बिजली का बिल है। [?] रुपये भरने हैं। दफ़्तर जाना है।", RIGHT];
+  const { say } = await explainPaper(LETTER, never, "cut off");
+  expect(say).toStartWith("यह बिजली का बिल है। दफ़्तर जाना है। कागज़ का किनारा");
+});
+
+test("still finds medicine in a blurred photo by its numbers", async () => {
+  expect((await explainPaper("Xyz 1-0-1", never, "blurred")).verdict).toBe("medicine");
+});
+
+test("never gives an Aadhaar number to the model that explains, and tells it what was wrong before", async () => {
+  fake.replies = ["इस पर फ़ोन नंबर है।", { problem: "The paper has no phone number", is_right: false }, "यह आधार कार्ड है।", RIGHT];
+  expect((await explainPaper("Unique Identification Authority of India, Asha Sample, 1234 5678 9012", never)).say).toBe("यह आधार कार्ड है।");
+  expect(fake.asked.join()).not.toContain("5678");
+  expect(fake.asked[2]).toContain("The paper has no phone number");
+});
+
+test.each([["cut off", cutOff, "कुछ छूट भी सकता है"], ["blurred", roughly, "रकम, तारीख और नंबर मैं नहीं बता सकता"]])(
+  "asks for one better photo, and then tells what it can: %s",
+  async (_, page, lack) => {
+    const { sent, session, say } = phone();
+    await say("यह कागज़ पढ़ दो", aboutPaper);
+    fake.page = page;
+    await session.handle(PHOTO);
+    expect(sent.at(-1)).toMatchObject({ type: "photo" });
+    fake.replies = [ABOUT, RIGHT];
+    await session.handle(PHOTO);
+    const answer = sent.at(-1) as Extract<ServerMessage, { type: "say" }>;
+    expect(answer).toMatchObject({ type: "say", done: true, callHome: true });
+    expect(answer.say).toStartWith(ABOUT);
+    expect(answer.say).toContain(lack);
+  },
+);
+
+test("uses the first photo if the second one shows nothing", async () => {
+  const { sent, session, say } = phone();
+  await say("यह कागज़ पढ़ दो", aboutPaper);
+  fake.page = cutOff;
+  await session.handle(PHOTO);
+  fake.page = { printed: [{ text: "Page one" }], mixed: [{ text: "कुछ और" }] };
+  fake.replies = [ABOUT, RIGHT];
+  await session.handle(PHOTO);
+  expect(sent.at(-1)).toMatchObject({ type: "say", say: expect.stringContaining(ABOUT) });
+});
+
+test.each([
+  ["मैं फिर से photo खींचता हूँ।", true],
+  ["फ़ोटो दोबारा लेता हूँ", true],
+  ["WhatsApp पे photo भेज दो", false],
+])("after a paper that it could not read, %s: opens Madad's camera is %p", async (text, opens) => {
+  const { sent, session } = phone();
+  fake.heard = text;
+  fake.goesOn = 0.82;
+  fake.replies = [request({ goal: "Take a photo again", call: "none", who: "", is_about_person: false, app_name: "Camera" }), step()];
+  await session.handle({ ...SPEAK, earlier: [{ secondsAgo: 15, asked: "मेरे पास एक document है वो गुजराती में है, पढ़ के सुनाओ", appName: "Home", answer: "फ़ोटो साफ़ नहीं आ रही" }] });
+  expect(sent.at(-1)!.type === "photo").toBe(opens);
+  if (opens) {
+    fake.replies = [BILL, RIGHT];
+    await session.handle(PHOTO);
+    expect(fake.pageLanguages).toEqual(["gu-IN", "gu-IN"]);
+  }
 });

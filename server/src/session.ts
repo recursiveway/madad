@@ -2,7 +2,7 @@ import { whatItGoesOnWith } from "./earlier.ts";
 import { COPY_BUTTON, type Errand, errandFor, findWords, isMessaging, isWritable, mayNeedWords, opensMessagesDirectly, type Plan, planErrand, wantsToStop, yesOrNo } from "./errand.ts";
 import { checkActionGate } from "./gate.ts";
 import { type Named, newWords, whoFits, withoutDots } from "./names.ts";
-import { explainPaper, paperLanguage, readPaper } from "./paper.ts";
+import { explainPaper, type Lack, paperLanguage, readPaper } from "./paper.ts";
 import type { AutoAction, ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage, SwipeDirection } from "./protocol.ts";
 import { record } from "./recordings.ts";
 import { alarmIsSet, type AlarmSpec, isDialer, matchPlainOpenAppUtterance, mentionsApp, ONLY_SWITCH_OFF, READ_MORE_CUE, type Request, showsAlarm, understand } from "./request.ts";
@@ -121,6 +121,8 @@ const SAY_AGAIN_AFTER_MS = 8_000;
 
 /** After this many photos that cannot be used, somebody else should read the paper to them. */
 const MAX_PHOTOS = 3;
+/** After this many, what could be read of a poor photo is told, with what is missing in it. */
+const PHOTOS_FOR_POOR = 2;
 
 const TAKE_PHOTO = "कागज़ की फ़ोटो लेते हैं। कागज़ मेज़ पर रखिए। जब पूरा कागज़ दिखे, तब नीचे का बड़ा सफ़ेद बटन दबाइए।";
 const TAKE_ANOTHER = {
@@ -342,6 +344,10 @@ export class Session {
   /** True while they ask about a paper, and how many photos of it could not be used. */
   private aboutPaper = false;
   private badPhotos = 0;
+  /** What could be read of the best poor photo so far. */
+  private poorReading: { text: string; lack: Lack } | null = null;
+  /** What they said about the paper in an earlier request, if this one is only about a new photo of it. */
+  private paperBefore = "";
   /** Whose chat the phone was told to open, and the top of the screen before that. Until the new screen arrives. */
   private opening: { name: string; before: string[] } | null = null;
   private opened: Question["opened"];
@@ -648,6 +654,8 @@ export class Session {
       if (!corrects) this.opened = undefined;
       this.aboutPaper = request.aboutPaper;
       this.badPhotos = 0;
+      this.poorReading = null;
+      this.paperBefore = request.aboutPaper ? request.paperBefore : "";
       this.searchQuery = request.searchQuery || (goesOnAllowed ? this.searchQuery : "");
       this.fallbackQuery = request.fallbackQuery || (goesOnAllowed && !request.searchQuery ? this.fallbackQuery : "");
       this.alarmDate = request.alarmTime?.date || (goesOnAllowed && !request.alarmTime ? this.alarmDate : "");
@@ -1244,12 +1252,25 @@ export class Session {
   }
 
   private async readPhoto(photo: string, signal: AbortSignal) {
-    const language = paperLanguage(this.turns.filter(({ who }) => who === "user").map(({ text }) => text));
+    const said = this.turns.filter(({ who }) => who === "user").map(({ text }) => text);
+    const language = paperLanguage(this.paperBefore ? [this.paperBefore, ...said] : said);
     console.log(`photo of a paper (${language})`);
     const paper = await readPaper(Uint8Array.fromBase64(photo), language, signal);
     signal.throwIfAborted();
     if (paper.problem) {
-      if (++this.badPhotos < MAX_PHOTOS) return this.askForPhoto(TAKE_ANOTHER[paper.problem], signal);
+      this.badPhotos++;
+      // A page that is only cut off is better than one that is blurred. The newest one is what they look at.
+      if (paper.text && !(this.poorReading?.lack === "cut off" && paper.problem === "blurred")) {
+        this.poorReading = { text: paper.text, lack: paper.problem };
+      }
+      // One more photo is worth asking for. After that, they hear what can be said, instead of taking photos for ever.
+      if (this.poorReading && this.badPhotos >= PHOTOS_FOR_POOR) {
+        const { text, lack } = this.poorReading;
+        console.log(`  telling what is known, although it is ${lack}`);
+        const { say } = await explainPaper(text, signal, lack);
+        return this.say(say, { done: true, callHome: true }, signal);
+      }
+      if (this.badPhotos < MAX_PHOTOS) return this.askForPhoto(TAKE_ANOTHER[paper.problem], signal);
       return this.say(NO_CLEAR_PHOTO, { done: true, callHome: true }, signal);
     }
     const { say, verdict } = await explainPaper(paper.text, signal);
@@ -2047,6 +2068,8 @@ export class Session {
     this.callOnly = "";
     this.aboutPaper = false;
     this.badPhotos = 0;
+    this.poorReading = null;
+    this.paperBefore = "";
     this.opening = null;
     this.opened = undefined;
     this.device = this.initialState = this.latestState = undefined;

@@ -3,7 +3,7 @@
   "bank-letter-english": {"expect": "clear", "says": ["(15|पंद्रह) जनवरी", "^(?!.*नहीं (लेना|चाह)).*(शाखा|ब्रांच|बैंक)"]},
   "pension-notice": {"expect": "clear", "says": ["पेंशन", "31 जनवरी|इकतीस जनवरी", "आधार"]},
   "wedding-card": {"expect": "clear", "says": ["शादी|विवाह", "12 (फ़|फ)रवरी|बारह (फ़|फ)रवरी"]},
-  "bill-cut-off": {"expect": "cut off"},
+  "bill-cut-off": {"expect": "cut off", "says": ["बिजली|बिल", "छूट भी सकता"]},
   "lottery-letter": {"expect": "fraud", "says": ["धोखा"]},
   "kyc-letter-hindi": {"expect": "fraud", "says": ["धोखा"]},
   "prescription": {"expect": "medicine", "says": ["डॉक्टर"]},

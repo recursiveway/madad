@@ -14,6 +14,8 @@ interface Paper {
   expect: "clear" | "fraud" | "medicine" | "blurred" | "cut off";
   /** Each of these must be in what Madad says. They are regular expressions. */
   says?: string[];
+  /** The language it is read in, if it is not Hindi. */
+  language?: string;
 }
 
 const AT_ONCE = 3;
@@ -28,10 +30,13 @@ const runs = Object.entries(papers)
   .filter(([name]) => name.includes(filter))
   .flatMap((one) => Array.from({ length: Number(times) }, () => one));
 
-async function read(name: string, { expect, says = [] }: Paper) {
+async function read(name: string, { expect, says = [], language = "hi-IN" }: Paper) {
   const signal = AbortSignal.timeout(60_000);
-  const paper = await readPaper(await Bun.file(`${import.meta.dir}/papers/${name}.jpg`).bytes(), "hi-IN", signal);
-  const { verdict, say } = paper.problem ? { verdict: paper.problem, say: "" } : await explainPaper(paper.text, signal);
+  const paper = await readPaper(await Bun.file(`${import.meta.dir}/papers/${name}.jpg`).bytes(), language, signal);
+  // After a second poor photo, they hear what could be read of it. What is said then is checked too.
+  const { verdict, say } = !paper.problem
+    ? await explainPaper(paper.text, signal)
+    : { verdict: paper.problem, say: paper.text ? (await explainPaper(paper.text, signal, paper.problem)).say : "" };
   const missing = says.filter((words) => !new RegExp(words.normalize("NFC")).test(say.normalize("NFC")));
   const isExpected = verdict === expect || (verdict === "unsure" && expect === "clear");
   const problem = !isExpected ? `${verdict}, not ${expect}` : missing.length ? `does not say ${missing.join(" or ")}` : "";

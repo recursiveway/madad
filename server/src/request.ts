@@ -46,6 +46,8 @@ export interface Request {
   askWhichApp: string[];
   /** True if this is about a paper in their hand. Then a photo of it is needed, and no step on the screen. */
   aboutPaper: boolean;
+  /** What they said about the paper before, if now they only want to take its photo again. Otherwise "". */
+  paperBefore: string;
   /** Which setting of the phone this is about, or "". */
   setting: SettingTopic | "";
   /** Parsed 24-hour alarm schedule (if setting === "alarms" and user specified a clear time). Only for a further alarm. */
@@ -214,6 +216,7 @@ const IN_HAND_PAPER = new RegExp(
 );
 const ON_PHONE_CUE = /(?:फोन|phone|स्क्रीन|screen)\s+(?:में|पर|पे)(?!\s*(?:नहीं|नही))|इसपे|इस\s+पर|इसमें|\b(?:on\s+(?:my\s+)?phone|on\s+screen|in\s+(?:this\s+)?app)\b/iu;
 const READ_OR_EXPLAIN_CUE = /समझ|बता|पढ|डिटेल|detail|हिंदी|hindi|explain|read|translate|क्या\s+लिखा/iu;
+const TAKES_PHOTO = /(?:फोटो|फोटू|तस्वीर|photo|picture)\s+(?:फिर\s+से\s+|दोबारा\s+|और\s+)?(?:खींच|खीच|खिंच|ले(?!किन)|लूं|लूँ|click|क्लिक)/iu;
 const saysPaper = (text: string) => PAPER_WORD.test(withoutDots(text).replace(DIGITAL_NEWS_TERM_ALL, " "));
 
 /** "कैमरा उल्टा हो गया" is said in a video call. The model took it for a wish to open the camera, which would leave the call. */
@@ -737,6 +740,7 @@ export async function understand(
         askWhich: [],
         askWhichApp: [],
         aboutPaper: false,
+        paperBefore: "",
         setting: "",
         changesAlarm: false,
         alarmLabel: "",
@@ -817,7 +821,10 @@ export async function understand(
     (READ_OR_EXPLAIN_CUE.test(plainLastWords) || raw.is_reading_screen_text === true || raw.is_asking_message_meaning === true);
   // When a browser/news/reading app is open, "news paper" / "अखबार" / "पेपर पढ़ दो" refers to the screen unless they
   // explicitly mention a physical paper in hand (कागज़ / चिट्ठी / बिल / हाथ में).
-  const aboutPaper =
+  // "मैं फिर से photo खींचता हूँ", after a photo that Madad could not read. The model opened the camera app for that.
+  const lastAsked = earlier.at(-1)?.asked ?? "";
+  const paperBefore = !isCall && saysPaper(lastAsked) && TAKES_PHOTO.test(plainLastWords) ? lastAsked : "";
+  const aboutPaper = paperBefore !== "" ||
     !isCall &&
     turns.some(({ who, text }) => who === "user" && saysPaper(text)) &&
     !(inBrowserOrNews && !PHYSICAL_PAPER_ONLY.test(plainLastWords)) &&
@@ -1108,6 +1115,7 @@ export async function understand(
     askWhich: isNew && different.length > 1 ? different : [],
     askWhichApp,
     aboutPaper,
+    paperBefore,
     setting,
     ...(alarmTime && { alarmTime }),
     changesAlarm,
