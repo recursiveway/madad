@@ -27,8 +27,18 @@ import kotlin.math.abs
  * of the way of whatever they should press in the app, and they can drag it somewhere else.
  */
 class Card(private val context: Context) {
-    /** Something to press. A [big] one has a line of its own. */
-    class Action(val text: String, val icon: Int?, val big: Boolean = false, val onPress: () -> Unit)
+    /** Something to press. A [big] one has a line of its own, or shares it with others of its [group]. */
+    class Action(
+        val text: String,
+        val icon: Int?,
+        val big: Boolean = false,
+        val group: Group? = null,
+        val spoken: String = text,
+        val onPress: () -> Unit,
+    )
+
+    /** Big buttons that stand side by side, to save room when there are many. */
+    enum class Group { PEOPLE, READING }
 
     private val windows = context.getSystemService(WindowManager::class.java)
     private val density = context.resources.displayMetrics.density
@@ -40,10 +50,13 @@ class Card(private val context: Context) {
         setLineSpacing(0f, 1.1f)
     }
 
+    /** The room that the buttons leave for the words. */
+    private var roomForWords = Int.MAX_VALUE
+
     // Only a long message, such as an explained SMS, needs to scroll.
     private val scroll = object : ScrollView(context) {
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-            val most = (context.displaySize().y * 0.36f).toInt()
+            val most = minOf((context.displaySize().y * 0.36f).toInt(), roomForWords)
             super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(most, MeasureSpec.AT_MOST))
         }
     }.apply { addView(words) }
@@ -127,10 +140,14 @@ class Card(private val context: Context) {
         val scale = context.resources.configuration.fontScale.coerceIn(1f, 1.25f)
         words.setTextSize(TypedValue.COMPLEX_UNIT_DIP, (if (text.length > LONG) 21f else 25f) * scale)
         scroll.scrollTo(0, 0)
-        fill(actions)
 
         val safe = context.safeArea()
         place.width = minOf(safe.width, dp(560))
+        fill(actions, inOneLine = if (place.width >= dp(WIDE)) 3 else 2)
+        // With many buttons the words scroll in less room. So the last button stays on the screen, and the help
+        // button finds a place that covers none of them.
+        roomForWords = (safe.height - spaceButtons() - dp(AROUND_WORDS + HELP_BUTTON)).coerceAtLeast(dp(LEAST_WORDS))
+        scroll.requestLayout()
         root.measure(
             View.MeasureSpec.makeMeasureSpec(place.width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(safe.height, View.MeasureSpec.AT_MOST),
@@ -231,21 +248,36 @@ class Card(private val context: Context) {
         moveTo(y)
     }
 
-    private fun fill(actions: List<Action>) {
+    private fun fill(actions: List<Action>, inOneLine: Int) {
         buttons.removeAllViews()
-        for (action in actions.filter { it.big }) buttons.addView(button(action), line())
+        for (group in Group.entries) {
+            for (some in actions.filter { it.group == group }.chunked(inOneLine)) buttons.addView(row(some), line())
+        }
+        for (action in actions.filter { it.big && it.group == null }) buttons.addView(button(action), line())
         val small = actions.filter { !it.big }
-        if (small.isEmpty()) return
-        buttons.addView(LinearLayout(context).apply {
-            small.forEachIndexed { i, action ->
-                addView(button(action), LinearLayout.LayoutParams(0, dp(BUTTON), 1f).apply {
-                    if (i > 0) marginStart = dp(10)
-                })
-            }
-        }, line())
+        if (small.isNotEmpty()) buttons.addView(row(small), line())
     }
 
-    private fun line() = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(BUTTON)).apply { topMargin = dp(12) }
+    /** Side by side, all of the same width. */
+    private fun row(actions: List<Action>) = LinearLayout(context).apply {
+        actions.forEachIndexed { i, action ->
+            addView(button(action), LinearLayout.LayoutParams(0, dp(BUTTON), 1f).apply {
+                if (i > 0) marginStart = dp(10)
+            })
+        }
+    }
+
+    /**
+     * Sets the gaps, and returns the height of all the lines. Many lines stand a little closer together, which on a
+     * small phone is just the room that the help button needs.
+     */
+    private fun spaceButtons(): Int {
+        val gap = dp(if (buttons.childCount >= MANY_LINES) SMALL_GAP else LINE_GAP)
+        for (i in 0 until buttons.childCount) (buttons.getChildAt(i).layoutParams as LinearLayout.LayoutParams).topMargin = gap
+        return buttons.childCount * (dp(BUTTON) + gap)
+    }
+
+    private fun line() = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(BUTTON)).apply { topMargin = dp(LINE_GAP) }
 
     private fun button(action: Action) = LinearLayout(context).apply {
         gravity = Gravity.CENTER
@@ -255,7 +287,8 @@ class Card(private val context: Context) {
             setColor(if (action.big) Color.WHITE else Color.argb(0x2E, 0xFF, 0xFF, 0xFF))
         }
         background = RippleDrawable(ColorStateList.valueOf(Color.argb(0x55, 0x80, 0xA0, 0xE0)), shape, null)
-        contentDescription = action.text
+        contentDescription = action.spoken
+        if (action.group != null) setPadding(dp(12), 0, dp(12), 0)
         setOnClickListener { action.onPress() }
         if (action.icon != null) addView(View(context).apply {
             background = context.getDrawable(action.icon)?.mutate()?.apply { setTint(front) }
@@ -263,9 +296,10 @@ class Card(private val context: Context) {
         addView(TextView(context).apply {
             text = action.text
             setTextColor(front)
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 19f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (action.group != null) 17f else 19f)
             typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
+            maxLines = if (action.group != null) 2 else 1 // A name with a surname needs both lines in half the width.
+            if (action.group != null) includeFontPadding = false
             ellipsize = TextUtils.TruncateAt.END
         })
     }
@@ -280,6 +314,13 @@ class Card(private val context: Context) {
     private companion object {
         const val MARGIN = 10
         const val BUTTON = 56
+        const val LINE_GAP = 12
+        const val SMALL_GAP = 8
+        const val MANY_LINES = 5
+        const val AROUND_WORDS = 60 // The margins, the padding and the grip.
+        const val HELP_BUTTON = 112 // With the gaps around it.
+        const val LEAST_WORDS = 72 // About two lines.
+        const val WIDE = 480
         const val LONG = 90
         const val SLOP = 16
     }
