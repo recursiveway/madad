@@ -2,12 +2,13 @@ import { whatItGoesOnWith } from "./earlier.ts";
 import { COPY_BUTTON, type Errand, errandFor, findWords, isMessaging, isWritable, mayNeedWords, opensMessagesDirectly, type Plan, planErrand, wantsToStop, yesOrNo } from "./errand.ts";
 import { checkActionGate } from "./gate.ts";
 import { type Named, newWords, whoFits, withoutDots } from "./names.ts";
-import { explainPaper, type Lack, paperLanguage, readPaper } from "./paper.ts";
+import { type Detail, explainPaper, type Lack, paperLanguage, readPaper } from "./paper.ts";
 import type { AutoAction, ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage, SwipeDirection } from "./protocol.ts";
 import { record } from "./recordings.ts";
-import { alarmIsSet, type AlarmSpec, isDialer, matchPlainOpenAppUtterance, mentionsApp, ONLY_SWITCH_OFF, READ_MORE_CUE, type Request, showsAlarm, understand } from "./request.ts";
+import { alarmIsSet, type AlarmSpec, isDialer, matchPlainOpenAppUtterance, mentionsApp, ONLY_SWITCH_OFF, READ_MORE_CUE, type Request, showsAlarm, understand, WANTS_ALL_OF_PAPER } from "./request.ts";
 import { synthesize, transcribe, transcribeForNames } from "./sarvam.ts";
-import { asksWhatItMeans, explainMessage, explainScreenImage, explainScreenText, extractPageText, isBrowserOrNewsApp, wantsLinkOpened } from "./sms.ts";
+import { actsOnMessage, asksWhatItMeans, explainMessage, explainScreenText, extractPageText, isBrowserOrNewsApp, wantsLinkOpened, newestMessages, stopReply } from "./sms.ts";
+import { type Check, checkMessage } from "./scam.ts";
 import { type Decision, decide, detectScreenBlocker, isChatComposeLabel, isInCall, mayBeCall, placeSound, type Question, RIDE_APP, titlesOf, topOf, type Turn, type Vehicle, vehiclesIn } from "./steps.ts";
 
 /** Enough to remember the task without sending an ever longer prompt. */
@@ -125,10 +126,13 @@ const MAX_PHOTOS = 3;
 const PHOTOS_FOR_POOR = 2;
 
 const TAKE_PHOTO = "कागज़ की फ़ोटो लेते हैं। कागज़ मेज़ पर रखिए। जब पूरा कागज़ दिखे, तब नीचे का बड़ा सफ़ेद बटन दबाइए।";
-const TAKE_ANOTHER = {
-  blurred: "फ़ोटो साफ़ नहीं आई। कागज़ रोशनी में रखिए, और फ़ोन को बिना हिलाए फिर से वही बटन दबाइए।",
-  "cut off": "पूरा कागज़ नहीं दिखा। फ़ोन थोड़ा ऊपर उठाइए, और फिर से वही बटन दबाइए।",
-};
+/** Often the paper was only a small part of the photo. */
+const TAKE_ANOTHER = "फ़ोटो साफ़ नहीं आई। फ़ोन कागज़ के थोड़ा पास लाइए, और बिना हिलाए फिर से वही बटन दबाइए।";
+/** From this many words on, there is more on a paper than was told. */
+const LONG_PAPER = 60;
+const SEND_BUTTON = /^(?:send|भेजें|भेजिए|भेजो)$/i;
+const HEAR_ALL = "पूरा पढ़कर सुनाऊँ?";
+const PICTURE_NOT_CLEAR = "इस तस्वीर की लिखावट मुझसे साफ़ नहीं पढ़ी जा रही। उसे दो उँगलियों से बड़ा कीजिए, और फिर से बोलिए। कागज़ पास में हो, तो बोलिए, कागज़ पढ़ो।";
 const NO_CLEAR_PHOTO = "फ़ोटो साफ़ नहीं आ रही, इसलिए मैं यह कागज़ नहीं पढ़ सकता। घर में किसी से पढ़वा लीजिए।";
 
 const PAPER_LEFT = "ठीक है, यह कागज़ रहने देते हैं।";
@@ -171,7 +175,7 @@ const ALL_RIGHT = "ठीक है, रहने देते हैं।";
 
 /** What Madad asked to do itself, until they answer. */
 interface Asked {
-  kind: "task" | "risky" | "errand";
+  kind: "task" | "risky" | "errand" | "paper";
   /** The box to write in, if it is on the screen. */
   box?: Label;
   /** True if the app that needs the words is opened after a yes. */
@@ -344,8 +348,11 @@ export class Session {
   /** True while they ask about a paper, and how many photos of it could not be used. */
   private aboutPaper = false;
   private badPhotos = 0;
-  /** What could be read of the best poor photo so far. */
-  private poorReading: { text: string; lack: Lack } | null = null;
+  /** What could be read of the best blurred photo so far. */
+  private poorReading: { text: string; sameWords: number } | null = null;
+  /** The paper that was summed up, while they are asked whether they want to hear all of it. */
+  private paperText: { text: string; lack?: Lack } | null = null;
+  private paperDetail: Detail = "summary";
   /** What they said about the paper in an earlier request, if this one is only about a new photo of it. */
   private paperBefore = "";
   /** Whose chat the phone was told to open, and the top of the screen before that. Until the new screen arrives. */
@@ -401,6 +408,10 @@ export class Session {
   private usedFallbackQuery = false;
   private triedQueries = new Set<string>();
   private lastTypedQuery = "";
+  /** What Prism said about messages in this conversation, so that each is checked only once. */
+  private readonly checkedMessages = new Map<string, Check>();
+  /** True once the phone was asked for a sharp picture. An older app sends a small one again. */
+  private askedForSharp = false;
   /** What the last step wrote, and where. Null if it wrote nothing. */
   private lastWriting: { words: string; item: Label } | null = null;
   private failedWritings = 0;
@@ -548,7 +559,8 @@ export class Session {
 
     const askedToDelete = this.asked?.kind === "risky" && DELETE_BUTTON.test(this.pendingRisky?.item?.text ?? "");
     const askedToGoOn = this.asked?.kind === "task";
-    const answer = this.asked ? yesOrNo(text, askedToDelete ? "delete" : askedToGoOn ? "go_on" : undefined) : undefined;
+    const wantsAll = this.asked?.kind === "paper" && WANTS_ALL_OF_PAPER.test(withoutDots(text).normalize("NFC")) && !/नहीं|मत|फोटो|photo/iu.test(withoutDots(text));
+    const answer = wantsAll || (this.asked ? yesOrNo(text, askedToDelete ? "delete" : askedToGoOn ? "go_on" : undefined) : undefined);
     if (!answer && !this.asked && isFillerNoise(text)) {
       console.log("  ignoring filler/noise transcript");
       return this.send({ type: "error", reason: "not_heard" });
@@ -619,6 +631,15 @@ export class Session {
     // "कौन सा अलार्म लगाया?" is about what Madad did. The first alarm on the screen can be any other one.
     if (request.answer && before.length) return this.say(request.answer, { done: true }, signal);
 
+    // Whom they name is somebody they know, and a call to them is even what helps against a fraud.
+    const namesSomebody = Boolean(request.callOnly || request.chatWith || request.dialPerson || wantedContact);
+    if (
+      !request.aboutPaper && !namesSomebody && isMessaging(screen.app) &&
+      (request.messageText || actsOnMessage(text, request.asksMessageMeaning)) && (await this.stopsForFraud(screen, signal))
+    ) {
+      return;
+    }
+
     // If Madad just asked a clarifying question (e.g. "which Shubham?") during an already-approved autonomous task,
     // keep the task approval when the user's answer stays in the same app/task instead of asking permission twice.
     const wasAwaitingClarification = this.awaitingClarification;
@@ -655,6 +676,7 @@ export class Session {
       this.aboutPaper = request.aboutPaper;
       this.badPhotos = 0;
       this.poorReading = null;
+      this.paperDetail = "summary";
       this.paperBefore = request.aboutPaper ? request.paperBefore : "";
       this.searchQuery = request.searchQuery || (goesOnAllowed ? this.searchQuery : "");
       this.fallbackQuery = request.fallbackQuery || (goesOnAllowed && !request.searchQuery ? this.fallbackQuery : "");
@@ -752,7 +774,12 @@ export class Session {
       this.showsNumber = false;
     }
     // The camera closed when they pressed the button, so it opens again even if they only said "आगे".
-    if (this.aboutPaper) return this.askForPhoto(TAKE_PHOTO, signal);
+    if (this.aboutPaper) {
+      this.badPhotos = 0;
+      this.poorReading = null;
+      if (request.aboutPaper && WANTS_ALL_OF_PAPER.test(withoutDots(text).normalize("NFC"))) this.paperDetail = "full";
+      return this.askForPhoto(TAKE_PHOTO, signal);
+    }
     if (request.askWhich.length > 3) return this.say("इस नाम के कई लोग हैं। पूरा नाम बोलिए।", { listen: true }, signal);
     if (request.askWhich.length) {
       return this.say(`${request.askWhich.join(" या ")}, इनमें से कौन?`, { listen: true }, signal);
@@ -1090,6 +1117,13 @@ export class Session {
       return this.actAutonomous(decision, screen, signal);
     }
 
+    if (asked?.kind === "paper") {
+      const paper = this.paperText;
+      console.log(`  all of the paper: ${allowed ? "yes" : "no"}`);
+      if (!allowed || !paper) return this.say(ALL_RIGHT, { done: true }, signal);
+      return this.tellPaper(paper.text, paper.lack, "full", signal);
+    }
+
     if (asked?.kind === "risky") {
       const pending = this.pendingRisky;
       this.pendingRisky = null;
@@ -1257,24 +1291,33 @@ export class Session {
     console.log(`photo of a paper (${language})`);
     const paper = await readPaper(Uint8Array.fromBase64(photo), language, signal);
     signal.throwIfAborted();
-    if (paper.problem) {
-      this.badPhotos++;
-      // A page that is only cut off is better than one that is blurred. The newest one is what they look at.
-      if (paper.text && !(this.poorReading?.lack === "cut off" && paper.problem === "blurred")) {
-        this.poorReading = { text: paper.text, lack: paper.problem };
-      }
-      // One more photo is worth asking for. After that, they hear what can be said, instead of taking photos for ever.
-      if (this.poorReading && this.badPhotos >= PHOTOS_FOR_POOR) {
-        const { text, lack } = this.poorReading;
-        console.log(`  telling what is known, although it is ${lack}`);
-        const { say } = await explainPaper(text, signal, lack);
-        return this.say(say, { done: true, callHome: true }, signal);
-      }
-      if (this.badPhotos < MAX_PHOTOS) return this.askForPhoto(TAKE_ANOTHER[paper.problem], signal);
-      return this.say(NO_CLEAR_PHOTO, { done: true, callHome: true }, signal);
+    // With only the edge missing, it is told at once. Another photo was often worse, and they had to wait for it.
+    if (paper.problem !== "blurred") return this.tellPaper(paper.text!, paper.problem, this.paperDetail, signal);
+
+    this.badPhotos++;
+    if (paper.text && paper.sameWords >= (this.poorReading?.sameWords ?? 0)) this.poorReading = { text: paper.text, sameWords: paper.sameWords };
+    // One more photo is worth asking for, because a bill needs its amount. After that, they hear what can be said.
+    if (this.poorReading && this.badPhotos >= PHOTOS_FOR_POOR) {
+      console.log("  telling what is known, although it is blurred");
+      return this.tellPaper(this.poorReading.text, "blurred", this.paperDetail, signal);
     }
-    const { say, verdict } = await explainPaper(paper.text, signal);
-    return this.say(say, { done: true, callHome: verdict !== "clear" && verdict !== "unsure" }, signal);
+    if (this.badPhotos < MAX_PHOTOS) return this.askForPhoto(TAKE_ANOTHER, signal);
+    return this.say(NO_CLEAR_PHOTO, { done: true, callHome: true }, signal);
+  }
+
+  /** Explains a paper. If there is more on it than was told, they are asked whether they want to hear all of it. */
+  private async tellPaper(text: string, lack: Lack | undefined, detail: Detail, signal: AbortSignal) {
+    const { say, verdict } = await explainPaper(text, signal, lack, detail);
+    signal.throwIfAborted();
+    const isTold = verdict === "clear" || verdict === "unsure";
+    const isLong = text.split(/\s+/).length >= LONG_PAPER;
+    if (!isTold || !isLong || detail === "full" || lack === "blurred") {
+      return this.say(say, { done: true, callHome: !isTold || lack === "blurred" }, signal);
+    }
+    this.paperText = { text, lack };
+    this.asked = { kind: "paper", opensApp: false };
+    const offer: Offer = { yes: "हाँ, पूरा पढ़ो", write: "", needsScreen: false };
+    return this.say(`${say} ${HEAR_ALL}`, { listen: true, offer }, signal);
   }
 
   private async look(screen: Screen, why: "changed" | "interrupted" | "stuck", signal: AbortSignal) {
@@ -1293,6 +1336,7 @@ export class Session {
     }
     if (isMessaging(screen.app)) this.wasAtMessages = true;
     // They were asked whether to go on, and only have to answer.
+    if (this.asked?.kind === "paper") return this.send({ type: "wait", target: 0 });
     if (this.asked?.kind === "task") {
       if (why === "stuck") return this.askToGoOn(true, signal);
       return this.send({ type: "wait", target: 0 });
@@ -1497,12 +1541,20 @@ export class Session {
     const extracted = extractPageText(screen, mode === "more" ? this.readLines : undefined);
     // Scanned e-paper / image-based newspaper page with no accessibility text: fall back to vision model on screenshot.
     if (extracted.rawChars < 25) {
-      if (!screen.screenshot) return this.send({ type: "need_picture" });
-      const say = await explainScreenImage(screen.screenshot, question, signal, {
-        scope: mode,
-        detail: this.readDetail,
-        alreadyRead,
-      });
+      // In the usual small picture, the vision model could not read a photo in the gallery, and made up what it says.
+      if (!screen.isSharp && !this.askedForSharp) {
+        this.askedForSharp = true;
+        return this.send({ type: "need_picture" });
+      }
+      this.askedForSharp = false;
+      if (!screen.screenshot) return this.say(PICTURE_NOT_CLEAR, { done: true }, signal);
+      const picture = await readPaper(Uint8Array.fromBase64(screen.screenshot), paperLanguage([question]), signal);
+      signal.throwIfAborted();
+      if (picture.problem === "blurred") return this.say(PICTURE_NOT_CLEAR, { done: true }, signal);
+      // A bill or a letter in the gallery is a paper too, with the same dangers. An e-paper is only news.
+      const say = isBrowserOrNewsApp(screen.app, screen.appName)
+        ? await explainScreenText(picture.text!, question, signal, { scope: mode, detail: this.readDetail, alreadyRead })
+        : (await explainPaper(picture.text!, signal, undefined, this.readDetail)).say;
       this.hasReadScreenText = true;
       this.lastSpokenHindi = [this.lastSpokenHindi, say].filter(Boolean).join(" ").slice(-500);
       return this.say(say, { target: 0, pickText: true, readMore: screen.canScrollDown === true }, signal);
@@ -1561,6 +1613,32 @@ export class Session {
     if (!range) return true;
     const [min, max, current] = range;
     return current > min && current < max && (this.firstTextSize === undefined || this.firstTextSize === current);
+  }
+
+  /**
+   * Checks the newest messages of the open chat before Madad helps to answer them. If one looks like a fraud, they are told
+   * so instead, and nothing is written: they may not have asked whether it is true, because they believed it.
+   */
+  private async stopsForFraud(screen: Screen, signal: AbortSignal): Promise<boolean> {
+    const messages = newestMessages(screen);
+    const sender = titlesOf(screen).filter((title) => title !== screen.appName).join(", ");
+    const checks = await Promise.all(messages.map(async (message) => {
+      const known = this.checkedMessages.get(message);
+      if (known) return known;
+      const check = await checkMessage(message, sender, signal);
+      if (check.verdict !== "unsure") this.checkedMessages.set(message, check); // It may only have failed.
+      return check;
+    }));
+    signal.throwIfAborted();
+    const at = checks.findIndex(({ verdict }) => verdict === "fraud");
+    if (at < 0) return false;
+    console.log("  a message in this chat looks like a fraud, so not helping to answer it");
+    this.messageText = "";
+    this.errand = null;
+    this.pendingRisky = null;
+    this.taskApproved = false;
+    await this.say(stopReply(checks[at]!.trick, at === 0), { done: true, callHome: true }, signal);
+    return true;
   }
 
   /** Executes an approved autonomous decision, pausing for confirmation on risky actions or loops. */
@@ -1652,6 +1730,8 @@ export class Session {
         }
         if (decision.action === "type") {
           const isComposeBox = Boolean(item && isChatComposeLabel(item));
+          // The chat may have been opened only now. "Message..." is that of other apps, and not a comment under a video.
+          if (isComposeBox && (isMessaging(screen.app) || /^(?:message|मैसेज)/i.test(item!.text)) && (await this.stopsForFraud(screen, signal))) return;
           let words = (decision.write ?? "").trim();
           if (!isWritable(words)) {
             console.log("  refusing to type unsafe or empty words autonomously");
@@ -1804,6 +1884,8 @@ export class Session {
           }
         }
         if (decision.risky) {
+          // What is in the box may be there from before, or shared from another app.
+          if (item && SEND_BUTTON.test(item.text.trim()) && isMessaging(screen.app) && (await this.stopsForFraud(screen, signal))) return;
           const gate = await checkActionGate(
             {
               goal: this.goal,
@@ -2069,6 +2151,8 @@ export class Session {
     this.aboutPaper = false;
     this.badPhotos = 0;
     this.poorReading = null;
+    this.paperText = null;
+    this.paperDetail = "summary";
     this.paperBefore = "";
     this.opening = null;
     this.opened = undefined;
@@ -2138,6 +2222,7 @@ export class Session {
     this.recentAutoSteps = [];
     this.lastBlocker = "";
     this.approvedCommits = [];
+    this.checkedMessages.clear();
   }
 
   private remember(turn: Turn) {

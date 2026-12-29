@@ -54,7 +54,7 @@ test("reads a photo in both modes, and leaves out what the model says about pict
 
 test("sees that a paper is not whole", async () => {
   fake.page.printed = [{ text: "Bill 1,240.00", bbox_norm: [0.4, 0.1, 1, 0.2] }];
-  expect(await readPaper(photo, "hi-IN", never)).toEqual({ problem: "cut off", text: "Bill 1,240.00" });
+  expect(await readPaper(photo, "hi-IN", never)).toMatchObject({ problem: "cut off", text: "Bill 1,240.00" });
 });
 
 // --- Explaining ---
@@ -261,7 +261,7 @@ test("a photo of which only the numbers are unsure can still be told roughly", a
   fake.page = roughly;
   expect(await readPaper(photo, "hi-IN", never)).toMatchObject({ problem: "blurred", text: expect.stringContaining("water tank") });
   fake.page = { printed: [{ text: LETTER }], mixed: [{ text: "Something else, with hardly any of the same words in it at all" }] };
-  expect(await readPaper(photo, "hi-IN", never)).toEqual({ problem: "blurred" });
+  expect((await readPaper(photo, "hi-IN", never)).text).toBeUndefined();
 });
 
 test("tells no number of a blurred photo to the model, also not one that was read twice the same", async () => {
@@ -289,37 +289,86 @@ test("never gives an Aadhaar number to the model that explains, and tells it wha
   expect(fake.asked[2]).toContain("The paper has no phone number");
 });
 
-test.each([["cut off", cutOff, "कुछ छूट भी सकता है"], ["blurred", roughly, "रकम, तारीख और नंबर मैं नहीं बता सकता"]])(
-  "asks for one better photo, and then tells what it can: %s",
-  async (_, page, lack) => {
-    const { sent, session, say } = phone();
-    await say("यह कागज़ पढ़ दो", aboutPaper);
-    fake.page = page;
-    await session.handle(PHOTO);
-    expect(sent.at(-1)).toMatchObject({ type: "photo" });
-    fake.replies = [ABOUT, RIGHT];
-    await session.handle(PHOTO);
-    const answer = sent.at(-1) as Extract<ServerMessage, { type: "say" }>;
-    expect(answer).toMatchObject({ type: "say", done: true, callHome: true });
-    expect(answer.say).toStartWith(ABOUT);
-    expect(answer.say).toContain(lack);
-  },
-);
+const told = (message: ServerMessage | undefined) => message as Extract<ServerMessage, { type: "say" }>;
 
-test("uses the first photo if the second one shows nothing", async () => {
+test("tells at once what is on a paper of which only the edge is missing", async () => {
   const { sent, session, say } = phone();
   await say("यह कागज़ पढ़ दो", aboutPaper);
   fake.page = cutOff;
+  fake.replies = [ABOUT, RIGHT];
   await session.handle(PHOTO);
+  expect(told(sent.at(-1))).toMatchObject({ type: "say", done: true });
+  expect(told(sent.at(-1)).say).toStartWith(ABOUT);
+  expect(told(sent.at(-1)).say).toContain("कुछ छूट भी सकता है");
+});
+
+test("asks for one better photo of a blurred paper, and then tells the better one of both without numbers", async () => {
+  const { sent, session, say } = phone();
+  await say("यह कागज़ पढ़ दो", aboutPaper);
+  fake.page = roughly;
+  await session.handle(PHOTO);
+  expect(sent.at(-1)).toMatchObject({ type: "photo" });
   fake.page = { printed: [{ text: "Page one" }], mixed: [{ text: "कुछ और" }] };
   fake.replies = [ABOUT, RIGHT];
   await session.handle(PHOTO);
-  expect(sent.at(-1)).toMatchObject({ type: "say", say: expect.stringContaining(ABOUT) });
+  expect(told(sent.at(-1))).toMatchObject({ type: "say", done: true, callHome: true });
+  expect(told(sent.at(-1)).say).toStartWith(ABOUT);
+  expect(told(sent.at(-1)).say).toContain("रकम, तारीख और नंबर मैं नहीं बता सकता");
+});
+
+// --- All of a paper ---
+
+const LONG = [{ text: `${LETTER} Monday. `.repeat(5) }];
+const ALL = "यह सोसाइटी की चिट्ठी है। सोमवार को हॉल में मीटिंग है। सबको आना है।";
+
+async function summedUp() {
+  const one = phone();
+  await one.say("यह कागज़ पढ़ दो", aboutPaper);
+  fake.page = { printed: LONG, mixed: LONG };
+  fake.replies = [ABOUT, RIGHT];
+  await one.session.handle(PHOTO);
+  expect(told(one.sent.at(-1))).toMatchObject({ type: "say", done: false, listen: true, offer: { yes: "हाँ, पूरा पढ़ो" } });
+  expect(told(one.sent.at(-1)).say).toBe(`${ABOUT} पूरा पढ़कर सुनाऊँ?`);
+  return one;
+}
+
+test.each(["हाँ", "पूरा पढ़ के बताओ", "button"])("reads all of a long paper after the summary: %s", async (answer) => {
+  const { sent, session } = await summedUp();
+  fake.replies = [ALL, RIGHT];
+  fake.heard = answer;
+  await session.handle(answer === "button" ? { type: "permission", allowed: true, screen: HOME } : SPEAK);
+  expect(told(sent.at(-1))).toMatchObject({ type: "say", done: true, say: ALL });
+  expect(fake.asked.at(-2)).toContain("everything that the paper says");
+  expect(fake.asked.at(-2)).not.toContain("Otherwise write 2 to 4 sentences");
+});
+
+test("leaves it at the summary after a no, and waits quietly before that", async () => {
+  const { sent, session, say } = await summedUp();
+  await session.handle({ type: "screen", why: "changed", screen: HOME });
+  expect(sent.at(-1)).toMatchObject({ type: "wait" });
+  fake.replies = [];
+  fake.heard = "नहीं";
+  await session.handle(SPEAK);
+  expect(told(sent.at(-1))).toMatchObject({ type: "say", done: true, say: "ठीक है, रहने देते हैं।" });
+  void say;
+});
+
+test("reads all of it at once if they asked for that", async () => {
+  const { sent, session, say } = phone();
+  await say("यह कागज़ पूरा पढ़ के सुनाओ", aboutPaper);
+  fake.page = { printed: LONG, mixed: LONG };
+  fake.replies = [ALL, RIGHT];
+  await session.handle(PHOTO);
+  expect(told(sent.at(-1))).toMatchObject({ type: "say", done: true, say: ALL });
 });
 
 test.each([
   ["मैं फिर से photo खींचता हूँ।", true],
   ["फ़ोटो दोबारा लेता हूँ", true],
+  ["पूरा पढ़ के बताओ, मैं फिर से photo भेज रहा हूँ।", true],
+  ["फिर से फ़ोटो लो", true],
+  ["पूरा पढ़ के बताओ", true],
+  ["इस photo में क्या लिखा हुआ है वो पढ़ के बताओ", false],
   ["WhatsApp पे photo भेज दो", false],
 ])("after a paper that it could not read, %s: opens Madad's camera is %p", async (text, opens) => {
   const { sent, session } = phone();

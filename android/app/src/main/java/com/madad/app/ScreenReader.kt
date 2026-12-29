@@ -80,7 +80,7 @@ internal fun isPlainText(inputType: Int): Boolean {
 
 /** [names] without those that are only what is written in the box, [content]. In a label, codes in it are hidden already. */
 internal fun withoutContent(names: List<String>, content: String): List<String> {
-    if (content.isBlank()) return names
+    if (content.isBlank() || AppGuard.isPlaceholder(content)) return names
     val written = listOf(content, AppGuard.hideCodes(content))
     return names.filterNot { name -> name.isNotBlank() && written.any { it.contains(name.trim(), ignoreCase = true) } }
 }
@@ -207,6 +207,25 @@ class ScreenReader(
     }
 
     /**
+     * With a picture in which small print can be read, such as that of a photo in the gallery, and nothing drawn on it.
+     * [read] refuses the same screens as always, before and after the picture is taken.
+     */
+    suspend fun readWithSharpPicture(): Screen? {
+        val before = read(includeDeviceState = false) ?: return null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return before
+        val picture = capture() ?: return before
+        try {
+            if (read(includeDeviceState = false) == null) return null
+            val jpeg = withContext(Dispatchers.Default) {
+                ByteArrayOutputStream().also { picture.compress(Bitmap.CompressFormat.JPEG, SHARP_QUALITY, it) }.toByteArray()
+            }
+            return before.copy(screenshot = Base64.encodeToString(jpeg, Base64.NO_WRAP), isSharp = true)
+        } finally {
+            picture.recycle()
+        }
+    }
+
+    /**
      * Adds the picture to a screen that was just read (e.g. after a digest check), verifying that the
      * screen stayed still during capture so boxes and labels match.
      */
@@ -283,7 +302,8 @@ class ScreenReader(
         // Without a hint of its own, an app may put the hint in as a text.
         val hint = if (node.isShowingHintText) node.text else node.hintText
         val content = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
-        return (listOfNotNull(hint, node.contentDescription, node.viewIdResourceName).map { it.toString() } + withoutContent(extra, content))
+        val placeholder = content.takeIf(AppGuard::isPlaceholder)
+        return (listOfNotNull(hint, placeholder, node.contentDescription, node.viewIdResourceName).map { it.toString() } + withoutContent(extra, content))
             .filter { it.isNotBlank() }
     }
 
@@ -1216,6 +1236,7 @@ class ScreenReader(
         const val MAX_TEXT = 1200 // A long bank SMS fits.
         const val MAX_SCREENSHOT_SIDE = 960
         const val SCREENSHOT_QUALITY = 60
+        const val SHARP_QUALITY = 85
         const val LOOKS = 2
         const val SETTLE_RETRY_MS = 220L
         const val MIN_SCREENSHOT_GAP_MS = 400L

@@ -332,6 +332,21 @@ class WritingTest {
     }
 
     @Test
+    fun `what an app shows in an empty box is its name, also if the app does not call it a hint`() {
+        // WhatsApp's box in a chat: the id says nothing, and "Message" comes as a text.
+        for (hint in listOf("Message", "Message…", "Type a message", "मैसेज")) {
+            val names = listOf("com.whatsapp:id/entry") + withoutContent(listOf(hint), hint)
+            assertTrue(hint, AppGuard.mayWriteAutonomous("com.whatsapp", "WhatsApp", names, true, allowChat = true))
+            assertFalse(hint, AppGuard.mayWriteAutonomous("com.whatsapp", "WhatsApp", names, true, allowChat = false))
+        }
+        for (hint in listOf("Enter OTP", "Amount", "UPI PIN", "Password")) {
+            assertEquals(listOf(hint), withoutContent(listOf(hint), hint))
+            assertFalse(hint, AppGuard.mayWriteAutonomous("com.example.shop", "Shop", withoutContent(listOf(hint), hint), true, isSearchAction = true))
+        }
+        for (written in listOf("Himalaya Mall", "Message me when you are at the station", "PIN 364001")) assertFalse(written, AppGuard.isPlaceholder(written))
+    }
+
+    @Test
     fun `what is written in a box is not its name`() {
         val old = "Phone Market, Bhavnagar, PIN 364001"
         assertEquals(listOf("Drop location"), withoutContent(listOf("Drop location", old, "PIN 364001"), old))

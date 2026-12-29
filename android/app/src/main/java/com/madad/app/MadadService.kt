@@ -452,7 +452,7 @@ class MadadService : AccessibilityService() {
     }
 
     /** Reads/translates the entire visible page/article in Hindi (capturing a screenshot if text labels are sparse). */
-    private fun readWholePage(forcePicture: Boolean = false) {
+    private fun readWholePage(forcePicture: Boolean = false, sharp: Boolean = false) {
         stopSpeech()
         textPicker?.hide()
         pointAt(null)
@@ -460,7 +460,10 @@ class MadadService : AccessibilityService() {
         said = null
         words = "ज़रा रुकिए, पूरा पेज पढ़ रहा हूँ…"
         enter(Mode.THINKING) {
-            val screen = if (forcePicture || lastReadUsedPicture) {
+            val screen = if (sharp) {
+                lastReadUsedPicture = true
+                reader.readWithSharpPicture() ?: return@enter refuse()
+            } else if (forcePicture || lastReadUsedPicture) {
                 lastReadUsedPicture = true
                 reader.readWithPicture(includeDeviceState = false)
             } else {
@@ -1317,7 +1320,7 @@ class MadadService : AccessibilityService() {
                 labelNumber(message.target)?.let(::pointAt)
                 if (taskApproved && !canPickText) waitAutonomous() else watch()
             }
-            Incoming.NeedPicture -> readWholePage(forcePicture = true)
+            Incoming.NeedPicture -> readWholePage(forcePicture = true, sharp = true)
             Incoming.ReadScroll -> scrollAndReadMore()
             Incoming.NotHeard -> announce(Phrase.NOT_HEARD)
             Incoming.Failed -> missed()

@@ -131,7 +131,7 @@ Reply with JSON:
 - "alarm_change": true if they want something done to an alarm that EXISTS already: give it a name, another time, other days or another sound, switch it on or off, or remove it. Such as "इस alarm का नाम रखो ...", "7 बजे वाला अलार्म हटा दो", "सारे alarm बंद कर दो", or correcting the alarm that the Helper has just set ("हर Tuesday के लिए" right after a one-time alarm). False if they want one more alarm, such as "सुबह 7 बजे का अलार्म लगा दो". If true, "goal" says that an existing alarm is changed, which one by its time and days, and what is different afterwards.
 - "alarm_label": when "setting" is "alarms", the name for the alarm or what it is for, in their own words and script ("BP की दवाई का अलार्म लगा दो" -> "BP की दवाई", "इस alarm का नाम रखो पूजा का समय" -> "पूजा का समय"). The time and the day are NEVER a name: "सुबह 7 बजे का अलार्म लगा दो" and "हर Tuesday के लिए" have none, so "".
 - "answer_from_earlier": ONLY if they ask what the Helper itself did before (such as "कौन सा alarm लगाया है तुमने?" or "किसको भेजा?") and a Helper line in the earlier requests says it: the answer in one short Hindi sentence, with nothing that is not in that line. If several lines fit, only the LAST of them counts. Otherwise "".
-- "message_text": ONLY when they want to send, write, reply, or comment with specific words to someone — write the EXACT message text they dictated, preserving their original words and English phrases verbatim (for example, "आप बहुत अच्छा काम कर रहे हो। Keep it up." or "All the best"), without wrapper words like "उन्हें बोलो कि" or "send a message saying". ALWAYS "" for unsending, deleting, opening, searching, or reading messages.
+- "message_text": ONLY when they want to send, write, reply, or comment with specific words to someone — write the EXACT message text they dictated, preserving their original words and English phrases verbatim (for example, "आप बहुत अच्छा काम कर रहे हो। Keep it up." or "All the best"), without wrapper words like "उन्हें बोलो कि" or "send a message saying". What they say to YOU is never part of it: if they tell you what to ask or tell somebody ("ये जो message आया है, उससे पूछो कि वो कल कितने बजे आएगा"), write only the message itself, as they would write it to that person ("आप कल कितने बजे आओगे?"). Their "वो" becomes "आप", but their "मैं" stays "मैं" ("उससे पूछो कि मैं कब आऊँ" -> "मैं कब आऊँ?"). ALWAYS "" for unsending, deleting, opening, searching, or reading messages.
 - "is_asking_message_meaning": true ONLY if they want you to explain, read out, or check whether an SMS, WhatsApp message, or potential scam on screen is real or a fraud (such as "यह मैसेज क्या कह रहा है", "क्या यह मैसेज सच है", "इस मैसेज में लिखा है स्टोरेज भर गया, सच है?"). ALWAYS false for sending/unsending/opening messages, AND false for general Instagram/YouTube captions, English blogs, news articles, or webpages (use "is_reading_screen_text" for those).
 - "is_reading_screen_text": true if they want you to read, translate, summarize, or explain general text, a caption, a title, a post, an English blog, a news article, an e-paper/newspaper, or a webpage in Hindi — either what is already on screen ("ये क्या लिखा हुआ है video के नीचे?", "यह न्यूज़ पेपर पढ़ दो", "आगे पढ़ो") OR after navigating to a post/article ("Instagram पे The Tatva India का latest post खोल के पढ़ के सुनाओ"). ALWAYS false if they only want to open, search, send, or tap something without reading text aloud.
 - "play_media": true only if they want to play music, a song, artist, album, or playlist (for example on Spotify or YouTube Music). Otherwise false.
@@ -216,7 +216,10 @@ const IN_HAND_PAPER = new RegExp(
 );
 const ON_PHONE_CUE = /(?:फोन|phone|स्क्रीन|screen)\s+(?:में|पर|पे)(?!\s*(?:नहीं|नही))|इसपे|इस\s+पर|इसमें|\b(?:on\s+(?:my\s+)?phone|on\s+screen|in\s+(?:this\s+)?app)\b/iu;
 const READ_OR_EXPLAIN_CUE = /समझ|बता|पढ|डिटेल|detail|हिंदी|hindi|explain|read|translate|क्या\s+लिखा/iu;
-const TAKES_PHOTO = /(?:फोटो|फोटू|तस्वीर|photo|picture)\s+(?:फिर\s+से\s+|दोबारा\s+|और\s+)?(?:खींच|खीच|खिंच|ले(?!किन)|लूं|लूँ|click|क्लिक)/iu;
+const TAKES_PHOTO = /(?:फोटो|फोटू|तस्वीर|photo|picture)\s+(?:फिर\s+से\s+|दोबारा\s+|और\s+)?(?:खींच|खीच|खिंच|ले(?!किन)|लो(?![\p{L}\p{M}])|लीजि|लूं|लूँ|click|क्लिक|(?:भेज|दिखा)(?:ता|ती|ते|ऊं|ऊँ|ूं|ूँ|\s+रह))/iu;
+const PHOTO_AGAIN = /(?:फिर\s+से|दोबारा|दुबारा)\s+(?:एक\s+)?(?:फोटो|photo|picture)/iu;
+/** All of a paper, and not only what it is about. */
+export const WANTS_ALL_OF_PAPER = /(?:पूरा|पूरी|सारा|सारी|सब\s*कुछ|एक[\s-]*एक|विस्तार|डिटेल|detail)[^।?]*?(?:पढ|सुना|बता|समझा|चाहिए)|पढ\S*\s+(?:पूरा|सारा)/iu;
 const saysPaper = (text: string) => PAPER_WORD.test(withoutDots(text).replace(DIGITAL_NEWS_TERM_ALL, " "));
 
 /** "कैमरा उल्टा हो गया" is said in a video call. The model took it for a wish to open the camera, which would leave the call. */
@@ -718,6 +721,14 @@ Their last words go on with these, mostly with the newest one. Use them only to 
 
 `;
 
+const TELLS_TO = /(?<![\p{L}\p{M}])(?:पूछ|बोल|कह|बता|लिख)\S*(?:\s+(?:दो|दे|दीजिए|लो|कर))?\s+(?:कि|की)\s+(\S.*)$/su;
+
+/** The model sometimes takes all that they said for the message: "उससे पूछो कि कब आओगे" instead of "कब आओगे". */
+export function onlyTheMessage(message: string, said: string): string {
+  const inside = message.length >= said.trim().length * 0.8 ? TELLS_TO.exec(message)?.[1]?.trim() : "";
+  return inside || message;
+}
+
 /**
  * Runs once after they speak. It knows the currently open app name so references like "इसपे" / "इसमें" resolve cleanly.
  * [earlier] has the requests that these words go on with, or nothing.
@@ -822,8 +833,14 @@ export async function understand(
   // When a browser/news/reading app is open, "news paper" / "अखबार" / "पेपर पढ़ दो" refers to the screen unless they
   // explicitly mention a physical paper in hand (कागज़ / चिट्ठी / बिल / हाथ में).
   // "मैं फिर से photo खींचता हूँ", after a photo that Madad could not read. The model opened the camera app for that.
-  const lastAsked = earlier.at(-1)?.asked ?? "";
-  const paperBefore = !isCall && saysPaper(lastAsked) && TAKES_PHOTO.test(plainLastWords) ? lastAsked : "";
+  // Without a photo, "पूरा पढ़ के बताओ" needs one too, because the text of the paper is not kept.
+  const lastAsked = [earlier.at(-1)?.asked ?? "", ...turns.slice(0, -1).filter(({ who }) => who === "user").map(({ text }) => text)].join(" । ");
+  const wantsPhotoAgain = TAKES_PHOTO.test(plainLastWords) || PHOTO_AGAIN.test(plainLastWords) || WANTS_ALL_OF_PAPER.test(plainLastWords);
+  const paperBefore =
+    !isCall && wantsPhotoAgain && saysPaper(lastAsked) && !saysPaper(lastWords) &&
+    !ON_PHONE_CUE.test(plainLastWords) && !ON_PHONE_CUE.test(withoutDots(lastAsked).normalize("NFC"))
+      ? lastAsked
+      : "";
   const aboutPaper = paperBefore !== "" ||
     !isCall &&
     turns.some(({ who, text }) => who === "user" && saysPaper(text)) &&
@@ -1045,7 +1062,7 @@ export async function understand(
   const dialerPkg = dialPerson && device ? matchInstalledApp("Phone", device.installedApps) : "";
   const targetApp = openApp || (mayOpenApp ? effectiveMatchedApp : "") || (chatWith ? "com.whatsapp" : "") || dialerPkg || (screen && !setting && !aboutPaper ? screen.app : "");
   const targetAppName = device?.installedApps.find(({ app }) => app === targetApp)?.name ?? (chatWith ? "WhatsApp" : dialPerson ? "Phone" : screen?.app === targetApp ? screen.appName : "");
-  const rawMessageText = typeof raw.message_text === "string" ? raw.message_text.replace(/\s+/g, " ").trim() : "";
+  const rawMessageText = onlyTheMessage(typeof raw.message_text === "string" ? raw.message_text.replace(/\s+/g, " ").trim() : "", lastWords);
   const isDestructiveOrView = /\b(?:unsend|delete|remove)\b|अनसेंड|डिलीट|मिटा|हटा/iu.test(lastWords) && !/\b(?:send|reply|comment|write)\b|भेज|लिख|बोल/iu.test(lastWords);
   const messageText = isDestructiveOrView ? "" : rawMessageText;
   const playMedia = raw.play_media === true && !isCall && !aboutPaper && !setting;

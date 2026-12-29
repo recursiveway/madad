@@ -77,6 +77,8 @@ data class Screen(
     /** The server calls these by number, starting at 1. */
     val labels: List<Label>,
     val screenshot: String? = null,
+    /** True if the screenshot has its full size and no numbers on it. */
+    val isSharp: Boolean = false,
     /** Whether something on it can still be scrolled down, or up. Sideways does not count. */
     val canScrollDown: Boolean = false,
     val canScrollUp: Boolean = false,
@@ -142,6 +144,7 @@ data class Screen(
         .put("canScrollDown", canScrollDown)
         .put("canScrollUp", canScrollUp)
         .apply { if (screenshot != null) put("screenshot", screenshot) }
+        .apply { if (screenshot != null && isSharp) put("isSharp", true) }
 
     private fun perMille(pixels: Int, of: Int) = (pixels * 1000 / of.coerceAtLeast(1)).coerceIn(0, 1000)
 }

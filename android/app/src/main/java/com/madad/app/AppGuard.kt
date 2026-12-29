@@ -156,6 +156,19 @@ object AppGuard {
         RegexOption.IGNORE_CASE,
     )
 
+    private val CHAT_PLACEHOLDER = Regex("""(type )?(a )?message|मैसेज( लिखें)?|संदेश( लिखें)?""", RegexOption.IGNORE_CASE)
+
+    /**
+     * True if [content], the text of a box, is what the app itself shows in an empty one. WhatsApp gives its "Message" as a
+     * text, and does not say that it is a hint. The same goes for "Enter OTP", which must not be taken for words that
+     * somebody wrote. An address with "PIN 364001" is no placeholder.
+     */
+    fun isPlaceholder(content: String): Boolean {
+        val words = content.trim().trimEnd('.', '…', ':', '*').trim()
+        if (CHAT_PLACEHOLDER.matches(words)) return true
+        return words.isNotEmpty() && words.none(Char::isDigit) && words.split(Regex("""\s+""")).size <= 3 && SECRET_FIELD.containsMatchIn(words)
+    }
+
     /** Explicit search keyword (lets "Search messages" / "Search chats" submit via Enter, unlike compose boxes). */
     private val EXPLICIT_SEARCH = Regex("""search|find|खोज|सर्च|ढूंढ""", RegexOption.IGNORE_CASE)
 

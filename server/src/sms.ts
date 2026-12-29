@@ -68,6 +68,42 @@ export const warningAbout = (trick: Trick, thing: Thing) =>
     .filter(Boolean)
     .join(" ");
 
+/** What to say instead of helping them to answer a likely fraud, or to send money for it. It is fixed too. */
+export const stopReply = (trick: Trick, isNewest: boolean) =>
+  [
+    isNewest ? "रुकिए! यह मैसेज धोखा लगता है।" : "रुकिए! इस चैट में एक मैसेज धोखा लगता है।",
+    TRICKS[trick]("मैसेज"),
+    "पैसे मत भेजिए, और कोई जवाब मत दीजिए।",
+    trick === "relative" ? "पहले घर वालों के पुराने नंबर पर फ़ोन करके पूछिए।" : "पहले घर में किसी से पूछिए।",
+    OTP_WARNING,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+/** They want to send something, such as money, an answer or a number. "जो photo भेजी है" is about what came. */
+const SENDS = /भेज(?:ू|ो(?!गे)|न|\s+(?:द(?!िय)|सक|रहा\s+ह[ूो]))|(?<![\p{L}\p{M}])(?:send|pay|transfer|reply|पेमेंट|पे\s+कर|ट्रांसफर|रिप्लाई|जवाब|जबाब)(?![\p{L}\p{M}])/iu;
+const ACTS = /पैस[ेाो]|रुपय|रुपए|यूपीआई|\bupi\b|ओटीपी|\botp\b|पूछो|पूछ\s+(?:लो|ल[ूे]|द)|मांग|(?:नंबर|number|अकाउंट|account|खात\S*|पिन|pin)\s+(?:\S+\s+)?(?:दे|द[ूो]|बता|भर|डाल)/iu;
+
+/** True if they want to act on a message, and not to know what it means: "उससे पूछो कि पैसे कहाँ भेजूँ", "भेज दूँ?". */
+export const actsOnMessage = (text: string, asksMeaning: boolean) => {
+  const clean = plain(text);
+  return SENDS.test(clean) || (!asksMeaning && ACTS.test(clean));
+};
+
+/** Shorter than this, it is a date, a time or "ठीक है". */
+const SHORTEST_MESSAGE = 15;
+const NEWEST = 3;
+
+/** The newest messages of an open chat, the last one first. Who wrote them is not known. */
+export const newestMessages = ({ labels }: Screen): string[] => {
+  const texts = labels
+    // What stands higher is the bar with the name.
+    .filter(({ role, box, text }) => role !== "input" && box[1] >= 110 && text.trim().length >= SHORTEST_MESSAGE)
+    .sort((a, b) => b.box[3] - a.box[3])
+    .map(({ text }) => text.trim());
+  return texts.filter((text, i) => !texts.some((other, k) => other.includes(text) && (other.length > text.length || k < i))).slice(0, NEWEST);
+};
+
 const SYSTEM = `You explain bank and other official messages to an elderly person in India, out loud.
 You get the original message (in English, Hindi, or Hinglish).
 
@@ -235,32 +271,6 @@ export async function explainScreenText(
     model: config.stepModel,
     system: screenTextSystem(opts),
     user,
-    maxTokens: opts.scope === "block" ? 500 : 950,
-    signal,
-  });
-}
-
-/** Reads and translates text directly from a screenshot (e.g. scanned e-paper, newspaper PDF, or image-only post). */
-export async function explainScreenImage(
-  image: string,
-  question: string,
-  signal: AbortSignal,
-  opts: ScreenReadOptions = {},
-): Promise<string> {
-  const cleanQuestion = question.replace(/[<>]/g, " ").trim();
-  const cleanAlready = opts.alreadyRead?.replace(/[<>]/g, " ").trim();
-  const user = [
-    cleanQuestion ? `User asked: ${cleanQuestion}` : "Read and explain the article or text visible on this screen in Hindi.",
-    cleanAlready ? `<already_read>\n${cleanAlready}\n</already_read>` : "",
-    "Read the main article/newspaper/blog/caption text shown in the screenshot (ignoring Madad's button/card, status bar, and navigation icons) and speak it in natural Hindi. If no readable text is visible, say so politely in one short Hindi sentence.",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-  return chat({
-    model: config.visionModel,
-    system: screenTextSystem(opts),
-    user,
-    image,
     maxTokens: opts.scope === "block" ? 500 : 950,
     signal,
   });

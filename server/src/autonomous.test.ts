@@ -2,10 +2,10 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { opensMessagesDirectly, wantsToStop, yesOrNo } from "./errand.ts";
 import { fake, request, resetFake, step } from "./fake-sarvam.ts";
 import type { ClientMessage, DeviceContext, Earlier, Label, Screen, ServerMessage } from "./protocol.ts";
-import { alarmIsSet, cleanMixedSearchQuery, isPureOpenAppRequest, matchPlainOpenAppUtterance, parseAlarmSchedule, parseAlarmTime, understand } from "./request.ts";
+import { alarmIsSet, cleanMixedSearchQuery, isPureOpenAppRequest, matchPlainOpenAppUtterance, onlyTheMessage, parseAlarmSchedule, parseAlarmTime, understand } from "./request.ts";
 import { isKeytermEcho } from "./sarvam.ts";
 import { isAppLockerScreen, isFillerNoise, Session } from "./session.ts";
-import { asksAboutMessage, extractPageText, isBrowserOrNewsApp } from "./sms.ts";
+import { actsOnMessage, asksAboutMessage, extractPageText, isBrowserOrNewsApp, newestMessages } from "./sms.ts";
 import { placeSound, RISKY_BUTTON, vehicleIn } from "./steps.ts";
 
 type Speak = Extract<ClientMessage, { type: "speak" }>;
@@ -1013,7 +1013,7 @@ describe("Speed & latency optimizations", () => {
     expect((sent.at(-1) as Of<"say">).readMore).toBeUndefined();
   });
 
-  test("scanned image-only e-paper triggers need_picture and reads directly from screenshot via vision model", async () => {
+  test("scanned image-only e-paper triggers need_picture and reads the words of a sharp screenshot", async () => {
     const EPAPER: Screen = {
       app: "com.timesofindia.epaper",
       appName: "TOI ePaper",
@@ -1037,10 +1037,11 @@ describe("Speed & latency optimizations", () => {
     expect(all("photo")).toEqual([]);
     expect(sent.at(-1)).toMatchObject({ type: "need_picture" });
 
-    // Phone captures screenshot and sends pick(0, "page") -> server reads via vision model!
+    const news = [{ text: "Monsoon reaches Kerala early this year" }];
+    fake.page = { printed: news, mixed: news };
     fake.replies = ["मुख्य खबर में बताया गया है कि मानसून इस साल समय से पहले पहुँच गया है।"];
-    await session.handle({ type: "pick", target: 0, mode: "page", screen: { ...EPAPER, screenshot: "ZmFrZQ==" } });
-    expect(fake.asked.at(-1)).toContain("data:image/jpeg;base64,ZmFrZQ==");
+    await session.handle({ type: "pick", target: 0, mode: "page", screen: { ...EPAPER, screenshot: "ZmFrZQ==", isSharp: true } });
+    expect(fake.asked.at(-1)).toContain("Monsoon reaches Kerala early");
     expect(sent.at(-1)).toMatchObject({
       type: "say",
       target: 0,
@@ -2742,5 +2743,103 @@ describe("a box that the phone cannot write in", () => {
     await session.handle(failed(SEARCH));
     await session.handle(failed(page(BLINKIT, "Blinkit", label("Earbuds & Headsets", 300))));
     expect(sent.at(-1)).toMatchObject({ type: "act", action: "tap" });
+  });
+});
+
+describe("a photo in the gallery", () => {
+  const GALLERY = page("com.nothing.gallery", "Gallery");
+  const picks = (more: Partial<Screen>): ClientMessage => ({ type: "pick", target: 0, mode: "page", screen: { ...GALLERY, screenshot: "ZmFrZQ==", ...more } });
+  const ask = async () => {
+    fake.heard = "इस photo में क्या लिखा हुआ है वो पढ़ के बताओ।";
+    fake.replies = [appWish({ goal: "Read the text in the open photo", app_name: "", is_reading_screen_text: true })];
+    await session.handle(speak({ screen: { ...GALLERY, screenshot: "ZmFrZQ==" } }));
+    // In the small picture that comes with the words, nobody can read small print.
+    expect(sent.at(-1)).toMatchObject({ type: "need_picture" });
+  };
+
+  test("is read in a sharp picture, as carefully as a paper", async () => {
+    await ask();
+    fake.replies = ["यह बिजली का बिल है।", { problem: "none", is_right: true }];
+    await session.handle(picks({ isSharp: true }));
+    expect(sent.at(-1)).toMatchObject({ type: "say", say: "यह बिजली का बिल है।" });
+  });
+
+  test("is not guessed when it cannot be read, also not with an older app that sends no sharp picture", async () => {
+    await ask();
+    fake.page = { printed: [{ text: "Read a page" }], mixed: [{ text: "कुछ और" }] };
+    await session.handle(picks({}));
+    expect(sent.filter(({ type }) => type === "need_picture")).toHaveLength(1);
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true });
+    expect(all("say").at(-1)!.say).toContain("साफ़ नहीं पढ़ी जा रही");
+  });
+});
+
+describe("a fraud in the chat that they want to answer", () => {
+  const SCAM = "Papa mera phone kho gaya hai, ye mera naya number hai. Jaldi 10,000 rupaye bhej do.";
+  const chat = (...messages: string[]) => page(
+    WHATSAPP, "WhatsApp",
+    label("Back", 40), label("+91 90000 00000", 40),
+    ...messages.map((text, i) => label(text, 300 + i * 100, { role: "text", tappable: false })),
+    label("Message", 920, { role: "input" }), label("Voice message", 920),
+  );
+  const box = (screen: Screen) => screen.labels.findIndex(({ role }) => role === "input") + 1;
+  const wish = appWish({ goal: "Ask which UPI to send money to", app_name: "WhatsApp", is_about_person: true, message_text: "मैं पैसे किस UPI पर भेजूँ?" });
+
+  test("is told at once, although they did not ask whether it is true, and nothing is written", async () => {
+    fake.heard = "ये जो message आया है, उससे पूछो कि मैं कौन से UPI पे भेजू पैसे।";
+    fake.prism = { scam: 0.92, trick: "relative" };
+    fake.replies = [wish];
+    await session.handle(speak({ screen: chat(SCAM) }));
+    expect(all("act")).toEqual([]);
+    expect(sent.at(-1)).toMatchObject({ type: "say", done: true, callHome: true });
+    const { say } = all("say").at(-1)!;
+    expect(say).toContain("रुकिए! यह मैसेज धोखा लगता है।");
+    expect(say).toContain("पुराने नंबर पर फ़ोन");
+  });
+
+  test("is told when they only ask whether to send it", async () => {
+    fake.heard = "ये जो message आया है, उसे मैं भेज दूँ?";
+    fake.prism = { scam: 0.92, trick: "relative" };
+    fake.replies = [appWish({ goal: "Check the message", is_asking_message_meaning: true })];
+    await session.handle(speak({ screen: chat(SCAM) }));
+    expect(all("say").at(-1)!.say).toContain("रुकिए!");
+  });
+
+  test("is found in a chat that Madad opened itself", async () => {
+    fake.heard = "WhatsApp में जो message आया है, उसको जवाब दो कि ठीक है भेजता हूँ";
+    fake.prism = { scam: 0.92, trick: "relative" };
+    fake.replies = [wish, step({ action: "type", target: box(chat(SCAM)), write: "ठीक है, भेजता हूँ", say: "लिख रहा हूँ।" })];
+    await session.handle(speak({ screen: HOME }));
+    expect(fake.checked).toEqual([]);
+    await session.handle(screenMsg(chat(SCAM), true));
+    expect(all("act").filter(({ action }) => action === "type")).toEqual([]);
+    expect(all("say").at(-1)!.say).toContain("रुकिए!");
+  });
+
+  test("does not get in the way of other chats, and each message is checked once", async () => {
+    fake.heard = "उससे पूछो कि पैसे कहाँ भेजूँ";
+    const screen = chat("कल किराया देना है, याद रखना");
+    fake.replies = [wish, step({ action: "type", target: box(screen), write: "मैं पैसे किस UPI पर भेजूँ?", say: "लिख रहा हूँ।" })];
+    await session.handle(speak({ screen }));
+    expect(all("act").at(-1)).toMatchObject({ action: "type", text: "मैं पैसे किस UPI पर भेजूँ?" });
+    expect(fake.checked).toHaveLength(1);
+  });
+
+  test("knows the wishes to act from the questions about a message", () => {
+    for (const said of ["उससे पूछो कि मैं कौन से UPI पे भेजू पैसे।", "उसे मैं भेज दूँ?", "इसको reply करो", "उसको मेरा नंबर दे दो"]) expect(actsOnMessage(said, false)).toBe(true);
+    for (const said of ["जो photo भेजी है वो खोलो", "ये message सही है या गलत?", "ऊपर scroll करो"]) expect(actsOnMessage(said, false)).toBe(false);
+    expect(actsOnMessage("इसमें पैसे कटे हैं, सच है?", true)).toBe(false);
+  });
+
+  test("looks at the newest messages, and not at the name or the box", () => {
+    expect(newestMessages(chat("एक बहुत पुराना मैसेज है", "दूसरा पुराना मैसेज है", "Today", "तीसरा पुराना मैसेज है", SCAM)))
+      .toEqual([SCAM, "तीसरा पुराना मैसेज है", "दूसरा पुराना मैसेज है"]);
+  });
+
+  test("the message is only what the other person should read", () => {
+    const said = "ये जो message आया है उससे पूछो कि मैं कौन से UPI पे भेजू पैसे।";
+    expect(onlyTheMessage(said, said)).toBe("मैं कौन से UPI पे भेजू पैसे।");
+    expect(onlyTheMessage("All the best", "उसे लिखो कि All the best")).toBe("All the best");
+    expect(onlyTheMessage("आप बहुत अच्छा काम कर रहे हो।", "आप बहुत अच्छा काम कर रहे हो।")).toBe("आप बहुत अच्छा काम कर रहे हो।");
   });
 });

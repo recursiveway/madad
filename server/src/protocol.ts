@@ -31,6 +31,8 @@ export interface Screen {
    * Missing when the phone is older than Android 11 or the app forbids screenshots.
    */
   screenshot?: string;
+  /** True if the screenshot has its full size and no numbers on it, so that small print can be read. See "need_picture". */
+  isSharp?: boolean;
   /** Whether something on it can still be scrolled down, or up. Sideways does not count. */
   canScrollDown?: boolean;
   canScrollUp?: boolean;
@@ -281,7 +283,7 @@ export type ServerMessage = { id?: number } & (
   | { type: "photo"; say: string; audio: string }
   /** Nothing new to say. Keep watching the screen. `target` is where the ring belongs now, or 0 to leave it. */
   | { type: "wait"; target: number }
-  /** Ask the phone to capture a screenshot of an image-only page (e.g. e-paper) and send it back via `pick(0, "page")`. */
+  /** Ask the phone to capture a screenshot of an image-only page (e.g. e-paper, or a photo in the gallery) in full size, and send it back via `pick(0, "page")`. */
   | { type: "need_picture" }
   /** Ask the phone to scroll down one viewport and send the new screen via `pick(0, "more")` to continue reading. */
   | { type: "read_scroll" }

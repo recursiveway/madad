@@ -57,7 +57,7 @@ function compare(first: string, second: string) {
   const isClear = words.size > 0 && sameWords >= SAME_WORDS && sameNumbers >= SAME_NUMBERS;
   const isRough = !isClear && words.size >= ROUGH_LENGTH && sameWords >= ROUGH_WORDS;
   console.log(`  read ${words.size} words, ${Math.round(sameWords * 100)}% the same, and ${Math.round(sameNumbers * 100)}% of the numbers${isClear ? "" : isRough ? ", so only roughly" : ", so not clear"}`);
-  return { isClear, isRough, text: a.replace(NUMBER, (number) => (others.has(valueOf(number)) ? number : UNREADABLE)) };
+  return { isClear, isRough, sameWords, text: a.replace(NUMBER, (number) => (others.has(valueOf(number)) ? number : UNREADABLE)) };
 }
 
 /** The text that both readings agree on, or null if the photo is not clear enough, or shows no paper. */
@@ -67,10 +67,10 @@ export function agree(first: string, second: string): string | null {
 }
 
 /**
- * The text of a paper, or why another photo would be better. With a problem, [text] is there if it is still enough to say
- * something about the paper, see [Lack].
+ * The text of a paper, or what is wrong with the photo. With a problem, [text] is there if it is still enough to say
+ * something about the paper, see [Lack]. [sameWords] is how well it could be read, from 0 to 1.
  */
-export type Reading = { text: string; problem?: undefined } | { problem: "blurred" | "cut off"; text?: string };
+export type Reading = { text: string; problem?: undefined } | { problem: Lack; text?: string; sameWords: number };
 
 /**
  * What is wrong with a text that is explained anyway. "blurred": the words are mostly right, but no number can be trusted.
@@ -106,10 +106,10 @@ export function paperLanguage(said: string[]): string {
 export async function readPaper(photo: Uint8Array<ArrayBuffer>, language: string, signal: AbortSignal): Promise<Reading> {
   const inTime = AbortSignal.any([signal, AbortSignal.timeout(config.readTimeoutMs)]);
   const [printed, mixed] = await Promise.all([parsePage(photo, "printed", language, inTime), parsePage(photo, "mixed", language, inTime)]);
-  const { isClear, isRough, text } = compare(printed.text, mixed.text);
-  if (!isClear) return { problem: "blurred", ...(isRough && { text }) };
+  const { isClear, isRough, sameWords, text } = compare(printed.text, mixed.text);
+  if (!isClear) return { problem: "blurred", sameWords, ...(isRough && { text }) };
   // What is left of a bill can be easy to read, but without the amount.
-  return printed.touchesEdge ? { problem: "cut off", text } : { text };
+  return printed.touchesEdge ? { problem: "cut off", sameWords, text } : { text };
 }
 
 /**
@@ -169,6 +169,17 @@ Rules:
 - Simple words and polite "आप" form, no office Hindi: "पैसे भरने हैं" for "भुगतान देय है", "आखिरी तारीख" for "अंतिम तिथि".
 - Reply with only the words to speak.`;
 
+/** For those who want to hear all of it. The rules are the same. */
+const SYSTEM_FULL = SYSTEM.replace(/Otherwise write 2 to 4 sentences[^]*?\n\nRules:/, `Otherwise tell them everything that the paper says, from its top to its end, in simple spoken Hindi, in Devanagari script:
+- Start with what it is, and from whom.
+- Then go through it part by part, in its order, with every condition, amount, date and name that matters. Translate it, do not sum it up.
+- At most 16 sentences, each at most 18 words. If the paper is longer, leave out what matters least to them.
+
+Rules:`);
+
+/** Summed up, or all of it. */
+export type Detail = "summary" | "full";
+
 const CHECK = `You compare a paper with what a helper told an elderly person about it in Hindi. Reply with JSON:
 - "problem": in English, under 20 words, the worst thing in the Hindi that the paper contradicts or does not say, such as a condition turned around ("if you want" became "if you do not want"), a wrong amount, date or place, or something made up. "none" if there is nothing.
 - "is_right": false if there is such a problem. Leaving things out, simpler words, and rounding off politeness are fine.
@@ -195,15 +206,15 @@ const ABOUT_LACK: Record<Lack, string> = {
 };
 const LACK_SAID: Record<Lack, string> = {
   blurred: "फ़ोटो साफ़ नहीं थी, इसलिए रकम, तारीख और नंबर मैं नहीं बता सकता। वह घर में किसी से पढ़वा लीजिए।",
-  "cut off": "कागज़ का किनारा फ़ोटो में नहीं आया, इसलिए कुछ छूट भी सकता है।",
+  "cut off": "कागज़ का किनारा फ़ोटो में नहीं आया, इसलिए कुछ छूट भी सकता है। चाहें तो बोलिए, फिर से फ़ोटो लो।",
 };
 
 /** [lack] is what is wrong with the text, and [mistake] what was wrong with the last explanation. */
-const describe = (paper: string, lack: Lack | undefined, mistake: string, signal: AbortSignal) =>
+const describe = (paper: string, lack: Lack | undefined, detail: Detail, mistake: string, signal: AbortSignal) =>
   askTwice(async () => {
     const more = [lack && ABOUT_LACK[lack], mistake && `Another helper got this wrong, so do not repeat it: ${mistake}`].filter(Boolean).join("\n");
     const user = quote("paper", paper) + (more && `\n\n${more}`);
-    let words = await chat({ model: config.stepModel, system: SYSTEM, user, maxTokens: 1000, signal });
+    let words = await chat({ model: config.stepModel, system: detail === "full" ? SYSTEM_FULL : SYSTEM, user, maxTokens: detail === "full" ? 3000 : 1000, signal });
     // Much of a poor photo is unreadable, and the model says so in spite of the rules. The other sentences are still good.
     if (lack) words = (words.match(/[^।.!?\[]*(?:\[[^\]]*\][^।.!?\[]*)*(?:[।.!?]+|$)/gu) ?? []).filter((one) => !/\[(?:\?|identity number)\]/.test(one)).join("").trim();
     if (!words) throw new BadReply("Nothing is left to say");
@@ -226,10 +237,10 @@ async function mistakeIn(words: string, paper: string, signal: AbortSignal): Pro
  * Explains the paper, or returns null if that went wrong twice. The model once turned "if you want the money" into
  * "if you do not want the money", so another model compares every explanation with the paper.
  */
-async function explain(paper: string, lack: Lack | undefined, signal: AbortSignal): Promise<string | null> {
+async function explain(paper: string, lack: Lack | undefined, detail: Detail, signal: AbortSignal): Promise<string | null> {
   let mistake = "";
   for (let attempt = 0; attempt < 2; attempt++) {
-    const words = await describe(paper, lack, mistake, signal);
+    const words = await describe(paper, lack, detail, mistake, signal);
     if (words.includes(MEDICINE_WORD) || isMedicine(words)) return MEDICINE_WORD;
     mistake = await mistakeIn(words, paper, signal);
     if (!mistake) return words;
@@ -241,11 +252,11 @@ async function explain(paper: string, lack: Lack | undefined, signal: AbortSigna
 export type PaperVerdict = Verdict | "medicine" | "not understood";
 
 /** What to say about a paper that was read. Like explainMessage in sms.ts, but stricter. They also hear about a [lack]. */
-export async function explainPaper(paper: string, signal: AbortSignal, lack?: Lack): Promise<{ say: string; verdict: PaperVerdict }> {
+export async function explainPaper(paper: string, signal: AbortSignal, lack?: Lack, detail: Detail = "summary"): Promise<{ say: string; verdict: PaperVerdict }> {
   const withoutId = paper.replace(ID_NUMBER, HIDDEN_ID);
   const known = lack === "blurred" ? withoutId.replace(NUMBER, UNREADABLE) : withoutId;
   // Medicine is looked for with the numbers, because "1-0-1" is a sign of it.
-  const explanation = isMedicine(paper) ? Promise.resolve(MEDICINE_WORD) : explain(known, lack, signal);
+  const explanation = isMedicine(paper) ? Promise.resolve(MEDICINE_WORD) : explain(known, lack, detail, signal);
   explanation.catch(() => {}); // It is awaited below, unless it is a fraud.
 
   const { verdict, trick } = await checkMessage(paper, "", signal);
