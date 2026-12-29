@@ -33,6 +33,8 @@ export interface Screen {
   screenshot?: string;
   /** True if the screenshot has its full size and no numbers on it, so that small print can be read. See "need_picture". */
   isSharp?: boolean;
+  /** Only with `isSharp`: its upper and its lower half, enlarged, for a page with letters that are too small in the whole. */
+  screenshotHalves?: string[];
   /** Whether something on it can still be scrolled down, or up. Sideways does not count. */
   canScrollDown?: boolean;
   canScrollUp?: boolean;

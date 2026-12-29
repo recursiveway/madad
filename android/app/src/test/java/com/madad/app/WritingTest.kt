@@ -347,6 +347,14 @@ class WritingTest {
     }
 
     @Test
+    fun `a picture is cut to what is between the bars of the app`() {
+        // Google Photos: back, date, menu, and Share, Edit, Trash. The photo itself is a button too.
+        assertEquals(108 to 900, betweenBars(listOf(66..108, 72..106, 200..800, 900..975, 902..970)))
+        assertEquals(0 to 1000, betweenBars(listOf(0..1000)))
+        assertEquals(0 to 1000, betweenBars(emptyList()))
+    }
+
+    @Test
     fun `what is written in a box is not its name`() {
         val old = "Phone Market, Bhavnagar, PIN 364001"
         assertEquals(listOf("Drop location"), withoutContent(listOf("Drop location", old, "PIN 364001"), old))

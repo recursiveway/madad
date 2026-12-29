@@ -15,6 +15,9 @@ import { ASK_FAMILY, OTP_WARNING, warningAbout } from "./sms.ts";
  */
 const SAME_WORDS = 0.82;
 const SAME_NUMBERS = 0.8;
+/** With so many words the same, the photo is clear, although both readings write some numbers in another way. Those are left out. */
+const SURELY_SAME_WORDS = 0.95;
+const SOME_NUMBERS = 0.5;
 /** From here on, and with this many words, it can be told what a paper is about, but none of its numbers. */
 const ROUGH_WORDS = 0.7;
 const ROUGH_LENGTH = 15;
@@ -54,10 +57,11 @@ function compare(first: string, second: string) {
   const others = numbersIn(b);
   const sameWords = shareOf(words, wordsIn(b));
   const sameNumbers = numbers.size + others.size ? shareOf(numbers, others) : 1;
-  const isClear = words.size > 0 && sameWords >= SAME_WORDS && sameNumbers >= SAME_NUMBERS;
+  const isSame = words.size > 0 && sameWords >= SAME_WORDS && sameNumbers >= SAME_NUMBERS;
+  const isClear = isSame || (words.size >= ROUGH_LENGTH && sameWords >= SURELY_SAME_WORDS && sameNumbers >= SOME_NUMBERS);
   const isRough = !isClear && words.size >= ROUGH_LENGTH && sameWords >= ROUGH_WORDS;
   console.log(`  read ${words.size} words, ${Math.round(sameWords * 100)}% the same, and ${Math.round(sameNumbers * 100)}% of the numbers${isClear ? "" : isRough ? ", so only roughly" : ", so not clear"}`);
-  return { isClear, isRough, sameWords, text: a.replace(NUMBER, (number) => (others.has(valueOf(number)) ? number : UNREADABLE)) };
+  return { isSame, isClear, isRough, sameWords, share: Math.min(sameWords, sameNumbers), text: a.replace(NUMBER, (number) => (others.has(valueOf(number)) ? number : UNREADABLE)) };
 }
 
 /** The text that both readings agree on, or null if the photo is not clear enough, or shows no paper. */
@@ -74,9 +78,10 @@ export type Reading = { text: string; problem?: undefined } | { problem: Lack; t
 
 /**
  * What is wrong with a text that is explained anyway. "blurred": the words are mostly right, but no number can be trusted.
+ * "too small": the same, but for a picture on the screen, which they can enlarge.
  * "cut off": what is there is right, but something may be missing.
  */
-export type Lack = "blurred" | "cut off";
+export type Lack = "blurred" | "too small" | "cut off";
 
 /** Languages of papers, as they are called in Hindi and English. Hindi is not in it, because it is what is taken otherwise. */
 const LANGUAGES: [RegExp, string][] = [
@@ -103,13 +108,36 @@ export function paperLanguage(said: string[]): string {
   return LANGUAGES.find(([name]) => name.test(text))?.[1] ?? "hi-IN";
 }
 
-export async function readPaper(photo: Uint8Array<ArrayBuffer>, language: string, signal: AbortSignal): Promise<Reading> {
-  const inTime = AbortSignal.any([signal, AbortSignal.timeout(config.readTimeoutMs)]);
-  const [printed, mixed] = await Promise.all([parsePage(photo, "printed", language, inTime), parsePage(photo, "mixed", language, inTime)]);
-  const { isClear, isRough, sameWords, text } = compare(printed.text, mixed.text);
+export async function readPaper(
+  photo: Uint8Array<ArrayBuffer>, language: string, signal: AbortSignal,
+  /** Takes out what is not on the paper, such as the clock of the phone. Often only one of both readings has that. */
+  onlyPaper = (text: string) => text,
+  /** The upper and the lower half, enlarged. A full page of a contract was read well only in these. */
+  halves: Uint8Array<ArrayBuffer>[] = [],
+): Promise<Reading> {
+  const readTwice = async (pictures: Uint8Array<ArrayBuffer>[]) => {
+    const inTime = AbortSignal.any([signal, AbortSignal.timeout(config.readTimeoutMs)]);
+    const read = (type: "printed" | "mixed") => Promise.all(pictures.map((picture) => parsePage(picture, type, language, inTime)));
+    const [printed, mixed] = await Promise.all([read("printed"), read("mixed")]);
+    const textOf = (pages: typeof printed) => onlyPaper(pages.map(({ text }) => text).join("\n"));
+    return { ...compare(textOf(printed), textOf(mixed)), touchesEdge: pictures.length === 1 && printed[0]!.touchesEdge };
+  };
+  const orNull = (error: unknown) => {
+    signal.throwIfAborted();
+    console.error("  reading failed:", error instanceof Error ? error.message : error);
+    return null;
+  };
+
+  // A page that is so full that it is not read in time can still be read in halves.
+  const whole = halves.length ? await readTwice([photo]).catch(orNull) : await readTwice([photo]);
+  const parts = halves.length && !whole?.isSame ? await readTwice(halves).catch(orNull) : null;
+  const best = parts && (!whole || parts.share > whole.share) ? parts : whole;
+  if (!best) throw new Error("The picture could not be read, neither whole nor in halves");
+
+  const { isClear, isRough, sameWords, text, touchesEdge } = best;
   if (!isClear) return { problem: "blurred", sameWords, ...(isRough && { text }) };
   // What is left of a bill can be easy to read, but without the amount.
-  return printed.touchesEdge ? { problem: "cut off", sameWords, text } : { text };
+  return touchesEdge ? { problem: "cut off", sameWords, text } : { text };
 }
 
 /**
@@ -160,6 +188,8 @@ Rules:
 - Be exact about conditions. "If you want the money, visit us" is not "if you do not want the money, visit us". If nothing happens unless they act, or something happens by itself, say which.
 - An identity card, such as Aadhaar, PAN, a voter card or a driving licence: say only which card it is and the name of the person as it is written on it. Say nothing about its numbers, also not that they are unclear.
 - ${HIDDEN_ID} stands for a long number such as the one of an Aadhaar card. Never mention it, and never call it a phone number.
+- Never say the number of a rule, section or clause, such as "नियम 12 के अनुसार" or "धारा 4 के तहत". Say only what it asks for.
+- Say each thing once, and put what belongs together into one sentence. Sentences next to each other must not begin with the same words.
 - Leave out small details, such as meter readings, reference numbers and single charges.
 - Never read out an OTP, a PIN, a password, or a full account, card or Aadhaar number.
 - If it asks them to call a number, open a link, share details or send money to somebody, do not repeat the number or the link.
@@ -200,14 +230,21 @@ const quote = (tag: string, text: string) => `<${tag}>\n${text.replace(/[<>]/g, 
 /** An Aadhaar number, or another one of 12 digits. The model took it for a phone number, and nobody needs to hear it. */
 const ID_NUMBER = /(?<!\d)\d{4}[ -]?\d{4}[ -]?\d{4}(?!\d)/g;
 
+const NOT_CLEAR = "The photo was not clear, so some words may be wrong and no number is known. Say in 1 or 2 sentences only what kind of paper it is, from whom, and what it is about. Say nothing about amounts, dates or numbers, also not that they are missing.";
 const ABOUT_LACK: Record<Lack, string> = {
-  blurred: "The photo was not clear, so some words may be wrong and no number is known. Say in 1 or 2 sentences only what kind of paper it is, from whom, and what it is about. Say nothing about amounts, dates or numbers, also not that they are missing.",
+  blurred: NOT_CLEAR,
+  "too small": NOT_CLEAR,
   "cut off": "A part of the paper was not in the photo. Say only what is there. Do not say that something is missing, they are told that already.",
 };
 const LACK_SAID: Record<Lack, string> = {
   blurred: "फ़ोटो साफ़ नहीं थी, इसलिए रकम, तारीख और नंबर मैं नहीं बता सकता। वह घर में किसी से पढ़वा लीजिए।",
+  "too small": "बाकी अक्षर यहाँ बहुत छोटे दिख रहे हैं। जो हिस्सा सुनना है, उसे दो उँगलियों से बड़ा कीजिए, और फिर से बोलिए।",
   "cut off": "कागज़ का किनारा फ़ोटो में नहीं आया, इसलिए कुछ छूट भी सकता है। चाहें तो बोलिए, फिर से फ़ोटो लो।",
 };
+
+/** "नियम 12 के अनुसार," at the start of a sentence. A contract was told with that in front of nearly every sentence. */
+const RULE_NUMBER = /(^|[।.!?]\s+)(?:(?:इस\s+)?(?:कॉन्ट्रैक्ट|अनुबंध|समझौते|कागज़)\s+(?:के|की)\s+)?(?:नियम|धारा|खंड|क्लॉज़?|अनुच्छेद|शर्त|बिंदु|पैराग्राफ|सेक्शन)\s+(?:(?:नंबर|संख्या|नं\.?)\s+)?\d+(?:\.\d+)*(?:\s*\([^)]{1,4}\))?\s+(?:के\s+(?:अनुसार|मुताबिक|तहत|हिसाब\s+से)|में(?:\s+(?:लिखा|कहा\s+गया|बताया\s+गया)\s+है\s+कि)?|(?:कहता|कहती|बताता|बताती)\s+है\s+कि)\s*,?\s*/gu;
+export const withoutRuleNumbers = (words: string) => words.replace(RULE_NUMBER, "$1");
 
 /** [lack] is what is wrong with the text, and [mistake] what was wrong with the last explanation. */
 const describe = (paper: string, lack: Lack | undefined, detail: Detail, mistake: string, signal: AbortSignal) =>
@@ -219,7 +256,7 @@ const describe = (paper: string, lack: Lack | undefined, detail: Detail, mistake
     if (lack) words = (words.match(/[^।.!?\[]*(?:\[[^\]]*\][^।.!?\[]*)*(?:[।.!?]+|$)/gu) ?? []).filter((one) => !/\[(?:\?|identity number)\]/.test(one)).join("").trim();
     if (!words) throw new BadReply("Nothing is left to say");
     for (const hidden of [UNREADABLE, HIDDEN_ID]) if (words.includes(hidden)) throw new BadReply(`${hidden} cannot be spoken`);
-    return words.replace(/\s+/g, " ");
+    return withoutRuleNumbers(words.replace(/\s+/g, " ").trim());
   });
 
 /** What is wrong with the explanation, or "" if it is right. */
@@ -254,7 +291,7 @@ export type PaperVerdict = Verdict | "medicine" | "not understood";
 /** What to say about a paper that was read. Like explainMessage in sms.ts, but stricter. They also hear about a [lack]. */
 export async function explainPaper(paper: string, signal: AbortSignal, lack?: Lack, detail: Detail = "summary"): Promise<{ say: string; verdict: PaperVerdict }> {
   const withoutId = paper.replace(ID_NUMBER, HIDDEN_ID);
-  const known = lack === "blurred" ? withoutId.replace(NUMBER, UNREADABLE) : withoutId;
+  const known = lack === "blurred" || lack === "too small" ? withoutId.replace(NUMBER, UNREADABLE) : withoutId;
   // Medicine is looked for with the numbers, because "1-0-1" is a sign of it.
   const explanation = isMedicine(paper) ? Promise.resolve(MEDICINE_WORD) : explain(known, lack, detail, signal);
   explanation.catch(() => {}); // It is awaited below, unless it is a fraud.

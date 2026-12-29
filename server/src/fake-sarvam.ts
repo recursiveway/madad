@@ -96,7 +96,8 @@ const server = Bun.serve({
     "/doc-ai/v1/job/parse": async (req) => {
       const form = await req.formData();
       fake.pageLanguages.push(String(form.get("language")));
-      return Response.json({ job_id: form.get("content_type"), status: "pending" });
+      const isHalf = (await (form.get("file") as File).text()).startsWith("half");
+      return Response.json({ job_id: `${form.get("content_type")}${isHalf ? "-half" : ""}`, status: "pending" });
     },
     "/doc-ai/v1/job/:id/status": () => Response.json({ status: "completed" }),
     "/doc-ai/v1/job/:id/results": (req) => Response.json({ documents: [{ pages: [{ blocks: fake.page[req.params.id] }] }] }),

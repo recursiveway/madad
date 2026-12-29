@@ -218,6 +218,8 @@ const ON_PHONE_CUE = /(?:फोन|phone|स्क्रीन|screen)\s+(?:म�
 const READ_OR_EXPLAIN_CUE = /समझ|बता|पढ|डिटेल|detail|हिंदी|hindi|explain|read|translate|क्या\s+लिखा/iu;
 const TAKES_PHOTO = /(?:फोटो|फोटू|तस्वीर|photo|picture)\s+(?:फिर\s+से\s+|दोबारा\s+|और\s+)?(?:खींच|खीच|खिंच|ले(?!किन)|लो(?![\p{L}\p{M}])|लीजि|लूं|लूँ|click|क्लिक|(?:भेज|दिखा)(?:ता|ती|ते|ऊं|ऊँ|ूं|ूँ|\s+रह))/iu;
 const PHOTO_AGAIN = /(?:फिर\s+से|दोबारा|दुबारा)\s+(?:एक\s+)?(?:फोटो|photo|picture)/iu;
+/** They want to take a photo now, and do not mean one that is there already. */
+export const wantsNewPhoto = (plainWords: string) => TAKES_PHOTO.test(plainWords) || PHOTO_AGAIN.test(plainWords);
 /** All of a paper, and not only what it is about. */
 export const WANTS_ALL_OF_PAPER = /(?:पूरा|पूरी|सारा|सारी|सब\s*कुछ|एक[\s-]*एक|विस्तार|डिटेल|detail)[^।?]*?(?:पढ|सुना|बता|समझा|चाहिए)|पढ\S*\s+(?:पूरा|सारा)/iu;
 const saysPaper = (text: string) => PAPER_WORD.test(withoutDots(text).replace(DIGITAL_NEWS_TERM_ALL, " "));

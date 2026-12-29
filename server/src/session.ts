@@ -5,9 +5,9 @@ import { type Named, newWords, whoFits, withoutDots } from "./names.ts";
 import { type Detail, explainPaper, type Lack, paperLanguage, readPaper } from "./paper.ts";
 import type { AutoAction, ClientMessage, DeviceContext, DeviceState, Earlier, Label, Offer, Screen, ServerMessage, SwipeDirection } from "./protocol.ts";
 import { record } from "./recordings.ts";
-import { alarmIsSet, type AlarmSpec, isDialer, matchPlainOpenAppUtterance, mentionsApp, ONLY_SWITCH_OFF, READ_MORE_CUE, type Request, showsAlarm, understand, WANTS_ALL_OF_PAPER } from "./request.ts";
+import { alarmIsSet, type AlarmSpec, isDialer, matchPlainOpenAppUtterance, mentionsApp, ONLY_SWITCH_OFF, READ_MORE_CUE, type Request, showsAlarm, understand, WANTS_ALL_OF_PAPER, wantsNewPhoto } from "./request.ts";
 import { synthesize, transcribe, transcribeForNames } from "./sarvam.ts";
-import { actsOnMessage, asksWhatItMeans, explainMessage, explainScreenText, extractPageText, isBrowserOrNewsApp, wantsLinkOpened, newestMessages, stopReply } from "./sms.ts";
+import { actsOnMessage, asksWhatItMeans, explainMessage, explainScreenText, extractPageText, isBrowserOrNewsApp, isInPicture, isPhotoApp, wantsLinkOpened, newestMessages, stopReply, withoutButtons } from "./sms.ts";
 import { type Check, checkMessage } from "./scam.ts";
 import { type Decision, decide, detectScreenBlocker, isChatComposeLabel, isInCall, mayBeCall, placeSound, type Question, RIDE_APP, titlesOf, topOf, type Turn, type Vehicle, vehiclesIn } from "./steps.ts";
 
@@ -132,7 +132,7 @@ const TAKE_ANOTHER = "फ़ोटो साफ़ नहीं आई। फ़
 const LONG_PAPER = 60;
 const SEND_BUTTON = /^(?:send|भेजें|भेजिए|भेजो)$/i;
 const HEAR_ALL = "पूरा पढ़कर सुनाऊँ?";
-const PICTURE_NOT_CLEAR = "इस तस्वीर की लिखावट मुझसे साफ़ नहीं पढ़ी जा रही। उसे दो उँगलियों से बड़ा कीजिए, और फिर से बोलिए। कागज़ पास में हो, तो बोलिए, कागज़ पढ़ो।";
+const PICTURE_NOT_CLEAR = "इस तस्वीर के अक्षर मुझसे ठीक से नहीं पढ़े जा रहे। जो हिस्सा सुनना है, उसे दो उँगलियों से बड़ा कीजिए, और फिर से बोलिए। कागज़ पास में हो, तो बोलिए, कागज़ की फ़ोटो लो।";
 const NO_CLEAR_PHOTO = "फ़ोटो साफ़ नहीं आ रही, इसलिए मैं यह कागज़ नहीं पढ़ सकता। घर में किसी से पढ़वा लीजिए।";
 
 const PAPER_LEFT = "ठीक है, यह कागज़ रहने देते हैं।";
@@ -618,6 +618,11 @@ export class Session {
     if (!keepsErrand || asksWhatItMeans(text) || wantsLinkOpened(text)) this.errand = null;
     const request = await understand(this.turns, this.people.filter(({ name }) => openable.includes(name)), signal, this.device, before, screen);
     signal.throwIfAborted();
+    // With a photo open, "यह बिल पढ़ दो" is about that, and not about a paper in their hand. A fraud in it is found as in a paper.
+    if (isPhotoApp(screen.app, screen.appName) && (request.aboutPaper || request.asksMessageMeaning) && !wantsNewPhoto(withoutDots(text).normalize("NFC"))) {
+      const readDetail = WANTS_ALL_OF_PAPER.test(withoutDots(text).normalize("NFC")) ? "full" : "summary";
+      Object.assign(request, { aboutPaper: false, paperBefore: "", asksMessageMeaning: false, readsScreenText: true, readScope: "page", readDetail });
+    }
     // They were asked under which name somebody is saved, so what they say is that name, even if it sounds like nothing new.
     const asksAgain = this.contactWish && !request.isNew ? { names: [text], wantsNumber: this.contactWish.wantsNumber } : null;
     const wantedContact = this.autonomous && this.findsContacts && !isInCall(screen) ? request.findContact ?? asksAgain : null;
@@ -803,7 +808,7 @@ export class Session {
       if (request.readScope === "more") {
         return this.send({ type: "read_scroll" });
       }
-      if (request.readScope === "page") {
+      if (request.readScope === "page" || isInPicture(screen, text)) {
         return this.readWholePage(screen, text, "page", signal);
       }
       const { rawChars } = extractPageText(screen);
@@ -1311,7 +1316,7 @@ export class Session {
     signal.throwIfAborted();
     const isTold = verdict === "clear" || verdict === "unsure";
     const isLong = text.split(/\s+/).length >= LONG_PAPER;
-    if (!isTold || !isLong || detail === "full" || lack === "blurred") {
+    if (!isTold || !isLong || detail === "full" || lack === "blurred" || lack === "too small") {
       return this.say(say, { done: true, callHome: !isTold || lack === "blurred" }, signal);
     }
     this.paperText = { text, lack };
@@ -1346,6 +1351,11 @@ export class Session {
     if (this.hasReadScreenText && this.readsScreenText && !this.readAfterNavigate) {
       console.log("  ignoring passive screen event during read-only text mode");
       return this.send({ type: "wait", target: 0 });
+    }
+    // The phone tells about a change while it is asked for the picture. Then that answer is lost, so it is asked once more.
+    if (this.readsScreenText && !this.hasReadScreenText && !this.readAfterNavigate && isInPicture(screen, this.readQuestion)) {
+      this.askedForSharp = true;
+      return this.send({ type: "need_picture" });
     }
     // Clear stale clarification flag once the screen progresses on its own so a later task isn't treated as an answer.
     this.awaitingClarification = false;
@@ -1540,7 +1550,7 @@ export class Session {
         : undefined;
     const extracted = extractPageText(screen, mode === "more" ? this.readLines : undefined);
     // Scanned e-paper / image-based newspaper page with no accessibility text: fall back to vision model on screenshot.
-    if (extracted.rawChars < 25) {
+    if (extracted.rawChars < 25 || (mode === "page" && isInPicture(screen, question))) {
       // In the usual small picture, the vision model could not read a photo in the gallery, and made up what it says.
       if (!screen.isSharp && !this.askedForSharp) {
         this.askedForSharp = true;
@@ -1548,13 +1558,17 @@ export class Session {
       }
       this.askedForSharp = false;
       if (!screen.screenshot) return this.say(PICTURE_NOT_CLEAR, { done: true }, signal);
-      const picture = await readPaper(Uint8Array.fromBase64(screen.screenshot), paperLanguage([question]), signal);
+      const picture = await readPaper(Uint8Array.fromBase64(screen.screenshot), paperLanguage([question]), signal, (text) => withoutButtons(text, screen), (screen.screenshotHalves ?? []).map((half) => Uint8Array.fromBase64(half)));
       signal.throwIfAborted();
-      if (picture.problem === "blurred") return this.say(PICTURE_NOT_CLEAR, { done: true }, signal);
+      const text = picture.text?.trim() ?? "";
+      if (!text) return this.say(PICTURE_NOT_CLEAR, { done: true }, signal);
       // A bill or a letter in the gallery is a paper too, with the same dangers. An e-paper is only news.
-      const say = isBrowserOrNewsApp(screen.app, screen.appName)
-        ? await explainScreenText(picture.text!, question, signal, { scope: mode, detail: this.readDetail, alreadyRead })
-        : (await explainPaper(picture.text!, signal, undefined, this.readDetail)).say;
+      if (!isBrowserOrNewsApp(screen.app, screen.appName)) {
+        this.hasReadScreenText = true;
+        return this.tellPaper(text, picture.problem === "blurred" ? "too small" : undefined, this.readDetail, signal);
+      }
+      if (picture.problem === "blurred") return this.say(PICTURE_NOT_CLEAR, { done: true }, signal);
+      const say = await explainScreenText(text, question, signal, { scope: mode, detail: this.readDetail, alreadyRead });
       this.hasReadScreenText = true;
       this.lastSpokenHindi = [this.lastSpokenHindi, say].filter(Boolean).join(" ").slice(-500);
       return this.say(say, { target: 0, pickText: true, readMore: screen.canScrollDown === true }, signal);
@@ -1579,6 +1593,7 @@ export class Session {
   private async readPickedOrExplain(target: number, screen: Screen, question: string, signal: AbortSignal) {
     const label = target > 0 ? screen.labels[target - 1] : undefined;
     const content = label ? `${label.text} ${label.more ?? ""}`.trim() : "";
+    if (target <= 0 && isInPicture(screen, question)) return this.readWholePage(screen, question, "page", signal);
     if (!label || !content) {
       this.hasReadScreenText = true;
       return this.say(PICK_TEXT_SAY, { target: 0, pickText: true, openPicker: true }, signal);

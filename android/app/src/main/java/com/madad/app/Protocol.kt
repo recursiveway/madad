@@ -79,6 +79,8 @@ data class Screen(
     val screenshot: String? = null,
     /** True if the screenshot has its full size and no numbers on it. */
     val isSharp: Boolean = false,
+    /** Only with [isSharp]: the upper and the lower half of [screenshot], enlarged. */
+    val screenshotHalves: List<String> = emptyList(),
     /** Whether something on it can still be scrolled down, or up. Sideways does not count. */
     val canScrollDown: Boolean = false,
     val canScrollUp: Boolean = false,
@@ -145,6 +147,7 @@ data class Screen(
         .put("canScrollUp", canScrollUp)
         .apply { if (screenshot != null) put("screenshot", screenshot) }
         .apply { if (screenshot != null && isSharp) put("isSharp", true) }
+        .apply { if (screenshot != null && screenshotHalves.isNotEmpty()) put("screenshotHalves", JSONArray(screenshotHalves)) }
 
     private fun perMille(pixels: Int, of: Int) = (pixels * 1000 / of.coerceAtLeast(1)).coerceIn(0, 1000)
 }

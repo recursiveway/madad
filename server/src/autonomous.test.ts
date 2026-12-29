@@ -5,7 +5,7 @@ import type { ClientMessage, DeviceContext, Earlier, Label, Screen, ServerMessag
 import { alarmIsSet, cleanMixedSearchQuery, isPureOpenAppRequest, matchPlainOpenAppUtterance, onlyTheMessage, parseAlarmSchedule, parseAlarmTime, understand } from "./request.ts";
 import { isKeytermEcho } from "./sarvam.ts";
 import { isAppLockerScreen, isFillerNoise, Session } from "./session.ts";
-import { actsOnMessage, asksAboutMessage, extractPageText, isBrowserOrNewsApp, newestMessages } from "./sms.ts";
+import { actsOnMessage, asksAboutMessage, extractPageText, isBrowserOrNewsApp, isInPicture, newestMessages, withoutButtons } from "./sms.ts";
 import { placeSound, RISKY_BUTTON, vehicleIn } from "./steps.ts";
 
 type Speak = Extract<ClientMessage, { type: "speak" }>;
@@ -2747,7 +2747,13 @@ describe("a box that the phone cannot write in", () => {
 });
 
 describe("a photo in the gallery", () => {
-  const GALLERY = page("com.nothing.gallery", "Gallery");
+  // As on a real phone: the app has more words on its buttons than an empty page, and tells nothing about the photo.
+  const GALLERY = page(
+    "com.nothing.gallery", "Gallery",
+    label("Navigate up", 40), label("29 December 2026", 40, { more: "12:22 pm" }), label("More options", 40),
+    label("Photo taken on 29 December 2026", 300, { role: "image" }),
+    label("Share", 920), label("Edit", 920), label("Favourite", 920), label("Delete", 920),
+  );
   const picks = (more: Partial<Screen>): ClientMessage => ({ type: "pick", target: 0, mode: "page", screen: { ...GALLERY, screenshot: "ZmFrZQ==", ...more } });
   const ask = async () => {
     fake.heard = "इस photo में क्या लिखा हुआ है वो पढ़ के बताओ।";
@@ -2764,13 +2770,44 @@ describe("a photo in the gallery", () => {
     expect(sent.at(-1)).toMatchObject({ type: "say", say: "यह बिजली का बिल है।" });
   });
 
+  test("is asked for again if the screen changed in the meantime", async () => {
+    await ask();
+    await session.handle({ type: "screen", why: "changed", screen: GALLERY });
+    expect(sent.at(-1)).toMatchObject({ type: "need_picture" });
+    expect(fake.asked).toHaveLength(1);
+  });
+
+  test("is read when they call it a paper or a message, and the camera stays closed", async () => {
+    for (const wish of [{ is_about_paper: true }, { is_asking_message_meaning: true }]) {
+      fake.heard = "यह बिल पढ़ दो";
+      fake.replies = [appWish({ goal: "Read the bill", ...wish })];
+      session = new Session((message) => sent.push(message));
+      await session.handle(speak({ screen: GALLERY }));
+      expect(sent.at(-1)).toMatchObject({ type: "need_picture" });
+    }
+    fake.heard = "फ़ोटो खींच कर यह कागज़ पढ़ दो";
+    fake.replies = [appWish({ goal: "Read the paper", is_about_paper: true })];
+    session = new Session((message) => sent.push(message));
+    await session.handle(speak({ screen: GALLERY }));
+    expect(sent.at(-1)).toMatchObject({ type: "photo" });
+  });
+
+  test("is told without the names of the buttons and the date of the photo", () => {
+    expect(withoutButtons("13:45 84%\n29 December 2026\n12:22 pm\nBill 1,240.00\nPay by 10 January 2027\nShare\nEdit", GALLERY)).toBe("Bill 1,240.00\nPay by 10 January 2027");
+  });
+
+  test("a caption under a photo is still read as text", () => {
+    expect(isInPicture(IG_HOME, "इस photo के नीचे क्या लिखा है")).toBe(false);
+    expect(isInPicture(IG_HOME, "इस फ़ोटो में क्या लिखा है")).toBe(true);
+  });
+
   test("is not guessed when it cannot be read, also not with an older app that sends no sharp picture", async () => {
     await ask();
     fake.page = { printed: [{ text: "Read a page" }], mixed: [{ text: "कुछ और" }] };
     await session.handle(picks({}));
     expect(sent.filter(({ type }) => type === "need_picture")).toHaveLength(1);
     expect(sent.at(-1)).toMatchObject({ type: "say", done: true });
-    expect(all("say").at(-1)!.say).toContain("साफ़ नहीं पढ़ी जा रही");
+    expect(all("say").at(-1)!.say).toContain("ठीक से नहीं पढ़े जा रहे");
   });
 });
 

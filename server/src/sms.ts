@@ -141,6 +141,23 @@ const BROWSER_OR_NEWS_NAME =
 export const isBrowserOrNewsApp = (pkg: string, appName = "") =>
   BROWSER_OR_NEWS_PKG.test(pkg) || BROWSER_OR_NEWS_NAME.test(appName);
 
+const PHOTO_APP = /gallery|\bphotos?\b|\bsnapseed\b/i;
+export const isPhotoApp = (pkg: string, appName = "") => PHOTO_APP.test(pkg) || PHOTO_APP.test(appName) || /गैलरी|फ़ोटो|फोटो/u.test(appName);
+
+/** "इस photo में क्या लिखा है", but not "photo के नीचे क्या लिखा है", which is a caption. */
+const IN_PICTURE = /(?:फोटो|फोटू|तस्वीर|इमेज|photo|picture|image|\bpic\b)(?!\s+(?:के|की)\s+(?:नीचे|ऊपर|साथ))/iu;
+
+/** The words that they want to hear are in a picture, so what the app tells about its buttons is no answer. */
+export const isInPicture = (screen: Screen, question: string) =>
+  isPhotoApp(screen.app, screen.appName) || (IN_PICTURE.test(plain(question)) && !/caption|कैप्शन/iu.test(question));
+
+/** What was read from a picture of the screen, without the names of the app's buttons and the clock at the top. */
+export function withoutButtons(text: string, { labels }: Screen): string {
+  const same = (words: string) => words.replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim().toLowerCase();
+  const names = new Set(labels.flatMap(({ text, more = "" }) => [text, more, ...more.split(" | ")]).map(same).filter(Boolean));
+  return text.split("\n").filter((line) => !names.has(same(line)) && !/^\W*\d{1,2}:\d{2}\b.{0,20}$/u.test(line.trim())).join("\n").trim();
+}
+
 /** Short UI chrome labels (nav bars, share/login chips, cookie banners) skipped when extracting article prose. */
 const CHROME_NOISE = new RegExp(
   "^(?:" +

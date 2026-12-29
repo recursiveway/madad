@@ -12,6 +12,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Point
+import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Region
@@ -77,6 +78,16 @@ internal fun isPlainText(inputType: Int): Boolean {
         InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS, InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
     )
 }
+
+/**
+ * Where the picture is between the bar at the top and the buttons at the bottom, from 0 to 1000 down the screen. [buttons]
+ * are the tops and bottoms of what can be pressed. The clock and the date of a photo were taken for a part of the paper.
+ */
+internal fun betweenBars(buttons: List<IntRange>): Pair<Int, Int> =
+    (buttons.map { it.last }.filter { it in 1..BAR }.maxOrNull() ?: 0) to
+        (buttons.map { it.first }.filter { it in 1000 - BAR..999 }.minOrNull() ?: 1000)
+
+private const val BAR = 150
 
 /** [names] without those that are only what is written in the box, [content]. In a label, codes in it are hidden already. */
 internal fun withoutContent(names: List<String>, content: String): List<String> {
@@ -216,14 +227,30 @@ class ScreenReader(
         val picture = capture() ?: return before
         try {
             if (read(includeDeviceState = false) == null) return null
-            val jpeg = withContext(Dispatchers.Default) {
-                ByteArrayOutputStream().also { picture.compress(Bitmap.CompressFormat.JPEG, SHARP_QUALITY, it) }.toByteArray()
+            return withContext(Dispatchers.Default) {
+                val (top, bottom) = betweenBars(before.labels.filter { it.tappable }.map { it.box.top * 1000 / before.height.coerceAtLeast(1)..it.box.bottom * 1000 / before.height.coerceAtLeast(1) })
+                val y = picture.height * top / 1000
+                val middle = Bitmap.createBitmap(picture, 0, y, picture.width, picture.height * bottom / 1000 - y)
+                before.copy(screenshot = jpeg(middle, SHARP_QUALITY), isSharp = true, screenshotHalves = halvesOf(middle))
             }
-            return before.copy(screenshot = Base64.encodeToString(jpeg, Base64.NO_WRAP), isSharp = true)
         } finally {
             picture.recycle()
         }
     }
+
+    /** Document AI read the small print of a full page much better in two halves, twice as large. A line in the middle is in both. */
+    private fun halvesOf(picture: Bitmap): List<String> {
+        val (middle, overlap) = picture.height / 2 to picture.height / 30
+        val larger = Matrix().apply { setScale(2f, 2f) }
+        return listOf(0 to middle + overlap, middle - overlap to picture.height).map { (from, to) ->
+            val half = Bitmap.createBitmap(picture, 0, from, picture.width, to - from, larger, true)
+            jpeg(half, HALF_QUALITY).also { half.recycle() }
+        }
+    }
+
+    private fun jpeg(picture: Bitmap, quality: Int): String = Base64.encodeToString(
+        ByteArrayOutputStream().also { picture.compress(Bitmap.CompressFormat.JPEG, quality, it) }.toByteArray(), Base64.NO_WRAP,
+    )
 
     /**
      * Adds the picture to a screen that was just read (e.g. after a digest check), verifying that the
@@ -1237,6 +1264,7 @@ class ScreenReader(
         const val MAX_SCREENSHOT_SIDE = 960
         const val SCREENSHOT_QUALITY = 60
         const val SHARP_QUALITY = 85
+        const val HALF_QUALITY = 75
         const val LOOKS = 2
         const val SETTLE_RETRY_MS = 220L
         const val MIN_SCREENSHOT_GAP_MS = 400L

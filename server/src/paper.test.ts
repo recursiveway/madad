@@ -1,6 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { fake, request, resetFake, step } from "./fake-sarvam.ts";
-import { agree, explainPaper, paperLanguage, readPaper } from "./paper.ts";
+import { agree, explainPaper, paperLanguage, readPaper, withoutRuleNumbers } from "./paper.ts";
 import type { ClientMessage, Screen, ServerMessage } from "./protocol.ts";
 import { Session } from "./session.ts";
 
@@ -28,6 +28,29 @@ test.each([
   ["different words", "Page one of a worksheet for you", "उत्तर विद्युत वितरण निगम"],
   ["nothing to read", "", ""],
 ])("is not clear: %s", (_, first, second) => expect(agree(first, second)).toBeNull());
+
+test("a page of which nearly every word is the same is clear, and only the numbers that differ are left out", () => {
+  const page = (...numbers: string[]) => `The contractor shall return all uniforms keys and equipment within ${numbers[0]} days and pay a penalty of Rs ${numbers[1]} for each breach of section ${numbers[2]} from ${numbers[3]} March`;
+  expect(agree(page("7", "15,250", "71", "12"), page("7", "15.250", "71", "12"))).toBe(page("7", "[?]", "71", "12"));
+  expect(agree(page("7", "15,250", "71", "12"), page("1", "75,250", "77", "12"))).toBeNull();
+});
+
+const picture = (name: string) => new TextEncoder().encode(name) as Uint8Array<ArrayBuffer>;
+const SMALL = { printed: [{ text: "Tbe contractar shaII pay Rs 750 by" }], mixed: [{ text: "The contractor shall pay Rs 150 by" }] };
+const LARGE = { "printed-half": [{ text: "The contractor shall pay Rs 750." }], "mixed-half": [{ text: "The contractor shall pay Rs 750." }] };
+
+test("small print on the screen is read in halves", async () => {
+  fake.page = { ...SMALL, ...LARGE };
+  const reading = await readPaper(picture("whole"), "hi-IN", never, undefined, [picture("half"), picture("half")]);
+  expect(reading).toEqual({ text: "The contractor shall pay Rs 750.\nThe contractor shall pay Rs 750." });
+  expect(fake.pageLanguages).toHaveLength(6);
+  expect((await readPaper(picture("whole"), "hi-IN", never)).problem).toBe("blurred");
+});
+
+test("the halves cost nothing when the whole page can be read", async () => {
+  await readPaper(picture("whole"), "hi-IN", never, undefined, [picture("half"), picture("half")]);
+  expect(fake.pageLanguages).toHaveLength(2);
+});
 
 test("compares the numbers of every Indian script", () => {
   expect(agree("ભાડું ૧૨,૦૦૦ રૂપિયા", "ભાડું 12000 રૂપિયા")).toBe("ભાડું 12,000 રૂપિયા");
@@ -382,4 +405,11 @@ test.each([
     await session.handle(PHOTO);
     expect(fake.pageLanguages).toEqual(["gu-IN", "gu-IN"]);
   }
+});
+
+test("the numbers of the rules in a contract are not said again and again", () => {
+  const told = "यह एक कॉन्ट्रैक्ट है। नियम 12 के अनुसार, सामान वापस करना होगा। नियम 12.3 में लिखा है कि रसीद रखनी है। धारा 4 (ख) के तहत, रिश्वत मना है। नियम 15 कहता है कि देरी माफ़ है।";
+  expect(withoutRuleNumbers(told)).toBe("यह एक कॉन्ट्रैक्ट है। सामान वापस करना होगा। रसीद रखनी है। रिश्वत मना है। देरी माफ़ है।");
+  const other = "कमरा नंबर 6 में जाना है। आपको 15 दिन के अंदर, सभी नियम मानने होंगे।";
+  expect(withoutRuleNumbers(other)).toBe(other);
 });
